@@ -17,7 +17,7 @@ use tokio::sync::oneshot;
 mod uring;
 
 type ReadFailure = (io::ErrorKind, String);
-type ReadResult = Result<Vec<Vec<u8>>, ReadFailure>;
+type ReadResult = Result<Vec<Arc<[u8]>>, ReadFailure>;
 type ReadResponse = (ReadResult, Option<DeliveryHold>);
 
 struct ReadJob {
@@ -219,7 +219,6 @@ impl PayloadReader {
             .map(|index| (index, &payloads[index]))
             .zip(bodies)
         {
-            let body: Arc<[u8]> = Arc::from(body);
             cache.insert(payload, Arc::clone(&body));
             output[index] = Some(body);
         }
@@ -260,7 +259,7 @@ impl PayloadReader {
             .collect();
         for payload in removed {
             if let Some(body) = cache.values.remove(&payload) {
-                cache.bytes = cache.bytes.saturating_sub(body.len());
+                cache.bytes -= PayloadCache::entry_bytes(body.len());
             }
         }
         cache
@@ -296,19 +295,28 @@ impl Drop for PathLease {
 }
 
 impl PayloadCache {
+    fn entry_bytes(body_len: usize) -> usize {
+        // Charge both keys (map and FIFO), the value, and the body's Arc counters.
+        let metadata = 2 * std::mem::size_of::<PayloadRef>()
+            + std::mem::size_of::<Arc<[u8]>>()
+            + 2 * std::mem::size_of::<usize>();
+        body_len.saturating_add(metadata)
+    }
+
     fn insert(&mut self, payload: &PayloadRef, body: Arc<[u8]>) {
-        if body.len() > self.max_bytes || self.values.contains_key(payload) {
+        let bytes = Self::entry_bytes(body.len());
+        if bytes > self.max_bytes || self.values.contains_key(payload) {
             return;
         }
-        while self.bytes.saturating_add(body.len()) > self.max_bytes {
+        while self.bytes.saturating_add(bytes) > self.max_bytes {
             let Some(oldest) = self.order.pop_front() else {
                 break;
             };
             if let Some(removed) = self.values.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(removed.len());
+                self.bytes -= Self::entry_bytes(removed.len());
             }
         }
-        self.bytes = self.bytes.saturating_add(body.len());
+        self.bytes += bytes;
         self.order.push_back(payload.clone());
         self.values.insert(payload.clone(), body);
     }
@@ -331,7 +339,14 @@ fn complete_job(job: ReadJob, result: io::Result<Vec<Vec<u8>>>, storage_healthy:
     if result.is_err() {
         storage_healthy.store(false, Ordering::Release);
     }
-    let result = result.map_err(|error| (error.kind(), error.to_string()));
+    if job.response.is_closed() {
+        return;
+    }
+    // Vec-to-Arc conversion copies the body. Keep it on the read worker,
+    // outside the shared cache lock and the async network executor.
+    let result = result
+        .map(|bodies| bodies.into_iter().map(Arc::from).collect())
+        .map_err(|error| (error.kind(), error.to_string()));
     drop(job._lease);
     let _ = job.response.send((result, job.hold));
 }
@@ -571,6 +586,32 @@ mod tests {
                 .unwrap()[0],
             b"payload"
         );
+    }
+
+    #[tokio::test]
+    async fn tiny_payloads_cannot_fill_the_cache_with_uncharged_entries() {
+        let root = tempdir().unwrap();
+        let path = Arc::new(root.path().join("payload"));
+        std::fs::write(&*path, [1; 256]).unwrap();
+        let payloads: Vec<_> = (0..256)
+            .map(|offset| PayloadRef {
+                path: Arc::clone(&path),
+                offset,
+                len: 1,
+                crc32c: crc32c::crc32c(&[1]),
+            })
+            .collect();
+        let (reader, _) = reader(1024, 1);
+        for chunk in payloads.chunks(64) {
+            assert_eq!(reader.read_many(chunk).await.unwrap().len(), chunk.len());
+        }
+        {
+            let cache = reader.cache.lock();
+            assert!(cache.values.contains_key(payloads.last().unwrap()));
+            assert!(cache.values.len() * std::mem::size_of::<PayloadRef>() <= 1024);
+        }
+        reader.invalidate_under(root.path());
+        assert_eq!(reader.cache.lock().bytes, 0);
     }
 
     #[tokio::test]

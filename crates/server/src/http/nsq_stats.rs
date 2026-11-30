@@ -43,12 +43,10 @@ pub(super) async fn stats(
     State(state): State<AppState>,
     Query(query): Query<StatsQuery>,
 ) -> Response {
-    if let Err(error) = state.broker.expire_in_flight().await {
-        return ApiError::from(error).into_response();
-    }
     let filtered = match state
         .broker
-        .filtered_stats(query.topic.as_deref(), query.channel.as_deref())
+        .settled_filtered_stats(query.topic, query.channel)
+        .await
     {
         Ok(stats) => stats,
         Err(error) => return ApiError::from(error).into_response(),

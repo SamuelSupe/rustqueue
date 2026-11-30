@@ -1,31 +1,24 @@
 use super::*;
 use crate::channel::{MessageAvailability, NextCandidate};
 use crate::model::ReservedDelivery;
-use crate::topic::index::{Lookup, PageRequest};
+use crate::topic::index::{LoadedPage, Lookup, PageRequest};
 use std::time::Instant;
-
-pub(crate) enum ReserveBatch {
-    Ready(Vec<ReservedDelivery>),
-    Load {
-        reserved: Vec<ReservedDelivery>,
-        request: PageRequest,
-    },
-}
 
 impl Topic {
     pub fn reserve_batch(
         &mut self,
         channel_name: &str,
-        max_messages: usize,
-        max_bytes: usize,
+        reserved: &mut Vec<ReservedDelivery>,
+        (max_messages, max_bytes): (usize, usize),
         timeout: Duration,
         budget: &crate::delivery_budget::DeliveryBudget,
-    ) -> Result<ReserveBatch, BrokerError> {
+        loaded: Option<&LoadedPage>,
+    ) -> Result<Option<PageRequest>, BrokerError> {
         if self.manifest.deleted {
             return Err(BrokerError::TopicNotFound);
         }
         if self.manifest.paused {
-            return Ok(ReserveBatch::Ready(Vec::new()));
+            return Ok(None);
         }
         let last = self.deliverable_position;
         let messages = &self.messages;
@@ -33,29 +26,24 @@ impl Topic {
             .channels
             .get_mut(channel_name)
             .ok_or(BrokerError::ChannelNotFound)?;
-        let mut reserved = Vec::with_capacity(max_messages);
-        let mut bytes = 0usize;
-        for _ in 0..max_messages {
-            let candidate = channel
-                .state
-                .next_candidate(now_ms(), last, |position| match messages.lookup(position) {
-                    Lookup::Found(message) => MessageAvailability::Ready(message.available_at_ms),
-                    Lookup::Load(_) => MessageAvailability::Missing,
-                    Lookup::Absent => MessageAvailability::Absent,
-                });
-            let position = match candidate {
-                NextCandidate::Ready(position) => position,
-                NextCandidate::Load(position) => match messages.lookup(position) {
-                    Lookup::Load(request) => {
-                        return Ok(ReserveBatch::Load { reserved, request });
+        let mut bytes: usize = reserved.iter().map(|item| item.payload.len as usize).sum();
+        while reserved.len() < max_messages {
+            let candidate =
+                channel.state.next_candidate(now_ms(), last, |position| {
+                    match messages.lookup_with_page(position, loaded) {
+                        Lookup::Found(message) => {
+                            MessageAvailability::Ready(message.available_at_ms, message)
+                        }
+                        Lookup::Load(request) => MessageAvailability::Missing(request),
+                        Lookup::Absent => MessageAvailability::Absent,
                     }
-                    Lookup::Found(_) | Lookup::Absent => continue,
-                },
+                });
+            let message = match candidate {
+                NextCandidate::Ready(message) => message,
+                NextCandidate::Load(request) => return Ok(Some(request)),
                 NextCandidate::None => break,
             };
-            let Lookup::Found(message) = messages.lookup(position) else {
-                continue;
-            };
+            let position = message.position;
             let next_bytes = message.payload.len as usize;
             if !reserved.is_empty() && bytes.saturating_add(next_bytes) > max_bytes {
                 channel.state.defer_candidate(position);
@@ -80,10 +68,10 @@ impl Topic {
                 attempts,
                 token,
                 lease,
-                payload: message.payload.clone(),
+                payload: message.payload,
             });
         }
-        Ok(ReserveBatch::Ready(reserved))
+        Ok(None)
     }
 
     pub fn cancel(&mut self, channel: &str, reservations: &[ReservedDelivery]) {

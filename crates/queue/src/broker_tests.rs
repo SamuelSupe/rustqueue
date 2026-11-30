@@ -186,6 +186,63 @@ async fn queued_publish_rechecks_storage_health_before_append() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_fin_respects_storage_isolation_at_the_wal_gate() {
+    let root = tempdir().unwrap();
+    let config = BrokerConfig {
+        data_path: root.path().into(),
+        ..BrokerConfig::default()
+    };
+    let broker = Broker::open(config.clone()).unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    broker
+        .publish("events", vec![vec![1]], Duration::ZERO)
+        .await
+        .unwrap();
+    let id = broker
+        .next_message("events", "workers", None)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let finish = tokio::task::block_in_place(|| {
+        let handle = broker.topic("events").unwrap();
+        let _gate = handle.channel_commit_gate.lock();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&handle) != 2 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let finish = tokio::spawn({
+            let broker = broker.clone();
+            async move { broker.finish("events", "workers", id).await }
+        });
+        // The map and this test own two handles. The worker owns the third
+        // after its initial health check and before acquiring the WAL gate.
+        while Arc::strong_count(&handle) < 3 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        broker.inner.storage_healthy.store(false, Ordering::Release);
+        finish
+    });
+    assert!(matches!(
+        finish.await.unwrap(),
+        Err(BrokerError::StorageUnavailable)
+    ));
+    drop(broker);
+    let reopened = Broker::open(config).unwrap();
+    assert_eq!(
+        reopened
+            .next_message("events", "workers", None)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        id
+    );
+}
+
 #[tokio::test]
 async fn write_ack_hides_the_unsynced_tail_until_flush() {
     let root = tempdir().unwrap();
@@ -1387,6 +1444,136 @@ async fn startup_replays_a_large_dlq_outbox_after_lowering_the_publish_limit() {
     );
 }
 
+#[tokio::test]
+async fn legacy_reopen_checks_the_delivery_budget_against_retained_messages_and_pending_dlq() {
+    for source in ["active", "sealed", "outbox"] {
+        let root = tempdir().unwrap();
+        let config = BrokerConfig {
+            data_path: root.path().into(),
+            max_message_bytes: 64,
+            delivery_inflight_bytes: 128,
+            ..BrokerConfig::default()
+        };
+        let body = vec![1; 64];
+        let broker = Broker::open(config.clone()).unwrap();
+        broker.create_channel("events", "workers").await.unwrap();
+        if source == "outbox" {
+            let entry = OutboxEntry {
+                source_topic: "retired".into(),
+                source_channel: "workers".into(),
+                message_id: 1,
+                target_topic: "events".into(),
+                body: body.clone().into(),
+            };
+            crate::outbox::store(&root.path().join("dlq-outbox"), &entry).unwrap();
+        } else {
+            broker
+                .publish("events", vec![body.clone()], Duration::ZERO)
+                .await
+                .unwrap();
+            if source == "sealed" {
+                broker
+                    .topic("events")
+                    .unwrap()
+                    .state
+                    .lock()
+                    .spill_message_metadata()
+                    .unwrap();
+            }
+        }
+        drop(broker);
+        let lower = BrokerConfig {
+            max_message_bytes: 16,
+            ..config
+        };
+        let error = Broker::open(BrokerConfig {
+            delivery_inflight_bytes: 64,
+            ..lower.clone()
+        })
+        .err()
+        .expect("undersized delivery budget must be rejected at reopen");
+        assert!(
+            matches!(error, BrokerError::InvalidRecord(_)),
+            "{source}: {error}"
+        );
+        let reopened = Broker::open(lower).unwrap();
+        let delivery = reopened
+            .next_message("events", "workers", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivery.body.as_ref(), body.as_slice(), "{source}");
+        reopened
+            .finish("events", "workers", delivery.id)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn durably_expired_bodies_do_not_block_a_smaller_delivery_budget() {
+    let root = tempdir().unwrap();
+    let config = BrokerConfig {
+        data_path: root.path().into(),
+        max_message_bytes: 64,
+        delivery_inflight_bytes: 128,
+        ..BrokerConfig::default()
+    };
+    let broker = Broker::open(config.clone()).unwrap();
+    for topic in ["active", "sealed"] {
+        broker.create_topic(topic).await.unwrap();
+        broker
+            .configure_topic_policy(
+                topic,
+                TopicPolicy {
+                    delivery_mode: DeliveryMode::TtlDiscard,
+                    message_ttl_seconds: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        broker
+            .publish(topic, vec![vec![0; 64]], Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(broker.expire_due_topics(2).await.unwrap().len(), 2);
+    for topic in ["active", "sealed"] {
+        broker
+            .configure_topic_policy(topic, TopicPolicy::default())
+            .await
+            .unwrap();
+        broker
+            .publish(topic, vec![vec![1]], Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    broker
+        .topic("sealed")
+        .unwrap()
+        .state
+        .lock()
+        .spill_message_metadata()
+        .unwrap();
+    drop(broker);
+    let reopened = Broker::open(BrokerConfig {
+        max_message_bytes: 16,
+        delivery_inflight_bytes: 32,
+        ..config
+    })
+    .unwrap();
+    for topic in ["active", "sealed"] {
+        reopened.create_channel(topic, "workers").await.unwrap();
+        let message = reopened
+            .next_message(topic, "workers", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.body.as_ref(), &[1]);
+    }
+}
+
 #[test]
 fn feature_level_two_rejects_a_delivery_budget_that_cannot_read_retained_messages() {
     let root = tempdir().unwrap();
@@ -2005,6 +2192,97 @@ async fn bounded_gc_rotates_across_topics() {
             .sum::<u64>(),
         1
     );
+}
+
+#[tokio::test]
+async fn fetch_respects_the_byte_limit_across_reservations_and_index_pages() {
+    for seal_each in [false, true] {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            max_message_bytes: 32,
+            delivery_inflight_bytes: 64,
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        broker.create_channel("events", "workers").await.unwrap();
+        for size in [12, 24, 32] {
+            broker
+                .publish("events", vec![vec![0; size]], Duration::ZERO)
+                .await
+                .unwrap();
+            if seal_each {
+                broker
+                    .topic("events")
+                    .unwrap()
+                    .state
+                    .lock()
+                    .spill_message_metadata()
+                    .unwrap();
+            }
+        }
+        for size in [12, 24, 32] {
+            // A single body larger than the requested batch size still makes progress.
+            let batch = broker
+                .fetch_batch("events", "workers", 8, 25, Duration::ZERO, None)
+                .await
+                .unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!((batch[0].body.len(), batch[0].attempts), (size, 1));
+            broker
+                .finish("events", "workers", batch[0].id)
+                .await
+                .unwrap();
+        }
+        assert_eq!(broker.delivery_budget_stats().in_flight_messages, 0);
+    }
+}
+
+#[tokio::test]
+async fn sealed_reads_make_progress_while_a_publish_reserves_the_index_cache() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        message_index_cache_bytes: 64 * 1024,
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    broker
+        .publish("events", vec![vec![1], vec![2]], Duration::ZERO)
+        .await
+        .unwrap();
+    broker
+        .topic("events")
+        .unwrap()
+        .state
+        .lock()
+        .spill_message_metadata()
+        .unwrap();
+    let _concurrent_publish = broker.inner.message_index_cache.try_reserve(4096).unwrap();
+
+    let messages = broker
+        .fetch_batch("events", "workers", 8, 16, Duration::ZERO, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.body[0])
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    broker
+        .configure_topic_policy(
+            "events",
+            TopicPolicy {
+                delivery_mode: DeliveryMode::TtlDiscard,
+                message_ttl_seconds: Some(60),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(broker.storage_healthy());
 }
 
 #[tokio::test]
@@ -3213,6 +3491,84 @@ fn runtime_integrity_errors_isolate_the_broker() {
         broker.ensure_storage_healthy(),
         Err(BrokerError::StorageUnavailable)
     ));
+}
+
+#[tokio::test]
+async fn earlier_ttl_cutoff_preserves_messages_after_an_expired_prefix() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_topic("events").await.unwrap();
+    broker
+        .configure_topic_policy(
+            "events",
+            TopicPolicy {
+                delivery_mode: DeliveryMode::TtlDiscard,
+                message_ttl_seconds: Some(3600),
+            },
+        )
+        .await
+        .unwrap();
+    broker
+        .publish("events", vec![vec![1], vec![2]], Duration::ZERO)
+        .await
+        .unwrap();
+    let handle = broker.topic("events").unwrap();
+    let mut state = handle.state.lock();
+    let first_deadline = state.next_expiration_ns().unwrap().unwrap();
+    let expired = state
+        .prepare_ttl_discard(first_deadline, 1)
+        .unwrap()
+        .unwrap();
+    state
+        .commit_ttl_discard(expired.through_position, expired.messages)
+        .unwrap();
+    assert!(state
+        .prepare_ttl_discard(first_deadline - 1, 1)
+        .unwrap()
+        .is_none());
+    assert_eq!(state.stats().unwrap().message_count, 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_ttl_sweep_keeps_unprocessed_topics_scheduled() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    for name in ["first", "second"] {
+        broker.create_topic(name).await.unwrap();
+        broker
+            .configure_topic_policy(
+                name,
+                TopicPolicy {
+                    delivery_mode: DeliveryMode::TtlDiscard,
+                    message_ttl_seconds: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        broker
+            .publish(name, vec![vec![1]], Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut sweep = Box::pin(broker.expire_due_topics(2));
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(sweep.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(sweep);
+    broker.expire_due_topics(2).await.unwrap();
+    let second = broker.filtered_stats(Some("second"), None).unwrap();
+    assert_eq!(second.topics[0].ttl_discarded_messages, 1);
 }
 
 #[tokio::test]

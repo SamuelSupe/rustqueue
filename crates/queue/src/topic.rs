@@ -72,14 +72,16 @@ impl TopicHandle {
         max_ack_gap: usize,
         storage_feature_level: u32,
         index_cache: Arc<MessageIndexCache>,
+        delivery_budget: &crate::delivery_budget::DeliveryBudget,
     ) -> Result<Arc<Self>, BrokerError> {
-        let mut topic = Topic::open(
+        let (mut topic, max_retained_body) = Topic::open(
             directory,
             max_segment_bytes,
             max_ack_gap,
             storage_feature_level,
             index_cache,
         )?;
+        delivery_budget.check_retained_payload(&topic.name, max_retained_body as usize)?;
         topic.recover_channels()?;
         if topic.channels.len() > MAX_CHANNELS_PER_TOPIC {
             return Err(BrokerError::InvalidRecord(format!(
@@ -194,7 +196,7 @@ impl Topic {
         max_ack_gap: usize,
         storage_feature_level: u32,
         index_cache: Arc<MessageIndexCache>,
-    ) -> Result<Self, BrokerError> {
+    ) -> Result<(Self, u32), BrokerError> {
         let manifest_path = directory.join("manifest");
         let mut manifest: TopicManifest = load_topic_manifest(&manifest_path)?
             .ok_or_else(|| BrokerError::InvalidRecord("topic manifest is missing".into()))?;
@@ -238,11 +240,14 @@ impl Topic {
             storage_feature_level,
         )?;
         let mut messages = MessageIndex::new(index_cache);
+        let expired_through = manifest.expired_through_position;
+        let mut max_retained_body = 0;
         for path in log.segment_paths()? {
             let immutable = log.immutable_file(&path).is_some();
             if immutable {
                 if let Some(metadata) = log.recovery_metadata_ref(&path) {
-                    if messages.recover_sealed(metadata).is_ok() {
+                    if let Ok(max_body) = messages.recover_sealed(metadata, expired_through) {
+                        max_retained_body = max_retained_body.max(max_body);
                         continue;
                     }
                 }
@@ -265,8 +270,16 @@ impl Topic {
                 let metadata = log.recovery_metadata_ref(&path).ok_or_else(|| {
                     BrokerError::InvalidRecord("sealed topic index was not persisted".into())
                 })?;
-                messages.recover_sealed(metadata)?;
+                max_retained_body =
+                    max_retained_body.max(messages.recover_sealed(metadata, expired_through)?);
             } else {
+                let max_body = path_messages
+                    .iter()
+                    .filter(|message| message.position > expired_through)
+                    .map(|message| message.payload.len)
+                    .max()
+                    .unwrap_or(0);
+                max_retained_body = max_retained_body.max(max_body);
                 messages.recover_active(path_messages)?;
             }
         }
@@ -279,7 +292,7 @@ impl Topic {
             store_atomic(&manifest_path, &manifest)?;
         }
         let published_count = manifest.next_position.saturating_sub(1);
-        Ok(Self {
+        let topic = Self {
             name: manifest.name.clone(),
             directory: directory.into(),
             manifest_path,
@@ -296,7 +309,8 @@ impl Topic {
             max_ack_gap,
             durable_channel_counters: storage_feature_level >= 2,
             published_count,
-        })
+        };
+        Ok((topic, max_retained_body))
     }
 
     fn recover_channels(&mut self) -> Result<(), BrokerError> {
@@ -632,6 +646,9 @@ impl Topic {
     }
 
     pub fn next_expiration_ns(&self) -> Result<Option<i64>, BrokerError> {
+        if self.manifest.deleted {
+            return Ok(None);
+        }
         let Some(ttl_seconds) = self.policy().ttl_seconds() else {
             return Ok(None);
         };

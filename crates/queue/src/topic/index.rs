@@ -1,5 +1,7 @@
 use super::index_cache::PageKey;
-pub(crate) use super::index_cache::{MessageIndexCache, MetadataReservation, PageRequest};
+pub(crate) use super::index_cache::{
+    LoadedPage, MessageIndexCache, MetadataReservation, PageRequest,
+};
 use super::recovery;
 use crate::model::MessageMeta;
 use crate::BrokerError;
@@ -34,6 +36,7 @@ struct SealedMessages {
 pub(crate) struct MessageIndex {
     sealed: VecDeque<SealedMessages>,
     active: VecDeque<MessageMeta>,
+    active_max_available_at_ms: i64,
     total_count: u64,
     cache: Arc<MessageIndexCache>,
 }
@@ -43,6 +46,7 @@ impl MessageIndex {
         Self {
             sealed: VecDeque::new(),
             active: VecDeque::new(),
+            active_max_available_at_ms: i64::MIN,
             total_count: 0,
             cache,
         }
@@ -51,9 +55,12 @@ impl MessageIndex {
     pub(crate) fn recover_sealed(
         &mut self,
         metadata: RecoveryMetadataRef,
-    ) -> Result<(), BrokerError> {
-        let summary = recovery::inspect(&metadata)?;
-        self.push_sealed(SealedMessages::from_summary(metadata, summary))
+        expired_through: u64,
+    ) -> Result<u32, BrokerError> {
+        let summary = recovery::inspect(&metadata, expired_through)?;
+        let max_retained = summary.max_retained_body_bytes;
+        self.push_sealed(SealedMessages::from_summary(metadata, summary))?;
+        Ok(max_retained)
     }
 
     pub(crate) fn recover_active(&mut self, messages: Vec<MessageMeta>) -> Result<(), BrokerError> {
@@ -109,6 +116,12 @@ impl MessageIndex {
                 });
         self.active
             .retain(|message| message.payload.path.as_ref() != path);
+        self.active_max_available_at_ms = self
+            .active
+            .iter()
+            .map(|message| message.available_at_ms)
+            .max()
+            .unwrap_or(i64::MIN);
         // Cold topics must not retain uncharged buffers after their metadata spills.
         self.active.shrink_to_fit();
         self.cache.release_active(count);
@@ -129,6 +142,10 @@ impl MessageIndex {
     }
 
     pub(crate) fn lookup(&self, position: u64) -> Lookup {
+        self.lookup_with_page(position, None)
+    }
+
+    pub(super) fn lookup_with_page(&self, position: u64, loaded: Option<&LoadedPage>) -> Lookup {
         if let Some(first) = self.active.front() {
             if position >= first.position {
                 let offset = position.saturating_sub(first.position) as usize;
@@ -159,7 +176,11 @@ impl MessageIndex {
             page,
         };
         let offset = (ordinal - first_ordinal) as usize;
-        if let Some(message) = self.cache.get(&key, offset) {
+        let message = match loaded.filter(|page| page.key == key) {
+            Some(page) => page.messages.get(offset).cloned(),
+            None => self.cache.get(&key, offset),
+        };
+        if let Some(message) = message {
             return if message.position == position {
                 Lookup::Found(message)
             } else {
@@ -175,8 +196,8 @@ impl MessageIndex {
     }
 
     pub(crate) fn position_by_id(&self, id: u64) -> Result<Option<u64>, BrokerError> {
-        if let Some(message) = self.active.iter().find(|message| message.id == id) {
-            return Ok(Some(message.position));
+        if let Ok(index) = self.active.binary_search_by_key(&id, |message| message.id) {
+            return Ok(Some(self.active[index].position));
         }
         let index = self.sealed.partition_point(|segment| segment.last_id < id);
         let Some(segment) = self
@@ -236,13 +257,15 @@ impl MessageIndex {
                 ordinal += length as u64;
             }
         }
-        visit_deferred_ranges(
-            self.active
-                .iter()
-                .take_while(|message| message.position <= last_position),
-            now_ms,
-            &mut visit,
-        );
+        if self.active_max_available_at_ms > now_ms {
+            visit_deferred_ranges(
+                self.active
+                    .iter()
+                    .take_while(|message| message.position <= last_position),
+                now_ms,
+                &mut visit,
+            );
+        }
         Ok(())
     }
 
@@ -338,10 +361,12 @@ impl MessageIndex {
             let message = self.load_ordinal(segment, ordinal)?;
             return Ok(Some((message.position, message.timestamp_ns)));
         }
+        let first = self
+            .active
+            .partition_point(|message| message.position <= position);
         Ok(self
             .active
-            .iter()
-            .find(|message| message.position > position)
+            .get(first)
             .map(|message| (message.position, message.timestamp_ns)))
     }
 
@@ -361,8 +386,8 @@ impl MessageIndex {
                 .saturating_add(1)
                 .saturating_sub(segment.first_position)
                 .min(segment.count);
-            if first_ordinal >= segment.count || segment.first_timestamp_ns > cutoff_ns {
-                continue;
+            if segment.first_timestamp_ns > cutoff_ns {
+                return Ok(through.map(|through| (through, messages)));
             }
             if segment.last_timestamp_ns <= cutoff_ns {
                 let expired = segment.count - first_ordinal;
@@ -408,7 +433,8 @@ impl MessageIndex {
         let end = self
             .active
             .partition_point(|message| message.timestamp_ns <= cutoff_ns);
-        let take = ((end - first_active) as u64).min(max_messages.saturating_sub(messages));
+        let take =
+            (end.saturating_sub(first_active) as u64).min(max_messages.saturating_sub(messages));
         if take > 0 {
             through = self
                 .active
@@ -420,6 +446,9 @@ impl MessageIndex {
     }
 
     pub(crate) fn count_after_position(&self, position: u64) -> u64 {
+        if position == 0 {
+            return self.total_count;
+        }
         let sealed = self
             .sealed
             .iter()
@@ -433,12 +462,10 @@ impl MessageIndex {
                 }
             })
             .sum::<u64>();
-        sealed.saturating_add(
-            self.active
-                .iter()
-                .filter(|message| message.position > position)
-                .count() as u64,
-        )
+        let first = self
+            .active
+            .partition_point(|message| message.position <= position);
+        sealed.saturating_add((self.active.len() - first) as u64)
     }
 
     /// Returns a conservative position at or before the first message newer
@@ -557,6 +584,7 @@ impl MessageIndex {
                 "topic message position ranges overlap".into(),
             ));
         }
+        let mut latest_available = self.active_max_available_at_ms;
         for message in &messages {
             if expected.is_some_and(|expected| message.position != expected) {
                 return Err(BrokerError::InvalidRecord(
@@ -564,7 +592,9 @@ impl MessageIndex {
                 ));
             }
             expected = Some(message.position.saturating_add(1));
+            latest_available = latest_available.max(message.available_at_ms);
         }
+        self.active_max_available_at_ms = latest_available;
         self.total_count = self.total_count.saturating_add(messages.len() as u64);
         self.active.extend(messages);
         Ok(())
@@ -587,9 +617,11 @@ impl MessageIndex {
             first_ordinal,
             count,
         };
-        self.cache.load_blocking(request.clone())?;
         self.cache
-            .get(&request.key, (ordinal - first_ordinal) as usize)
+            .load_blocking(request)?
+            .messages
+            .get((ordinal - first_ordinal) as usize)
+            .cloned()
             .ok_or_else(|| BrokerError::InvalidRecord("topic index page is incomplete".into()))
     }
 

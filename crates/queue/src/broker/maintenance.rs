@@ -142,29 +142,21 @@ impl Broker {
     }
 
     pub async fn expire_in_flight(&self) -> Result<usize, BrokerError> {
-        self.ensure_storage_healthy()?;
-        if !self
-            .inner
-            .topics
-            .read()
-            .values()
-            .any(|topic| topic.state.lock().has_expired_in_flight())
-        {
-            return Ok(0);
-        }
         let broker = self.clone();
-        self.storage_task(move || {
-            broker
-                .inner
-                .topics
-                .read()
-                .values()
-                .try_fold(0usize, |total, topic| {
-                    let _channel_commit_gate = topic.channel_commit_gate.lock();
-                    Ok(total.saturating_add(topic.state.lock().expire_in_flight()?))
-                })
-        })
-        .await
+        self.storage_task(move || broker.expire_in_flight_blocking())
+            .await
+    }
+
+    pub(super) fn expire_in_flight_blocking(&self) -> Result<usize, BrokerError> {
+        let topics: Vec<_> = self.inner.topics.read().values().cloned().collect();
+        let mut total = 0;
+        for topic in topics {
+            if topic.state.lock().has_expired_in_flight() {
+                let _gate = topic.channel_commit_gate.lock();
+                total += topic.state.lock().expire_in_flight()?;
+            }
+        }
+        Ok(total)
     }
 
     pub async fn expire_channel_in_flight(

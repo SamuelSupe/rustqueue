@@ -19,6 +19,11 @@ pub(super) struct PageKey {
     pub(super) page: u64,
 }
 
+pub(crate) struct LoadedPage {
+    pub(super) key: PageKey,
+    pub(super) messages: Arc<Vec<MessageMeta>>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PageRequest {
     pub(super) key: PageKey,
@@ -104,9 +109,12 @@ impl MessageIndexCache {
         &self,
         request: PageRequest,
         guard: impl Send + 'static,
-    ) -> Result<(), BrokerError> {
-        if self.state.lock().pages.contains_key(&request.key) {
-            return Ok(());
+    ) -> Result<LoadedPage, BrokerError> {
+        if let Some(messages) = self.state.lock().pages.get(&request.key).cloned() {
+            return Ok(LoadedPage {
+                key: request.key,
+                messages,
+            });
         }
         let (sender, receiver) = oneshot::channel();
         match self.sender.try_send(ReadJob {
@@ -134,8 +142,7 @@ impl MessageIndexCache {
                 "message index reader stopped",
             ))
         })??;
-        self.insert(request.key, page);
-        Ok(())
+        Ok(self.insert(request.key, page))
     }
 
     pub(super) fn get(&self, key: &PageKey, offset: usize) -> Option<MessageMeta> {
@@ -147,13 +154,15 @@ impl MessageIndexCache {
             .cloned()
     }
 
-    pub(super) fn load_blocking(&self, request: PageRequest) -> Result<(), BrokerError> {
-        if self.state.lock().pages.contains_key(&request.key) {
-            return Ok(());
+    pub(super) fn load_blocking(&self, request: PageRequest) -> Result<LoadedPage, BrokerError> {
+        if let Some(messages) = self.state.lock().pages.get(&request.key).cloned() {
+            return Ok(LoadedPage {
+                key: request.key,
+                messages,
+            });
         }
         let page = recovery::read_page(&request.metadata, request.first_ordinal, request.count)?;
-        self.insert(request.key, page);
-        Ok(())
+        Ok(self.insert(request.key, page))
     }
 
     pub(super) fn invalidate(&self, segment: &Path) {
@@ -241,13 +250,20 @@ impl MessageIndexCache {
         state.bytes.saturating_add(state.active_bytes)
     }
 
-    fn insert(&self, key: PageKey, page: Vec<MessageMeta>) {
-        let page = Arc::new(page);
-        let bytes = page_bytes(&page);
+    fn insert(&self, key: PageKey, messages: Vec<MessageMeta>) -> LoadedPage {
+        let bytes = page_bytes(&messages);
+        let page = LoadedPage {
+            key,
+            messages: Arc::new(messages),
+        };
         let mut state = self.state.lock();
-        if bytes > state.max_bytes || state.pages.contains_key(&key) {
-            return;
+        if let Some(messages) = state.pages.get(&page.key) {
+            return LoadedPage {
+                key: page.key,
+                messages: Arc::clone(messages),
+            };
         }
+        // The caller can use its verified page even when publishers occupy the cache.
         evict_until_available(&mut state, bytes);
         if state
             .bytes
@@ -256,11 +272,14 @@ impl MessageIndexCache {
             .saturating_add(bytes)
             > state.max_bytes
         {
-            return;
+            return page;
         }
         state.bytes = state.bytes.saturating_add(bytes);
-        state.order.push_back(key.clone());
-        state.pages.insert(key, page);
+        state.order.push_back(page.key.clone());
+        state
+            .pages
+            .insert(page.key.clone(), Arc::clone(&page.messages));
+        page
     }
 }
 

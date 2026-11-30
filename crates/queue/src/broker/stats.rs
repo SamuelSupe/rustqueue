@@ -2,6 +2,34 @@ use super::*;
 use crate::model::{BrokerStats, QueueAggregateStats, TopicStats};
 
 impl Broker {
+    /// Settles timed-out reservations and reads exact queue stats on a blocking worker.
+    pub async fn settled_filtered_stats(
+        &self,
+        topic: Option<String>,
+        channel: Option<String>,
+    ) -> Result<BrokerStats, BrokerError> {
+        let broker = self.clone();
+        self.storage_task(move || {
+            broker.expire_in_flight_blocking()?;
+            broker.filtered_stats(topic.as_deref(), channel.as_deref())
+        })
+        .await
+    }
+
+    /// Settles timeouts and collects the aggregate and requested metric series on a blocking worker.
+    pub async fn settled_metrics_stats(
+        &self,
+        detailed: bool,
+        max_series: usize,
+    ) -> Result<BrokerStats, BrokerError> {
+        let broker = self.clone();
+        self.storage_task(move || {
+            broker.expire_in_flight_blocking()?;
+            broker.metrics_stats(detailed, max_series)
+        })
+        .await
+    }
+
     /// Returns an exact snapshot, or a storage error if deferred metadata cannot
     /// be read. Integrity errors also isolate the Broker through storage health.
     pub fn stats(&self) -> Result<BrokerStats, BrokerError> {
@@ -99,6 +127,34 @@ impl Broker {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn stats_waiting_on_storage_leave_the_single_runtime_thread_available() {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        let topic = broker.get_or_create_topic("events").unwrap();
+        let (held, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _guard = topic.state.lock();
+            held.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+        });
+        ready.recv().unwrap();
+        let mut stats = std::pin::pin!(broker.settled_filtered_stats(None, None));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(stats.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        release.send(()).unwrap();
+        assert_eq!(stats.await.unwrap().aggregate.topic_count, 1);
+        writer.join().unwrap();
+    }
 
     #[tokio::test]
     async fn filtered_stats_only_return_the_requested_topic_and_channel() {

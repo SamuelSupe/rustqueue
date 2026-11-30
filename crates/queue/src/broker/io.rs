@@ -293,6 +293,9 @@ impl Broker {
         {
             return Ok(false);
         }
+        self.inner
+            .delivery_budget
+            .check_retained_payload(target_topic, body.len())?;
         let entry = OutboxEntry {
             source_topic: source_topic.into(),
             source_channel: source_channel.into(),
@@ -454,6 +457,9 @@ impl Broker {
                 crate::outbox::remove(&path)?;
                 continue;
             }
+            self.inner
+                .delivery_budget
+                .check_retained_payload(&entry.target_topic, entry.body.len())?;
             if let Err(error) =
                 self.publish_durable_body_sync(&entry.target_topic, &[entry.body], Duration::ZERO)
             {

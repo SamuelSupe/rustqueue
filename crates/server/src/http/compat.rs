@@ -128,14 +128,15 @@ pub(super) async fn nodes(State(state): State<AppState>) -> Json<Value> {
 }
 
 pub(super) async fn metrics_handler(State(state): State<AppState>) -> Response {
-    if let Err(error) = state.broker.expire_in_flight().await {
-        return ApiError::from(error).into_response();
-    }
     let mut output = state.metrics.render();
-    let queue_stats = match state.broker.metrics_stats(
-        state.config.metrics.detailed_queue_metrics,
-        state.config.metrics.max_detailed_series,
-    ) {
+    let queue_stats = match state
+        .broker
+        .settled_metrics_stats(
+            state.config.metrics.detailed_queue_metrics,
+            state.config.metrics.max_detailed_series,
+        )
+        .await
+    {
         Ok(stats) => stats,
         Err(error) => return ApiError::from(error).into_response(),
     };
