@@ -11,14 +11,14 @@
 [NSQ performance boundaries](docs/architecture/nsq-performance.md) ·
 [Kubernetes operations](docs/operations/kubernetes.md) ·
 [Console operations](docs/operations/console.md) ·
-[v0.11.0 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.0)
+[v0.11.1 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.1)
 
-RustQueue 0.11.0 is a Kubernetes-native, NSQ V2-compatible message queue for
+RustQueue 0.11.1 is a Kubernetes-native, NSQ V2-compatible message queue for
 trusted internal networks. It is written in Rust and uses a deliberately
 simple share-nothing model: each Broker owns one durable RWO PVC, while
 Kubernetes provides scheduling, rollout and discovery.
 
-> Current release: [v0.11.0](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.0).
+> Current release: [v0.11.1](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.1).
 > RustQueue is a production candidate for workloads that accept single-PVC
 > durability and at-least-once delivery. It does not replicate messages between
 > Brokers and is not an HA replacement for a replicated log.
@@ -45,44 +45,41 @@ messages stored on that Broker are lost. Configure disk pressure protection,
 monitor the exported metrics, and choose PVC/storage failure policies that fit
 your workload before deploying to production.
 
-## What's new in 0.11.0
+## What's new in 0.11.1
 
-- **Optional Linux io_uring storage I/O.** Enable it through TOML, an environment
-  variable, or Helm for concurrent independent payload reads and multi-Channel
-  WAL syncs. It defaults to off; unavailable kernel/container support produces
-  an explicit startup error.
-- **Bounded reads and fewer large copies.** Existing worker, queue, descriptor,
-  buffer and delivery budgets remain in force. Isolated bodies above 2 MiB
-  reuse their verified read buffer instead of allocating and copying it again.
-- **Visible configuration and compatible recovery.** Startup logs, Broker stats
-  and Prometheus expose the selected backend. The v7 disk format, CRC checks,
-  durable ACK contract and restart with io_uring disabled remain compatible.
+- **Delivery under cache pressure.** One byte budget covers a fetch across
+  index pages. A verified page stays available to the reader during cache
+  eviction, and the payload cache accounts for the overhead of tiny entries.
+- **Durable recovery and TTL.** A new Topic's parent directory is synced before
+  its first durable publish acknowledgement. Queued FIN and REQ recheck
+  storage health. Interrupted TTL sweeps leave pending Topics scheduled, and a
+  backwards clock adjustment cannot advance the durable discard position.
+- **Delayed requeues and monitoring.** Ready deliveries avoid scanning future
+  REQ deadlines. Stats reads wait for storage on blocking workers, and
+  Discovery can detect catalog changes concurrent with a registry snapshot.
 
-Performance depends on storage and workload. Exploratory runs showed a benefit
-for large-body reads, but no reliable general TCP gain; io_uring remains opt-in.
-See the [v0.11.0 release notes](docs/releases/v0.11.0.md),
-[io_uring configuration and validation](docs/architecture/io-uring.md), and
-[NSQ performance boundaries](docs/architecture/nsq-performance.md).
+See the [v0.11.1 release notes](docs/releases/v0.11.1.md) and the
+[optional io_uring configuration](docs/architecture/io-uring.md).
 
-## Download 0.11.0
+## Download 0.11.1
 
 Every release contains native Linux binaries, the Console UI, source, the Helm
 Chart and a checksum manifest:
 
 | Asset | Contents |
 | --- | --- |
-| `rustqueue-0.11.0-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI and example configuration |
-| `rustqueue-0.11.0-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI and example configuration |
-| `rustqueue-0.11.0-source.tar.gz` | Source archive for the tagged commit |
-| `rustqueue-0.11.0.tgz` | Helm Chart |
-| `SHA256SUMS-0.11.0` | SHA-256 checksums for every downloadable artifact |
+| `rustqueue-0.11.1-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI and example configuration |
+| `rustqueue-0.11.1-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI and example configuration |
+| `rustqueue-0.11.1-source.tar.gz` | Source archive for the tagged commit |
+| `rustqueue-0.11.1.tgz` | Helm Chart |
+| `SHA256SUMS-0.11.1` | SHA-256 checksums for every downloadable artifact |
 
 ```sh
 arch="$(uname -m)"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.0/rustqueue-0.11.0-linux-${arch}.tar.gz"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.0/SHA256SUMS-0.11.0"
-sha256sum --check --ignore-missing SHA256SUMS-0.11.0
-tar -xzf "rustqueue-0.11.0-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.1/rustqueue-0.11.1-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.1/SHA256SUMS-0.11.1"
+sha256sum --check --ignore-missing SHA256SUMS-0.11.1
+tar -xzf "rustqueue-0.11.1-linux-${arch}.tar.gz"
 ```
 
 ## Architecture
@@ -152,16 +149,23 @@ operator -> eligible nodes -> StatefulSet ordinal + retained RWO PVC
   instead of copying every skipped deadline into Channel requeue state.
   Recovery compacts legacy DPUB scan entries against bounded metadata pages,
   preserving explicit REQ targets and lost-position fences. Explicit client
-  REQ deadlines remain durable. Publish admission is
-  governed by the configured PVC
-  watermarks, not by an arbitrary number of messages.
+  REQ deadlines remain durable. Each Channel indexes them by deadline so
+  consumers can fetch ready messages while earlier messages await retry.
+  Publish admission follows the configured PVC watermarks.
 - GC locates retention boundaries by monotonic indexes instead of rescanning a
   full backlog every five seconds. A normal tick rotates across at most 128
   Topics, and it seals an active segment only when that whole tail is already
   reclaimable. Scrub snapshots immutable files under the Topic lock, then
   verifies them lock-free with a default 64 MiB/s I/O limit.
-- Slow consumers share a 512 MiB node-wide delivery working-set budget; each
-  connection can request at most 32 MiB of payload. A separate node-wide
+- Slow consumers share a 512 MiB node-wide delivery working-set budget. The
+  per-connection batch target defaults to 32 MiB and applies across segment
+  and index-page boundaries. A larger single message can travel alone within
+  the node budget. When reducing publish limits, keep the node delivery budget
+  at least twice the largest retained body. On startup the Broker checks
+  retained messages and pending dead-letter transfers and reports the required
+  capacity if the configured budget is too small.
+  The payload cache charges body bytes and per-entry metadata
+  against `storage.entry_cache_bytes`, including for tiny bodies. A separate node-wide
   in-flight message budget defaults to 262,144 slots
   (`limits.node_delivery_inflight_messages`) and can be overridden with
   `RUSTQUEUE_NODE_DELIVERY_INFLIGHT_MESSAGES`. Each reserved message consumes
@@ -375,7 +379,7 @@ kubectl label node worker-1 rustqueue.io/eligible=true
 
 helm upgrade --install rustqueue deploy/helm/rustqueue \
   --namespace rustqueue --create-namespace \
-  --set queue.image=registry.example/rustqueue:0.11.0 \
+  --set queue.image=registry.example/rustqueue:0.11.1 \
   --set queue.storageClassName=ssd-rwo
 ```
 
@@ -637,7 +641,7 @@ long-term integrity; it does not qualify saturation throughput. Inspect the
 report's duplicates, publish errors and unconfirmed deliveries as well as its
 exit status, missing messages and final Broker backlog.
 
-The v0.11.0 CI/CD workflow publishes a Release only after the non-Kubernetes
+The v0.11.1 CI/CD workflow publishes a Release only after the non-Kubernetes
 release gate, both native Linux builds, packaging and checksum verification
 succeed. The v0.8.0 Kodo compatibility baseline additionally passed the
 unmodified Kodo source replay, an exact 104,857,500-byte `PUB`/`DPUB` with one

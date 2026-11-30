@@ -86,9 +86,11 @@ pub(crate) struct ChannelState {
     // DPUB deadlines already live in shared Topic metadata. One rewind point
     // avoids copying every skipped deadline into each Channel's requeue state.
     deferred_scan: Option<(u64, i64)>,
-    in_flight: HashMap<u64, InFlight>,
+    in_flight: BTreeMap<u64, InFlight>,
     in_flight_ids: HashMap<u64, u64>,
     in_flight_deadlines: BTreeSet<(Instant, u64, u64)>,
+    // Only due REQs join redelivery. Its position order also covers timeout and disconnect.
+    requeue_deadlines: BTreeSet<(i64, u64)>,
     redelivery: BTreeSet<u64>,
     attempts: HashMap<u64, u16>,
     max_ack_gap: usize,
@@ -99,15 +101,15 @@ pub(crate) struct ChannelState {
     absent_ranges: Arc<[(u64, u64)]>,
 }
 
-pub(crate) enum MessageAvailability {
-    Ready(i64),
-    Missing,
+pub(crate) enum MessageAvailability<T, M> {
+    Ready(i64, T),
+    Missing(M),
     Absent,
 }
 
-pub(crate) enum NextCandidate {
-    Ready(u64),
-    Load(u64),
+pub(crate) enum NextCandidate<T, M> {
+    Ready(T),
+    Load(M),
     None,
 }
 
@@ -124,9 +126,10 @@ impl ChannelState {
             message_count_origin_position: barrier_position,
             next_position: barrier_position.saturating_add(1),
             deferred_scan: None,
-            in_flight: HashMap::new(),
+            in_flight: BTreeMap::new(),
             in_flight_ids: HashMap::new(),
             in_flight_deadlines: BTreeSet::new(),
+            requeue_deadlines: BTreeSet::new(),
             redelivery: BTreeSet::new(),
             attempts: HashMap::new(),
             max_ack_gap: max_ack_gap.max(1),
@@ -152,7 +155,11 @@ impl ChannelState {
             ));
         }
         let next_position = checkpoint.ack_floor_position.saturating_add(1);
-        let redelivery = checkpoint.requeued_until.keys().copied().collect();
+        let requeue_deadlines = checkpoint
+            .requeued_until
+            .iter()
+            .map(|(&position, &until)| (until, position))
+            .collect();
         Ok(Self {
             name: checkpoint.name,
             barrier_position: checkpoint.barrier_position,
@@ -164,10 +171,11 @@ impl ChannelState {
             message_count_origin_position,
             next_position,
             deferred_scan: None,
-            in_flight: HashMap::new(),
+            in_flight: BTreeMap::new(),
             in_flight_ids: HashMap::new(),
             in_flight_deadlines: BTreeSet::new(),
-            redelivery,
+            requeue_deadlines,
+            redelivery: BTreeSet::new(),
             attempts: checkpoint.attempts.into_iter().collect(),
             max_ack_gap: max_ack_gap.max(1),
             requeue_count: checkpoint.requeue_count,
@@ -192,6 +200,7 @@ impl ChannelState {
             // a delivery attempt. Explicit REQ state keeps its own deadline.
             if !self.attempts.contains_key(&position) && available_at(position)? == Some(until) {
                 self.requeued_until.remove(&position);
+                self.requeue_deadlines.remove(&(until, position));
                 self.redelivery.remove(&position);
             }
         }
@@ -232,8 +241,11 @@ impl ChannelState {
                 let already_applied = self.requeued_until.get(&position) == Some(&available_at_ms)
                     && self.attempts.get(&position) == Some(&attempts);
                 self.remove_in_flight(position);
-                self.redelivery.insert(position);
-                self.requeued_until.insert(position, available_at_ms);
+                self.redelivery.remove(&position);
+                if let Some(previous) = self.requeued_until.insert(position, available_at_ms) {
+                    self.requeue_deadlines.remove(&(previous, position));
+                }
+                self.requeue_deadlines.insert((available_at_ms, position));
                 self.attempts.insert(position, attempts);
                 if let Some(count) = cumulative_count {
                     self.requeue_count = self.requeue_count.max(count);
@@ -249,13 +261,14 @@ impl ChannelState {
                     .retain(|position| *position > through_position);
                 self.requeued_until
                     .retain(|position, _| *position > through_position);
+                self.requeue_deadlines
+                    .retain(|(_, position)| *position > through_position);
                 self.attempts
                     .retain(|position, _| *position > through_position);
                 let removed: Vec<_> = self
                     .in_flight
-                    .keys()
-                    .copied()
-                    .filter(|position| *position <= through_position)
+                    .range(..=through_position)
+                    .map(|(&position, _)| position)
                     .collect();
                 for position in removed {
                     self.remove_in_flight(position);
@@ -270,12 +283,12 @@ impl ChannelState {
         }
     }
 
-    pub fn next_candidate(
+    pub fn next_candidate<T, M>(
         &mut self,
         now_ms: i64,
         last_position: u64,
-        available_at: impl Fn(u64) -> MessageAvailability,
-    ) -> NextCandidate {
+        available_at: impl Fn(u64) -> MessageAvailability<T, M>,
+    ) -> NextCandidate<T, M> {
         if self.paused {
             return NextCandidate::None;
         }
@@ -286,6 +299,13 @@ impl ChannelState {
                     .min(first.max(self.ack_floor_position.saturating_add(1)));
                 self.deferred_scan = None;
             }
+        }
+        while let Some(&(until, position)) = self.requeue_deadlines.first() {
+            if until > now_ms {
+                break;
+            }
+            self.requeue_deadlines.pop_first();
+            self.redelivery.insert(position);
         }
         let mut cursor = std::ops::Bound::Unbounded;
         while let Some(position) = self
@@ -302,26 +322,27 @@ impl ChannelState {
                 self.advance_ack_floor();
                 continue;
             }
-            if self
+            // A backwards wall-clock adjustment can make a promoted REQ future again.
+            if let Some(&until) = self
                 .requeued_until
                 .get(&position)
-                .copied()
-                .unwrap_or_default()
-                > now_ms
+                .filter(|until| **until > now_ms)
             {
+                self.redelivery.remove(&position);
+                self.requeue_deadlines.insert((until, position));
                 continue;
             }
             match available_at(position) {
-                MessageAvailability::Ready(available) if available <= now_ms => {
+                MessageAvailability::Ready(available, value) if available <= now_ms => {
                     self.redelivery.remove(&position);
                     self.requeued_until.remove(&position);
-                    return NextCandidate::Ready(position);
+                    return NextCandidate::Ready(value);
                 }
-                MessageAvailability::Missing => return NextCandidate::Load(position),
+                MessageAvailability::Missing(request) => return NextCandidate::Load(request),
                 MessageAvailability::Absent => {
                     self.acknowledge(position);
                 }
-                MessageAvailability::Ready(_) => {}
+                MessageAvailability::Ready(..) => {}
             }
         }
         while self.next_position <= last_position {
@@ -338,13 +359,14 @@ impl ChannelState {
                 || self.acknowledged.contains(&position)
                 || self.in_flight.contains_key(&position)
                 || self.redelivery.contains(&position)
+                || self.requeued_until.contains_key(&position)
             {
                 self.next_position = self.next_position.saturating_add(1);
                 continue;
             }
-            let available = match available_at(position) {
-                MessageAvailability::Ready(available) => available,
-                MessageAvailability::Missing => return NextCandidate::Load(position),
+            let (available, value) = match available_at(position) {
+                MessageAvailability::Ready(available, value) => (available, value),
+                MessageAvailability::Missing(request) => return NextCandidate::Load(request),
                 MessageAvailability::Absent => {
                     self.next_position = self.next_position.saturating_add(1);
                     self.acknowledge(position);
@@ -359,7 +381,7 @@ impl ChannelState {
                 });
                 continue;
             }
-            return NextCandidate::Ready(position);
+            return NextCandidate::Ready(value);
         }
         NextCandidate::None
     }
@@ -376,6 +398,8 @@ impl ChannelState {
             .retain(|position| !position_in_ranges(&ranges, *position));
         self.requeued_until
             .retain(|position, _| !position_in_ranges(&ranges, *position));
+        self.requeue_deadlines
+            .retain(|(_, position)| !position_in_ranges(&ranges, *position));
         self.attempts
             .retain(|position, _| !position_in_ranges(&ranges, *position));
         self.absent_ranges = ranges;
@@ -535,7 +559,9 @@ impl ChannelState {
     }
 
     pub fn first_in_flight_position(&self) -> Option<u64> {
-        self.in_flight.keys().copied().min()
+        self.in_flight
+            .first_key_value()
+            .map(|(&position, _)| position)
     }
 
     pub fn stats(
@@ -599,8 +625,8 @@ impl ChannelState {
             .count() as u64;
         let in_flight = self
             .in_flight
-            .keys()
-            .filter(|position| (first..=last).contains(position) && !self.is_absent(**position))
+            .range(first..=last)
+            .filter(|(position, _)| !self.is_absent(**position))
             .count() as u64;
         // Legacy checkpoints can contain DPUB scan deadlines. Exclude these
         // and any overlapping explicit REQ deadline from the Topic count.
@@ -628,7 +654,9 @@ impl ChannelState {
     fn acknowledge(&mut self, position: u64) {
         self.remove_in_flight(position);
         self.redelivery.remove(&position);
-        self.requeued_until.remove(&position);
+        if let Some(until) = self.requeued_until.remove(&position) {
+            self.requeue_deadlines.remove(&(until, position));
+        }
         self.attempts.remove(&position);
         if position <= self.ack_floor_position {
             return;
@@ -676,8 +704,10 @@ impl ChannelState {
         if first > last {
             return 0;
         }
-        self.absent_ranges
+        let start = self.absent_ranges.partition_point(|(_, end)| *end < first);
+        self.absent_ranges[start..]
             .iter()
+            .take_while(|(start, _)| *start <= last)
             .map(|(range_first, range_last)| {
                 let overlap_first = first.max(*range_first);
                 let overlap_last = last.min(*range_last);
@@ -750,11 +780,52 @@ impl ChannelRuntime {
 mod tests {
     use super::*;
 
+    type Availability = MessageAvailability<u64, u64>;
+
+    #[test]
+    fn requeue_order_survives_new_deadlines_recovery_and_clock_changes() {
+        let mut channel = ChannelState::new("workers".into(), 0, false, 16);
+        for (position, until) in [(1, 20), (2, 10), (3, 20), (2, 30)] {
+            channel.apply(&ChannelCommand::Requeue {
+                position,
+                message_id: position,
+                available_at_ms: until,
+                attempts: 1,
+                cumulative_count: None,
+            });
+        }
+        let mut channel = ChannelState::from_checkpoint(channel.checkpoint(), 16).unwrap();
+        let ready = |position| Availability::Ready(0, position);
+        assert!(matches!(
+            channel.next_candidate(10, 4, ready),
+            NextCandidate::Ready(4)
+        ));
+        assert!(matches!(
+            channel.next_candidate(20, 4, ready),
+            NextCandidate::Ready(1)
+        ));
+        assert!(matches!(
+            channel.next_candidate(15, 4, ready),
+            NextCandidate::None
+        ));
+        assert!(matches!(
+            channel.next_candidate(20, 4, ready),
+            NextCandidate::Ready(3)
+        ));
+        channel.apply(&ChannelCommand::Empty {
+            through_position: 4,
+        });
+        assert!(matches!(
+            channel.next_candidate(30, 4, ready),
+            NextCandidate::None
+        ));
+    }
+
     #[test]
     fn deferred_scan_window_stays_compact_and_preserves_requeue_after_recovery() {
         let last = 65_536;
         let availability =
-            |position| MessageAvailability::Ready(if position == last { 150 } else { 200 });
+            |position| Availability::Ready(if position == last { 150 } else { 200 }, position);
         let mut channel = ChannelState::new("workers".into(), 0, false, last as usize);
         assert!(matches!(
             channel.next_candidate(100, last, availability),
@@ -829,15 +900,15 @@ mod tests {
         let mut channel = ChannelState::new("workers".into(), 10, false, 8);
         assert!(matches!(
             channel.next_candidate(0, 14, |position| match position {
-                11 => MessageAvailability::Ready(30),
-                12 => MessageAvailability::Missing,
+                11 => Availability::Ready(30, position),
+                12 => Availability::Missing(position),
                 _ => panic!("scan must stop at the cache miss"),
             }),
             NextCandidate::Load(12)
         ));
         assert!(matches!(
             channel.next_candidate(35, 14, |position| match position {
-                11 => MessageAvailability::Ready(30),
+                11 => Availability::Ready(30, position),
                 _ => panic!("due message must be revisited before the missing page"),
             }),
             NextCandidate::Ready(11)
@@ -849,8 +920,8 @@ mod tests {
         });
         assert!(matches!(
             channel.next_candidate(35, 14, |position| match position {
-                12 => MessageAvailability::Ready(40),
-                13 => MessageAvailability::Ready(0),
+                12 => Availability::Ready(40, position),
+                13 => Availability::Ready(0, position),
                 _ => panic!("scan must stop at the ready message"),
             }),
             NextCandidate::Ready(13)
@@ -861,7 +932,7 @@ mod tests {
         assert!(matches!(
             channel.next_candidate(45, 14, |position| {
                 assert_eq!(position, 14);
-                MessageAvailability::Ready(0)
+                Availability::Ready(0, position)
             }),
             NextCandidate::Ready(14)
         ));
@@ -877,7 +948,7 @@ mod tests {
 
         assert!(matches!(
             channel.next_candidate(0, 11, |position| match position {
-                1 | 11 => MessageAvailability::Ready(0),
+                1 | 11 => Availability::Ready(0, position),
                 _ => panic!("known gaps must not be looked up"),
             }),
             NextCandidate::Ready(1)
@@ -885,7 +956,7 @@ mod tests {
         channel.reserve(1, 100, Duration::from_secs(30));
         assert!(matches!(
             channel.next_candidate(0, 11, |position| match position {
-                1 | 11 => MessageAvailability::Ready(0),
+                1 | 11 => Availability::Ready(0, position),
                 _ => panic!("known gaps must not be looked up"),
             }),
             NextCandidate::Ready(11)

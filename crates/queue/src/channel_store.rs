@@ -561,14 +561,13 @@ mod tests {
         let stats = recovered.stats(1, 0, 0);
         assert_eq!(stats.requeue_count, 1);
         assert_eq!(stats.timeout_count, 2);
+        let available = |position| crate::channel::MessageAvailability::<_, ()>::Ready(0, position);
         assert!(matches!(
-            recovered.next_candidate(0, 1, |_| crate::channel::MessageAvailability::Ready(0)),
+            recovered.next_candidate(0, 1, available),
             crate::channel::NextCandidate::None
         ));
         assert!(matches!(
-            recovered.next_candidate(1_000, 1, |_| {
-                crate::channel::MessageAvailability::Ready(0)
-            }),
+            recovered.next_candidate(1_000, 1, available),
             crate::channel::NextCandidate::Ready(1)
         ));
     }

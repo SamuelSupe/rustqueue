@@ -359,6 +359,10 @@ impl Broker {
             config.payload_read_queue,
             Arc::clone(&storage_healthy),
         );
+        let delivery_budget = DeliveryBudget::new(
+            config.delivery_inflight_bytes,
+            config.delivery_inflight_messages,
+        );
         let mut topics = HashMap::new();
         for entry in std::fs::read_dir(&topics_root)? {
             let entry = entry?;
@@ -377,6 +381,7 @@ impl Broker {
                 config.max_ack_gap,
                 compatibility.active_writer_feature_level,
                 Arc::clone(&message_index_cache),
+                &delivery_budget,
             )?;
             let name = handle.state.lock().name.clone();
             if topics.insert(name.clone(), handle).is_some() {
@@ -392,6 +397,9 @@ impl Broker {
                 config.max_topics
             )));
         }
+        // A process may have stopped between creating a Topic and syncing its
+        // parent. Make the recovered directory entries durable before serving.
+        std::fs::File::open(&topics_root)?.sync_all()?;
         // A topic/channel mutation is persisted before its registry revision.
         // If the final revision write failed, the durable catalog can be newer
         // than the revision observed by discovery (including an empty catalog
@@ -409,10 +417,6 @@ impl Broker {
         let channel_groups = channel_commit::ChannelGroups::new(
             config.max_publish_workers,
             config.publish_worker_idle,
-        );
-        let delivery_budget = DeliveryBudget::new(
-            config.delivery_inflight_bytes,
-            config.delivery_inflight_messages,
         );
         let broker = Self {
             inner: Arc::new(BrokerInner {

@@ -16,8 +16,11 @@ impl Broker {
                 return Ok(reservation);
             }
             let mut topics: Vec<_> = self.inner.topics.read().values().cloned().collect();
-            topics
-                .sort_by_key(|topic| std::cmp::Reverse(topic.state.lock().active_metadata_count()));
+            // Publishers can change a tail between comparisons. Snapshot each
+            // key once so sorting has a consistent order and takes one lock per Topic.
+            topics.sort_by_cached_key(|topic| {
+                std::cmp::Reverse(topic.state.lock().active_metadata_count())
+            });
             let mut progressed = false;
             for topic in topics {
                 let _commit_gate = topic.commit_gate.lock();

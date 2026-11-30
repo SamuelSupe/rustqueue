@@ -173,6 +173,10 @@ impl Broker {
         };
         let _channel_commit_gate = handle.channel_commit_gate.lock();
         let mut topic_state = handle.state.lock();
+        if let Err(error) = self.ensure_storage_healthy() {
+            fail_requests(requests, &error);
+            return;
+        }
         let mut pending = Vec::with_capacity(requests.len());
         let mut touched = BTreeSet::new();
         let mut requests = requests.into_iter();

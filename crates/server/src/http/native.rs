@@ -65,8 +65,9 @@ pub(super) async fn registry(
         &[&state.tokens.registry, &state.tokens.console],
         "registry or console",
     )?;
-    state.broker.expire_in_flight().await?;
-    let stats = state.broker.stats()?;
+    // A concurrent catalog change must leave a newer head revision for Discovery to poll.
+    let revision = state.broker.registry_revision();
+    let stats = state.broker.settled_filtered_stats(None, None).await?;
     let topics = registry_topics(&stats);
     let (stored_messages, depth, in_flight) = backlog(&stats);
     let process_ready = state.accepting.load(Ordering::Acquire);
@@ -85,7 +86,7 @@ pub(super) async fn registry(
     let binary = crate::config::runtime_capabilities();
     Ok(Json(json!({
         "format": 7,
-        "revision": state.broker.registry_revision(),
+        "revision": revision,
         "node_id": state.config.node.id,
         "ready": consume_ready,
         "publish_ready": publish_ready,
@@ -171,8 +172,7 @@ pub(super) async fn drain_status(
         &[&state.tokens.registry, &state.tokens.console],
         "registry or console",
     )?;
-    state.broker.expire_in_flight().await?;
-    let stats = state.broker.metrics_stats(false, 0)?;
+    let stats = state.broker.settled_metrics_stats(false, 0).await?;
     let (stored_messages, depth, in_flight) = backlog(&stats);
     let draining = !state.accepting.load(Ordering::Acquire);
     let delivery_frozen = !state.delivering.load(Ordering::Acquire);
@@ -214,8 +214,7 @@ pub(super) async fn set_drain(
         freeze_deliveries = request.freeze_deliveries,
         "broker drain state changed"
     );
-    state.broker.expire_in_flight().await?;
-    let stats = state.broker.metrics_stats(false, 0)?;
+    let stats = state.broker.settled_metrics_stats(false, 0).await?;
     let (stored_messages, depth, in_flight) = backlog(&stats);
     let publish_inflight_bytes = state.metrics.publish_inflight_bytes.load(Ordering::Acquire);
     let delivery_frozen = !state.delivering.load(Ordering::Acquire);
@@ -244,10 +243,10 @@ pub(super) async fn native_stats(
     State(state): State<AppState>,
     Query(query): Query<StatsQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    state.broker.expire_in_flight().await?;
     let filtered = state
         .broker
-        .filtered_stats(query.topic.as_deref(), query.channel.as_deref())?;
+        .settled_filtered_stats(query.topic, query.channel)
+        .await?;
     Ok(Json(json!({
         "complete": true,
         "node_id": state.config.node.id,
@@ -261,11 +260,10 @@ pub(super) async fn observe(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&headers, &state.tokens.console, "console")?;
-    state.broker.expire_in_flight().await?;
-    let stats = state.broker.stats()?;
+    let mut value = observation_head(&state);
+    let stats = state.broker.settled_filtered_stats(None, None).await?;
     let segment_count = stats.aggregate.segment_count;
     let segment_bytes = stats.aggregate.segment_bytes;
-    let mut value = observation_head(&state);
     let object = value
         .as_object_mut()
         .expect("observation head is an object");

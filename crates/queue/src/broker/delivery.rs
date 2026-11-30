@@ -2,7 +2,6 @@ use super::*;
 use crate::delivery_guard::DeliveryGuard;
 use crate::model::{Delivery, DeliveryBatch, ReservedDelivery};
 use crate::payload_reader::PathLease;
-use crate::topic::delivery::ReserveBatch;
 
 impl Broker {
     pub async fn fetch_batch(
@@ -82,10 +81,16 @@ impl Broker {
         };
         let hold = hold.expect("delivery payload read returns its byte-budget hold");
         self.expire_topic_if_due(topic).await?;
-        if batch.items.iter().any(|reservation| {
-            self.delivery_expiration_ns(topic, reservation.timestamp_ns)
-                .is_ok_and(|deadline| deadline.is_some_and(|deadline| deadline <= now_ns()))
-        }) {
+        let expired = {
+            let state = handle.state.lock();
+            let now = now_ns();
+            batch.items.iter().any(|item| {
+                state
+                    .expiration_ns_for_timestamp(item.timestamp_ns)
+                    .is_some_and(|deadline| deadline <= now)
+            })
+        };
+        if expired {
             return Ok(DeliveryBatch::new(Vec::new(), DeliveryGuard::empty()));
         }
         let handle = Arc::clone(&batch.handle);
@@ -115,86 +120,55 @@ impl Broker {
         timeout: Duration,
     ) -> Result<ReservedBatch, BrokerError> {
         let mut batch = ReservedBatch::new(handle, channel);
+        let mut loaded = None;
         for _ in 0..=max_messages {
-            let remaining_messages = max_messages.saturating_sub(batch.len());
-            if remaining_messages == 0 {
-                break;
-            }
-            let handle = Arc::clone(&batch.handle);
-            let action = {
+            let (request, read_lease) = {
                 let topic_lock_started = Instant::now();
-                let mut topic_state = handle.state.lock();
+                let mut topic_state = batch.handle.state.lock();
                 self.inner
                     .metrics
                     .delivery_topic_lock_wait
                     .observe(topic_lock_started.elapsed());
                 let _topic_lock_hold = self.inner.metrics.delivery_topic_lock_hold.timer();
                 self.ensure_management_access(topic, Some(channel))?;
-                let action = topic_state.reserve_batch(
+                let start = batch.items.len();
+                let request = topic_state.reserve_batch(
                     channel,
-                    remaining_messages,
-                    max_bytes.saturating_sub(batch.payload_bytes()).max(1),
+                    &mut batch.items,
+                    (max_messages, max_bytes),
                     timeout,
                     &self.inner.delivery_budget,
+                    loaded.take().as_ref(),
                 )?;
-                let mut paths = match &action {
-                    ReserveBatch::Ready(reserved) => reserved
-                        .iter()
-                        .map(|reservation| reservation.payload.path.as_ref().clone())
-                        .collect::<Vec<_>>(),
-                    ReserveBatch::Load { reserved, request } => {
-                        let mut paths = reserved
-                            .iter()
-                            .map(|reservation| reservation.payload.path.as_ref().clone())
-                            .collect::<Vec<_>>();
-                        paths.push(request.segment_path().to_path_buf());
-                        paths
-                    }
-                };
-                paths.sort();
-                paths.dedup();
+                let mut paths: Vec<_> = batch.items[start..]
+                    .iter()
+                    .map(|item| item.payload.path.as_ref().clone())
+                    .collect();
                 if !paths.is_empty() {
+                    paths.sort_unstable();
+                    paths.dedup();
                     batch
                         .path_leases
                         .push(self.inner.payload_reader.retain_paths(paths));
                 }
-                action
+                let Some(request) = request else { break };
+                let lease = self
+                    .inner
+                    .payload_reader
+                    .retain_paths(vec![request.segment_path().to_path_buf()]);
+                (request, lease)
             };
-            match action {
-                ReserveBatch::Ready(reservations) => {
-                    let done = reservations.is_empty()
-                        || batch.len().saturating_add(reservations.len()) >= max_messages
-                        || batch
-                            .payload_bytes()
-                            .saturating_add(payload_bytes(&reservations))
-                            >= max_bytes;
-                    batch.extend(reservations);
-                    if done {
-                        break;
-                    }
+            match self
+                .inner
+                .message_index_cache
+                .load(request, read_lease)
+                .await
+            {
+                Ok(page) => loaded = Some(page),
+                Err(BrokerError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    break
                 }
-                ReserveBatch::Load { reserved, request } => {
-                    batch.extend(reserved);
-                    if batch.payload_bytes() >= max_bytes || batch.len() >= max_messages {
-                        break;
-                    }
-                    let read_lease = self
-                        .inner
-                        .payload_reader
-                        .retain_paths(vec![request.segment_path().to_path_buf()]);
-                    if let Err(error) = self
-                        .inner
-                        .message_index_cache
-                        .load(request, read_lease)
-                        .await
-                    {
-                        if matches!(&error, BrokerError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
-                        {
-                            return Ok(ReservedBatch::new(Arc::clone(&batch.handle), channel));
-                        }
-                        return self.observe_storage_result(Err(error));
-                    }
-                }
+                Err(error) => return self.observe_storage_result(Err(error)),
             }
         }
         Ok(batch)
@@ -232,24 +206,19 @@ impl ReservedBatch {
         }
     }
 
-    fn len(&self) -> usize {
-        self.items.len()
-    }
-
     fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
     fn payload_bytes(&self) -> usize {
-        payload_bytes(&self.items)
+        self.items
+            .iter()
+            .map(|item| item.payload.len as usize)
+            .sum()
     }
 
     fn payloads(&self) -> Vec<rustqueue_storage::PayloadRef> {
         self.items.iter().map(|item| item.payload.clone()).collect()
-    }
-
-    fn extend(&mut self, items: Vec<ReservedDelivery>) {
-        self.items.extend(items);
     }
 
     fn disarm(mut self) -> Vec<ReservedDelivery> {
@@ -265,11 +234,4 @@ impl Drop for ReservedBatch {
             self.handle.signal();
         }
     }
-}
-
-fn payload_bytes(items: &[ReservedDelivery]) -> usize {
-    items
-        .iter()
-        .map(|item| item.payload.len as usize)
-        .fold(0usize, usize::saturating_add)
 }

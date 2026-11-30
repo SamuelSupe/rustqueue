@@ -16,6 +16,7 @@ pub(super) struct Summary {
     pub last: MessageMeta,
     pub min_available_at_ms: i64,
     pub max_available_at_ms: i64,
+    pub max_retained_body_bytes: u32,
 }
 
 pub(super) fn encode<'a>(messages: impl Iterator<Item = &'a MessageMeta> + Clone) -> Vec<u8> {
@@ -39,7 +40,10 @@ pub(super) fn encode<'a>(messages: impl Iterator<Item = &'a MessageMeta> + Clone
     bytes
 }
 
-pub(super) fn inspect(reference: &RecoveryMetadataRef) -> Result<Summary, BrokerError> {
+pub(super) fn inspect(
+    reference: &RecoveryMetadataRef,
+    expired_through: u64,
+) -> Result<Summary, BrokerError> {
     let header = reference.read_range(0, HEADER_LEN)?;
     let count = decode_header(&header)?;
     if count == 0 {
@@ -58,6 +62,7 @@ pub(super) fn inspect(reference: &RecoveryMetadataRef) -> Result<Summary, Broker
     }
     let mut min_available_at_ms = i64::MAX;
     let mut max_available_at_ms = i64::MIN;
+    let mut max_retained_body_bytes = 0;
     let mut first = None;
     let mut last: Option<MessageMeta> = None;
     let mut ordinal = 0;
@@ -73,6 +78,9 @@ pub(super) fn inspect(reference: &RecoveryMetadataRef) -> Result<Summary, Broker
             }
             min_available_at_ms = min_available_at_ms.min(message.available_at_ms);
             max_available_at_ms = max_available_at_ms.max(message.available_at_ms);
+            if message.position > expired_through {
+                max_retained_body_bytes = max_retained_body_bytes.max(message.payload.len);
+            }
             first.get_or_insert_with(|| message.clone());
             last = Some(message);
         }
@@ -84,6 +92,7 @@ pub(super) fn inspect(reference: &RecoveryMetadataRef) -> Result<Summary, Broker
         last: last.expect("non-empty recovery index"),
         min_available_at_ms,
         max_available_at_ms,
+        max_retained_body_bytes,
     })
 }
 
@@ -224,7 +233,7 @@ mod checkpoint_tests {
             16,
             Arc::new(AtomicBool::new(true)),
         );
-        let mut topic = Topic::open(
+        let (mut topic, _) = Topic::open(
             &directory,
             config.max_segment_bytes,
             config.max_ack_gap,
@@ -249,7 +258,7 @@ mod checkpoint_tests {
         topic.spill_message_metadata().unwrap();
         topic.checkpoint_channels().unwrap();
         drop(topic);
-        let mut topic = Topic::open(
+        let (mut topic, _) = Topic::open(
             &directory,
             config.max_segment_bytes,
             config.max_ack_gap,
@@ -293,7 +302,7 @@ mod checkpoint_tests {
             16,
             Arc::new(AtomicBool::new(true)),
         );
-        let mut topic = Topic::open(
+        let (mut topic, _) = Topic::open(
             &directory,
             config.max_segment_bytes,
             config.max_ack_gap,
@@ -311,7 +320,7 @@ mod checkpoint_tests {
             .insert(4, 100);
         topic.checkpoint_channels().unwrap();
         drop(topic);
-        let mut topic = Topic::open(
+        let (mut topic, _) = Topic::open(
             &directory,
             config.max_segment_bytes,
             config.max_ack_gap,

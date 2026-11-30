@@ -1,7 +1,7 @@
 # RustQueue format v7 share-nothing architecture
 
 Status: accepted implementation contract
-Target release: 0.11.0
+Target release: 0.11.1
 Data format: v7, clean directories only
 
 ## 1. Goal
@@ -34,7 +34,9 @@ There is no broker-to-broker message path and no cluster consensus path.
 - The broker PVC is the only copy. Permanent PVC loss means permanent message
   loss.
 - By default, `PUB`, `MPUB`, and `DPUB` succeed only after the local message
-  segment has passed `fsync`.
+  segment has passed `fsync`. On first use the Broker also syncs the parent
+  directory before a publisher can use the new Topic. Startup syncs the
+  recovered Topic directory entries before serving requests.
 - `queue.publish_ack_mode = "write_ack"` is an explicit weaker alternative:
   success follows append/write, while consumers remain bounded by the last
   background-fsynced position. A crash or power loss can lose the acknowledged
@@ -50,6 +52,7 @@ There is no broker-to-broker message path and no cluster consensus path.
   interval threshold is reached. Any sync failure isolates local storage and
   stops subsequent writes.
 - `FIN` and `REQ` succeed only after the local channel WAL has passed `fsync`.
+  Queued operations recheck storage health after acquiring the WAL gate.
 - Local group commit may combine requests, but never weakens the fsync boundary.
 - Message ID ranges are reserved durably in large blocks. A restart may leave
   an ID gap, but can never reuse an ID; reserving a new ID does not add a
@@ -70,6 +73,9 @@ There is no broker-to-broker message path and no cluster consensus path.
   return per-broker results and must never claim atomic success.
 - A direct `SUB` sees only the addressed broker. Lookup-based consumers connect
   to all discovered owners of the topic.
+- Full registry and Console observations capture the catalog revision before
+  reading Topic state. A concurrent catalog change leaves a newer head revision
+  for the next poll. HTTP statistics read storage on blocking workers.
 
 ### 2.3 Unrouted and bootstrap retention
 
@@ -373,7 +379,10 @@ discard is a separate, audited administrative action.
 - Each sealed segment has an atomic CRC-protected recovery index containing
   record locations and fixed-size, per-entry-CRC queue metadata. Storage locations
   recover from the fixed header; queue metadata is validated in bounded pages at
-  startup to recover ranges and per-segment delivery-deadline bounds. Delivery
+  startup to recover ranges and per-segment delivery-deadline bounds. The same
+  pass checks the largest body after the durable TTL discard position against
+  the node delivery budget. Active segments and pending DLQ transfers use the
+  same size check before the Broker starts serving. Delivery
   pages are loaded on demand into a Broker-wide byte-bounded cache, while
   background scrub validates the full
   sidecar checksum. A missing or bad index safely falls back to a full scan and

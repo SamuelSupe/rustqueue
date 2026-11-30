@@ -33,33 +33,14 @@ impl ExpirationSchedule {
             .is_some_and(|deadline_ns| *deadline_ns <= now_ns)
     }
 
-    fn take_due(&mut self, now_ns: i64, limit: usize) -> Vec<String> {
-        let mut due = Vec::new();
-        while due.len() < limit {
-            let Some((&deadline, _)) = self.by_deadline.first_key_value() else {
-                break;
-            };
-            if deadline > now_ns {
-                break;
-            }
-            let Some(mut topics) = self.by_deadline.remove(&deadline) else {
-                continue;
-            };
-            while due.len() < limit {
-                let Some(topic) = topics.pop_first() else {
-                    break;
-                };
-                self.by_topic.remove(&topic);
-                due.push(topic);
-            }
-            if !topics.is_empty() {
-                for topic in &topics {
-                    self.by_topic.insert(topic.clone(), deadline);
-                }
-                self.by_deadline.insert(deadline, topics);
-            }
-        }
-        due
+    fn due(&self, now_ns: i64, limit: usize) -> Vec<String> {
+        // Keep each deadline scheduled until its durable discard updates it.
+        self.by_deadline
+            .range(..=now_ns)
+            .flat_map(|(_, topics)| topics)
+            .take(limit)
+            .cloned()
+            .collect()
     }
 }
 
@@ -86,13 +67,12 @@ impl Broker {
         topic: &str,
         state: &crate::topic::Topic,
     ) -> Result<(), BrokerError> {
-        let mut schedule = self.inner.expiration_schedule.lock();
-        if schedule.contains(topic) && state.policy().ttl_seconds().is_some() {
+        if state.policy().ttl_seconds().is_none()
+            || self.inner.expiration_schedule.lock().contains(topic)
+        {
             return Ok(());
         }
-        let deadline = state.next_expiration_ns()?;
-        schedule.update(topic, deadline);
-        Ok(())
+        self.replace_expiration_schedule_locked(topic, state)
     }
 
     pub(super) fn replace_expiration_schedule_locked(
@@ -180,7 +160,7 @@ impl Broker {
             .inner
             .expiration_schedule
             .lock()
-            .take_due(now_ns(), max_topics.max(1));
+            .due(now_ns(), max_topics.max(1));
         let mut reports = Vec::new();
         for topic in due {
             if let Some(report) = self.expire_topic_at(&topic, now_ns()).await? {
@@ -210,21 +190,29 @@ impl Broker {
         let broker = self.clone();
         let topic_name = topic.to_owned();
         self.storage_task(move || {
-            let handle = match broker.topic(&topic_name) {
-                Ok(handle) => handle,
-                Err(BrokerError::TopicNotFound) => {
+            let handle = {
+                let topics = broker.inner.topics.read();
+                let Some(handle) = topics.get(&topic_name) else {
                     broker
                         .inner
                         .expiration_schedule
                         .lock()
                         .update(&topic_name, None);
                     return Ok(None);
-                }
-                Err(error) => return Err(error),
+                };
+                Arc::clone(handle)
             };
             let _commit_gate = handle.commit_gate.lock();
             let _channel_commit_gate = handle.channel_commit_gate.lock();
             let mut state = handle.state.lock();
+            if !broker
+                .inner
+                .expiration_schedule
+                .lock()
+                .is_due(&topic_name, now_ns)
+            {
+                return Ok(None);
+            }
             let Some(prepared) =
                 state.prepare_ttl_discard(now_ns, TTL_DISCARD_MAX_MESSAGES_PER_BATCH)?
             else {

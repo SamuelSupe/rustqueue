@@ -45,6 +45,21 @@ impl DeliveryBudget {
         self.capacity / PAYLOAD_READ_WORKING_SET_FACTOR
     }
 
+    pub(crate) fn check_retained_payload(
+        &self,
+        topic: &str,
+        bytes: usize,
+    ) -> Result<(), BrokerError> {
+        if bytes > self.max_payload_bytes() {
+            let required = bytes.saturating_mul(PAYLOAD_READ_WORKING_SET_FACTOR);
+            return Err(BrokerError::InvalidRecord(format!(
+                "retained {bytes}-byte message on topic {topic} requires at least {required} bytes of node delivery budget, configured {}",
+                self.capacity
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_reserve_message(&self) -> Option<DeliveryLease> {
         Arc::clone(&self.messages)
             .try_acquire_owned()

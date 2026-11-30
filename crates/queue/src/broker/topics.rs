@@ -25,12 +25,14 @@ impl Broker {
         initial_policy: Option<crate::model::TopicPolicy>,
     ) -> Result<Arc<TopicHandle>, BrokerError> {
         self.cleanup_retired_topic(name)?;
-        let mut topics = self.inner.topics.write();
-        if let Some(topic) = topics.get(name).cloned() {
-            return Ok(topic);
-        }
-        if topics.len() >= self.inner.config.max_topics {
-            return Err(BrokerError::TopicLimit);
+        {
+            let topics = self.inner.topics.read();
+            if let Some(topic) = topics.get(name).cloned() {
+                return Ok(topic);
+            }
+            if topics.len() >= self.inner.config.max_topics {
+                return Err(BrokerError::TopicLimit);
+            }
         }
         let directory = topic_directory(&self.inner.config.data_path, name);
         let topic = TopicHandle::create(
@@ -45,8 +47,13 @@ impl Broker {
             let mut state = topic.state.lock();
             topic.set_policy(&mut state, policy)?;
         }
-        topics.insert(name.into(), Arc::clone(&topic));
-        drop(topics);
+        // The lifecycle lock serializes creation. Persist the new directory
+        // entry before publishers can find the Topic and acknowledge data.
+        std::fs::File::open(&self.inner.topics_root)?.sync_all()?;
+        self.inner
+            .topics
+            .write()
+            .insert(name.into(), Arc::clone(&topic));
         self.bump_registry()?;
         Ok(topic)
     }
@@ -99,10 +106,10 @@ impl Broker {
         let commit_gate = handle.commit_gate.lock();
         let channel_commit_gate = handle.channel_commit_gate.lock();
         handle.state.lock().mark_deleted()?;
+        self.inner.expiration_schedule.lock().update(name, None);
         drop(channel_commit_gate);
         drop(commit_gate);
         self.inner.topics.write().remove(name);
-        self.inner.expiration_schedule.lock().update(name, None);
         let directory = topic_directory(&self.inner.config.data_path, name);
         if Arc::strong_count(&handle) == 1
             && !self.inner.payload_reader.has_active_under(&directory)
