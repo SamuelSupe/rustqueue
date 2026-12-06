@@ -211,25 +211,7 @@ fn requires_fence_sync(
     })
 }
 
-async fn read_json_bounded<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
-    maximum: usize,
-) -> Result<T> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum as u64)
-    {
-        anyhow::bail!("broker response exceeds {maximum} bytes");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > maximum {
-            anyhow::bail!("broker response exceeds {maximum} bytes");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(serde_json::from_slice(&bytes)?)
-}
+use rustqueue_telemetry::read_json_bounded;
 
 fn requires_full(
     cached: Option<&CachedObservation>,
@@ -255,7 +237,6 @@ mod tests {
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use axum::{Json, Router};
-    use serde_json::{json, Value};
     use tokio::sync::Mutex as AsyncMutex;
 
     struct FakeBroker {
@@ -265,23 +246,9 @@ mod tests {
         observation: BrokerObservation,
     }
 
-    fn head_json(head: &BrokerObservationHead) -> Value {
-        json!({
-            "schema_version": head.schema_version,
-            "collected_at_ms": head.collected_at_ms,
-            "registry_revision": head.registry_revision,
-            "node": &head.node,
-            "readiness": &head.readiness,
-            "disk": &head.disk,
-            "runtime": &head.runtime,
-            "delivery_budget": &head.delivery_budget,
-            "limits": &head.limits,
-        })
-    }
-
-    async fn fake_head(State(state): State<Arc<FakeBroker>>) -> Json<Value> {
+    async fn fake_head(State(state): State<Arc<FakeBroker>>) -> Json<BrokerObservationHead> {
         state.requests.lock().await.push("head");
-        Json(head_json(&state.head))
+        Json(state.head.clone())
     }
 
     async fn fake_observation(State(state): State<Arc<FakeBroker>>) -> Json<BrokerObservation> {
@@ -306,7 +273,10 @@ mod tests {
             ..Default::default()
         };
         let mut observation = BrokerObservation {
-            registry_revision: 9,
+            head: BrokerObservationHead {
+                registry_revision: 9,
+                ..Default::default()
+            },
             ..Default::default()
         };
         observation.node.version = "0.8.0".into();
@@ -379,9 +349,12 @@ mod tests {
         };
         head.node.version = "0.8.1".into();
         let mut observation = BrokerObservation {
-            schema_version: 1,
-            collected_at_ms: 22,
-            registry_revision: 4,
+            head: BrokerObservationHead {
+                schema_version: 1,
+                collected_at_ms: 22,
+                registry_revision: 4,
+                ..Default::default()
+            },
             ..Default::default()
         };
         observation.node.version = "0.8.1".into();

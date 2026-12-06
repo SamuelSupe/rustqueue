@@ -45,22 +45,16 @@ impl Broker {
         id: u64,
         token: Option<u64>,
     ) -> Result<(), BrokerError> {
-        let _timer = self.inner.metrics.channel_ack.timer();
-        self.ensure_storage_healthy()?;
-        self.ensure_management_access(topic, Some(channel.as_ref()))?;
-        self.inner
-            .channel_groups
-            .submit(
-                self,
-                topic,
-                channel,
-                super::channel_commit::ChannelOperation::Finish {
-                    id,
-                    require_in_flight: true,
-                    token,
-                },
-            )
-            .await
+        self.submit_channel_op(
+            topic,
+            channel,
+            super::channel_commit::ChannelOperation::Finish {
+                id,
+                require_in_flight: true,
+                token,
+            },
+        )
+        .await
     }
 
     async fn finish_outbox_source(
@@ -148,25 +142,73 @@ impl Broker {
         token: Option<u64>,
         delay: Duration,
     ) -> Result<(), BrokerError> {
+        let available = now_ms().saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
+        self.submit_channel_op(
+            topic,
+            channel,
+            super::channel_commit::ChannelOperation::Requeue {
+                id,
+                available_at_ms: available,
+                token,
+            },
+        )
+        .await
+    }
+
+    async fn submit_channel_op(
+        &self,
+        topic: &str,
+        channel: Arc<str>,
+        operation: super::channel_commit::ChannelOperation,
+    ) -> Result<(), BrokerError> {
         let _timer = self.inner.metrics.channel_ack.timer();
         self.ensure_storage_healthy()?;
         self.ensure_management_access(topic, Some(channel.as_ref()))?;
-        let available = now_ms().saturating_add(delay.as_millis().min(i64::MAX as u128) as i64);
-        let result = self
-            .inner
+        if channel.ends_with("#ephemeral") {
+            let handle = self.topic(topic)?;
+            let mut state = handle.state.lock();
+            if state.is_channel_ephemeral(channel.as_ref())? {
+                self.ensure_storage_healthy()?;
+                self.ensure_management_access(topic, Some(channel.as_ref()))?;
+                match operation {
+                    super::channel_commit::ChannelOperation::Finish {
+                        id,
+                        require_in_flight,
+                        token,
+                    } => state.finish_buffered(channel.as_ref(), id, require_in_flight, token)?,
+                    super::channel_commit::ChannelOperation::Requeue {
+                        id,
+                        available_at_ms,
+                        token,
+                    } => state.requeue_buffered(channel.as_ref(), id, available_at_ms, token)?,
+                }
+                drop(state);
+                handle.signal();
+                return Ok(());
+            }
+        }
+        self.inner
             .channel_groups
-            .submit(
-                self,
-                topic,
-                channel,
-                super::channel_commit::ChannelOperation::Requeue {
-                    id,
-                    available_at_ms: available,
-                    token,
-                },
-            )
-            .await;
-        result
+            .submit(self, topic, channel, operation)
+            .await
+    }
+
+    fn with_channel_touch(
+        &self,
+        topic: &str,
+        channel: &str,
+        timeout: Option<Duration>,
+        apply: impl FnOnce(&mut Topic, Duration) -> Result<(), BrokerError>,
+    ) -> Result<(), BrokerError> {
+        self.ensure_storage_healthy()?;
+        self.ensure_management_access(topic, Some(channel))?;
+        let handle = self.topic(topic)?;
+        let mut topic_state = handle.state.lock();
+        self.ensure_management_access(topic, Some(channel))?;
+        apply(
+            &mut topic_state,
+            timeout.unwrap_or(self.inner.config.message_timeout),
+        )
     }
 
     pub fn touch(
@@ -176,16 +218,9 @@ impl Broker {
         id: u64,
         timeout: Option<Duration>,
     ) -> Result<(), BrokerError> {
-        self.ensure_storage_healthy()?;
-        self.ensure_management_access(topic, Some(channel))?;
-        let handle = self.topic(topic)?;
-        let mut topic_state = handle.state.lock();
-        self.ensure_management_access(topic, Some(channel))?;
-        topic_state.touch(
-            channel,
-            id,
-            timeout.unwrap_or(self.inner.config.message_timeout),
-        )
+        self.with_channel_touch(topic, channel, timeout, |state, timeout| {
+            state.touch(channel, id, timeout)
+        })
     }
 
     pub fn touch_delivery(
@@ -196,17 +231,9 @@ impl Broker {
         token: u64,
         timeout: Option<Duration>,
     ) -> Result<(), BrokerError> {
-        self.ensure_storage_healthy()?;
-        self.ensure_management_access(topic, Some(channel))?;
-        let handle = self.topic(topic)?;
-        let mut topic_state = handle.state.lock();
-        self.ensure_management_access(topic, Some(channel))?;
-        topic_state.touch_with_token(
-            channel,
-            id,
-            Some(token),
-            timeout.unwrap_or(self.inner.config.message_timeout),
-        )
+        self.with_channel_touch(topic, channel, timeout, |state, timeout| {
+            state.touch_with_token(channel, id, Some(token), timeout)
+        })
     }
 
     pub fn touch_deliveries(
@@ -216,16 +243,9 @@ impl Broker {
         deliveries: &[(u64, u64)],
         timeout: Option<Duration>,
     ) -> Result<(), BrokerError> {
-        self.ensure_storage_healthy()?;
-        self.ensure_management_access(topic, Some(channel))?;
-        let handle = self.topic(topic)?;
-        let mut topic_state = handle.state.lock();
-        self.ensure_management_access(topic, Some(channel))?;
-        topic_state.touch_deliveries_with_tokens(
-            channel,
-            deliveries,
-            timeout.unwrap_or(self.inner.config.message_timeout),
-        )
+        self.with_channel_touch(topic, channel, timeout, |state, timeout| {
+            state.touch_deliveries_with_tokens(channel, deliveries, timeout)
+        })
     }
 
     pub fn release(&self, topic: &str, channel: &str, ids: &[u64]) {
@@ -296,6 +316,11 @@ impl Broker {
         self.inner
             .delivery_budget
             .check_retained_payload(target_topic, body.len())?;
+        let _outbox_lease = ActiveOutboxLease::acquire(
+            Arc::clone(&self.inner),
+            source_topic.to_owned(),
+            message_id,
+        );
         let entry = OutboxEntry {
             source_topic: source_topic.into(),
             source_channel: source_channel.into(),
@@ -319,6 +344,7 @@ impl Broker {
             .await?;
         self.storage_task(move || crate::outbox::remove(&path))
             .await?;
+        drop(_outbox_lease);
         Ok(true)
     }
 
@@ -496,6 +522,47 @@ impl Broker {
             crate::outbox::remove(&path)?;
         }
         Ok(())
+    }
+}
+
+struct ActiveOutboxLease {
+    inner: Arc<BrokerInner>,
+    topic: String,
+    message_id: u64,
+}
+
+impl ActiveOutboxLease {
+    fn acquire(inner: Arc<BrokerInner>, topic: String, message_id: u64) -> Self {
+        {
+            let mut active = inner.active_outbox.lock();
+            *active
+                .entry(topic.clone())
+                .or_default()
+                .entry(message_id)
+                .or_default() += 1;
+        }
+        Self {
+            inner,
+            topic,
+            message_id,
+        }
+    }
+}
+
+impl Drop for ActiveOutboxLease {
+    fn drop(&mut self) {
+        let mut active = self.inner.active_outbox.lock();
+        if let Some(ids) = active.get_mut(&self.topic) {
+            if let Some(count) = ids.get_mut(&self.message_id) {
+                *count -= 1;
+                if *count == 0 {
+                    ids.remove(&self.message_id);
+                }
+            }
+            if ids.is_empty() {
+                active.remove(&self.topic);
+            }
+        }
     }
 }
 

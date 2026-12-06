@@ -1,8 +1,8 @@
 use super::apply::ApplyRequest;
 pub use super::operation_state::{action_name, StartedOperation};
 use super::operation_state::{
-    final_phase, new_operation, phase_for, retry_operation, started_channel, started_topic,
-    update_paused, update_tombstone,
+    final_phase, new_operation, phase_for, retry_operation, started_operation, update_paused,
+    update_tombstone,
 };
 use super::ManagementError;
 use crate::app::AppState;
@@ -11,10 +11,77 @@ use crate::session::{now_ms, ActionChallenge};
 use kube::api::{Api, ObjectMeta, PostParams};
 use kube::{Resource, ResourceExt};
 use rustqueue_operator::{
-    ManagedResourcePhase, RustQueue, RustQueueChannel, RustQueueChannelSpec, RustQueueTopic,
-    RustQueueTopicSpec, TopicDeliveryMode,
+    ManagedResourceOperation, ManagedResourcePhase, RustQueue, RustQueueChannel,
+    RustQueueChannelSpec, RustQueueTopic, RustQueueTopicSpec, TopicDeliveryMode,
 };
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+pub(super) trait ManagedObject:
+    Resource<Scope = kube::core::NamespaceResourceScope, DynamicType = ()>
+    + Clone
+    + Debug
+    + DeserializeOwned
+    + Serialize
+    + Send
+    + Sync
+    + 'static
+{
+    const KIND: &'static str;
+    fn owners_mut(&mut self) -> &mut Vec<String>;
+    fn phase(&self) -> ManagedResourcePhase;
+    fn phase_mut(&mut self) -> &mut ManagedResourcePhase;
+    fn revision(&self) -> u64;
+    fn revision_mut(&mut self) -> &mut u64;
+    fn paused_mut(&mut self) -> &mut bool;
+    fn tombstone_mut(&mut self) -> &mut Option<i64>;
+    fn last_error_mut(&mut self) -> &mut Option<String>;
+    fn operation(&self) -> Option<&ManagedResourceOperation>;
+    fn operation_mut(&mut self) -> &mut Option<ManagedResourceOperation>;
+}
+
+macro_rules! impl_managed_object {
+    ($ty:ty, $kind:literal) => {
+        impl ManagedObject for $ty {
+            const KIND: &'static str = $kind;
+            fn owners_mut(&mut self) -> &mut Vec<String> {
+                &mut self.spec.owners
+            }
+            fn phase(&self) -> ManagedResourcePhase {
+                self.spec.phase.clone()
+            }
+            fn phase_mut(&mut self) -> &mut ManagedResourcePhase {
+                &mut self.spec.phase
+            }
+            fn revision(&self) -> u64 {
+                self.spec.revision
+            }
+            fn revision_mut(&mut self) -> &mut u64 {
+                &mut self.spec.revision
+            }
+            fn paused_mut(&mut self) -> &mut bool {
+                &mut self.spec.paused
+            }
+            fn tombstone_mut(&mut self) -> &mut Option<i64> {
+                &mut self.spec.tombstone_until_ms
+            }
+            fn last_error_mut(&mut self) -> &mut Option<String> {
+                &mut self.spec.last_error
+            }
+            fn operation(&self) -> Option<&ManagedResourceOperation> {
+                self.spec.operation.as_ref()
+            }
+            fn operation_mut(&mut self) -> &mut Option<ManagedResourceOperation> {
+                &mut self.spec.operation
+            }
+        }
+    };
+}
+
+impl_managed_object!(RustQueueTopic, "topic");
+impl_managed_object!(RustQueueChannel, "channel");
 
 pub async fn verify_subject(
     state: &AppState,
@@ -133,40 +200,19 @@ pub async fn begin_topic(
                 .create(&PostParams::default(), &resource)
                 .await
                 .map_err(kube_conflict)?;
-            return Ok(started_topic(&created));
+            return Ok(started_operation(
+                &created.spec.operation,
+                created.spec.revision,
+            ));
         }
         None => return Err(not_found("topic")),
     };
     ensure_topic_children_idle(state, &request.topic).await?;
-    resource.spec.owners = challenge.owners.clone();
     if matches!(request.action.as_str(), "create" | "configure") {
         resource.spec.delivery_mode = request_topic_mode(request)?;
         resource.spec.message_ttl_seconds = request.message_ttl_seconds;
     }
-    if request.action == "retry" {
-        retry_operation(&mut resource.spec.operation, &resource.spec.phase, now)?;
-    } else {
-        resource.spec.operation = Some(new_operation(request, challenge, now)?);
-    }
-    let action = resource
-        .spec
-        .operation
-        .as_ref()
-        .expect("operation set")
-        .action;
-    resource.spec.phase = phase_for(action);
-    resource.spec.revision = resource.spec.revision.saturating_add(1);
-    resource.spec.last_error = None;
-    update_tombstone(
-        &mut resource.spec.tombstone_until_ms,
-        action,
-        tombstone_until_ms,
-    );
-    let replaced = api
-        .replace(&resource.name_any(), &PostParams::default(), &resource)
-        .await
-        .map_err(kube_conflict)?;
-    Ok(started_topic(&replaced))
+    transition_existing(state, resource, request, challenge, tombstone_until_ms, now).await
 }
 
 fn request_topic_mode(request: &ApplyRequest) -> Result<TopicDeliveryMode, ManagementError> {
@@ -213,7 +259,7 @@ pub async fn begin_channel(
     .await
     .map_err(kube_unavailable)?;
     let now = now_ms() as i64;
-    let mut resource = match current {
+    let resource = match current {
         Some(resource) => resource,
         None if request.action == "create" => {
             let operation = new_operation(request, challenge, now)?;
@@ -242,7 +288,10 @@ pub async fn begin_channel(
                 .create(&PostParams::default(), &resource)
                 .await
                 .map_err(kube_conflict)?;
-            return Ok(started_channel(&created));
+            return Ok(started_operation(
+                &created.spec.operation,
+                created.spec.revision,
+            ));
         }
         None => return Err(not_found("channel")),
     };
@@ -252,43 +301,45 @@ pub async fn begin_channel(
             "ephemeral channels are observation-only",
         ));
     }
-    resource.spec.owners = challenge.owners.clone();
+    transition_existing(state, resource, request, challenge, tombstone_until_ms, now).await
+}
+
+async fn transition_existing<K: ManagedObject>(
+    state: &AppState,
+    mut resource: K,
+    request: &ApplyRequest,
+    challenge: &ActionChallenge,
+    tombstone_until_ms: Option<i64>,
+    now: i64,
+) -> Result<StartedOperation, ManagementError> {
+    *resource.owners_mut() = challenge.owners.clone();
+    let phase = resource.phase();
     if request.action == "retry" {
-        retry_operation(&mut resource.spec.operation, &resource.spec.phase, now)?;
+        retry_operation(resource.operation_mut(), &phase, now)?;
     } else {
-        resource.spec.operation = Some(new_operation(request, challenge, now)?);
+        *resource.operation_mut() = Some(new_operation(request, challenge, now)?);
     }
-    let action = resource
-        .spec
-        .operation
-        .as_ref()
-        .expect("operation set")
-        .action;
-    resource.spec.phase = phase_for(action);
-    resource.spec.revision = resource.spec.revision.saturating_add(1);
-    resource.spec.last_error = None;
-    update_tombstone(
-        &mut resource.spec.tombstone_until_ms,
-        action,
-        tombstone_until_ms,
-    );
-    let replaced = api
-        .replace(&resource.name_any(), &PostParams::default(), &resource)
-        .await
-        .map_err(kube_conflict)?;
-    Ok(started_channel(&replaced))
+    let action = resource.operation().expect("operation set").action;
+    *resource.phase_mut() = phase_for(action);
+    *resource.revision_mut() = resource.revision().saturating_add(1);
+    *resource.last_error_mut() = None;
+    update_tombstone(resource.tombstone_mut(), action, tombstone_until_ms);
+    let replaced = replace_resource(state, resource).await?;
+    Ok(started_operation(
+        &replaced.operation().cloned(),
+        replaced.revision(),
+    ))
 }
 
-pub async fn record_topic_owner(
+pub(super) async fn record_owner<K: ManagedObject>(
     state: &AppState,
-    mut resource: RustQueueTopic,
+    mut resource: K,
     owner: &str,
 ) -> Result<(), ManagementError> {
     let operation = resource
-        .spec
-        .operation
+        .operation_mut()
         .as_mut()
-        .ok_or_else(|| ManagementError::internal("topic operation disappeared"))?;
+        .ok_or_else(|| ManagementError::internal(format!("{} operation disappeared", K::KIND)))?;
     if !operation
         .completed_owners
         .iter()
@@ -297,98 +348,44 @@ pub async fn record_topic_owner(
         operation.completed_owners.push(owner.into());
     }
     operation.updated_at_ms = now_ms() as i64;
-    resource.spec.last_error = None;
-    replace_topic(state, resource).await.map(|_| ())
+    *resource.last_error_mut() = None;
+    replace_resource(state, resource).await.map(|_| ())
 }
 
-pub async fn record_channel_owner(
+pub(super) async fn finish_operation<K: ManagedObject>(
     state: &AppState,
-    mut resource: RustQueueChannel,
-    owner: &str,
-) -> Result<(), ManagementError> {
-    let operation = resource
-        .spec
-        .operation
-        .as_mut()
-        .ok_or_else(|| ManagementError::internal("channel operation disappeared"))?;
-    if !operation
-        .completed_owners
-        .iter()
-        .any(|value| value == owner)
-    {
-        operation.completed_owners.push(owner.into());
-    }
-    operation.updated_at_ms = now_ms() as i64;
-    resource.spec.last_error = None;
-    replace_channel(state, resource).await.map(|_| ())
-}
-
-pub async fn finish_topic(
-    state: &AppState,
-    mut resource: RustQueueTopic,
+    mut resource: K,
 ) -> Result<u64, ManagementError> {
     let action = resource
-        .spec
-        .operation
-        .as_ref()
-        .ok_or_else(|| ManagementError::internal("topic operation disappeared"))?
+        .operation()
+        .ok_or_else(|| ManagementError::internal(format!("{} operation disappeared", K::KIND)))?
         .action;
-    resource.spec.phase = final_phase(action);
-    update_paused(&mut resource.spec.paused, action);
-    resource.spec.last_error = None;
-    resource.spec.operation = None;
-    Ok(replace_topic(state, resource).await?.spec.revision)
+    *resource.phase_mut() = final_phase(action);
+    update_paused(resource.paused_mut(), action);
+    *resource.last_error_mut() = None;
+    *resource.operation_mut() = None;
+    Ok(replace_resource(state, resource).await?.revision())
 }
 
-pub async fn finish_channel(
+pub(super) async fn fail_operation<K: ManagedObject>(
     state: &AppState,
-    mut resource: RustQueueChannel,
-) -> Result<u64, ManagementError> {
-    let action = resource
-        .spec
-        .operation
-        .as_ref()
-        .ok_or_else(|| ManagementError::internal("channel operation disappeared"))?
-        .action;
-    resource.spec.phase = final_phase(action);
-    update_paused(&mut resource.spec.paused, action);
-    resource.spec.last_error = None;
-    resource.spec.operation = None;
-    Ok(replace_channel(state, resource).await?.spec.revision)
-}
-
-pub async fn fail_topic(state: &AppState, mut resource: RustQueueTopic, detail: &str) {
-    resource.spec.phase = ManagedResourcePhase::Failed;
-    resource.spec.last_error = Some(truncate_error(detail));
-    if let Some(operation) = resource.spec.operation.as_mut() {
+    mut resource: K,
+    detail: &str,
+) {
+    *resource.phase_mut() = ManagedResourcePhase::Failed;
+    *resource.last_error_mut() = Some(truncate_error(detail));
+    if let Some(operation) = resource.operation_mut().as_mut() {
         operation.updated_at_ms = now_ms() as i64;
     }
-    let _ = replace_topic(state, resource).await;
+    let _ = replace_resource(state, resource).await;
 }
 
-pub async fn fail_channel(state: &AppState, mut resource: RustQueueChannel, detail: &str) {
-    resource.spec.phase = ManagedResourcePhase::Failed;
-    resource.spec.last_error = Some(truncate_error(detail));
-    if let Some(operation) = resource.spec.operation.as_mut() {
+pub(super) async fn note_error<K: ManagedObject>(state: &AppState, mut resource: K, detail: &str) {
+    *resource.last_error_mut() = Some(truncate_error(detail));
+    if let Some(operation) = resource.operation_mut().as_mut() {
         operation.updated_at_ms = now_ms() as i64;
     }
-    let _ = replace_channel(state, resource).await;
-}
-
-pub async fn note_topic_error(state: &AppState, mut resource: RustQueueTopic, detail: &str) {
-    resource.spec.last_error = Some(truncate_error(detail));
-    if let Some(operation) = resource.spec.operation.as_mut() {
-        operation.updated_at_ms = now_ms() as i64;
-    }
-    let _ = replace_topic(state, resource).await;
-}
-
-pub async fn note_channel_error(state: &AppState, mut resource: RustQueueChannel, detail: &str) {
-    resource.spec.last_error = Some(truncate_error(detail));
-    if let Some(operation) = resource.spec.operation.as_mut() {
-        operation.updated_at_ms = now_ms() as i64;
-    }
-    let _ = replace_channel(state, resource).await;
+    let _ = replace_resource(state, resource).await;
 }
 
 pub async fn tombstone_topic_channels(
@@ -421,21 +418,11 @@ pub async fn tombstone_topic_channels(
     Ok(())
 }
 
-async fn replace_topic(
+async fn replace_resource<K: ManagedObject>(
     state: &AppState,
-    resource: RustQueueTopic,
-) -> Result<RustQueueTopic, ManagementError> {
-    Api::<RustQueueTopic>::namespaced(state.client.clone(), &state.config.namespace)
-        .replace(&resource.name_any(), &PostParams::default(), &resource)
-        .await
-        .map_err(kube_conflict)
-}
-
-async fn replace_channel(
-    state: &AppState,
-    resource: RustQueueChannel,
-) -> Result<RustQueueChannel, ManagementError> {
-    Api::<RustQueueChannel>::namespaced(state.client.clone(), &state.config.namespace)
+    resource: K,
+) -> Result<K, ManagementError> {
+    Api::<K>::namespaced(state.client.clone(), &state.config.namespace)
         .replace(&resource.name_any(), &PostParams::default(), &resource)
         .await
         .map_err(kube_conflict)

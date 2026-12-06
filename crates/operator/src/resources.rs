@@ -177,11 +177,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 "spec": {
                     "serviceAccountName": service_account_name,
                     "terminationGracePeriodSeconds": 45,
-                    "securityContext": {
-                        "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
-                        "fsGroup": 65532, "fsGroupChangePolicy": "OnRootMismatch",
-                        "seccompProfile": broker_seccomp
-                    },
+                    "securityContext": hardened_pod_security_context(broker_seccomp, Some(65532)),
                     "nodeSelector": node_selector,
                     "affinity": {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
                         "labelSelector": {"matchLabels": labels_for(&labels, "broker")},
@@ -206,13 +202,9 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                             {"name": "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES", "value": cluster.spec.message_index_cache_bytes.to_string()}
                         ],
                         "volumeMounts": broker_mounts,
-                        "securityContext": {
-                            "allowPrivilegeEscalation": false,
-                            "readOnlyRootFilesystem": true,
-                            "capabilities": {"drop": ["ALL"]}
-                        },
-                        "readinessProbe": {"httpGet": {"path": "/v1/health", "port": "http"}, "periodSeconds": 2, "failureThreshold": 2},
-                        "livenessProbe": {"httpGet": {"path": "/ping", "port": "http"}, "periodSeconds": 10, "failureThreshold": 3},
+                        "securityContext": hardened_container_security_context(),
+                        "readinessProbe": http_readiness_probe("http", Some(2)),
+                        "livenessProbe": http_liveness_probe("http"),
                         "resources": broker_resources
                     }],
                     "volumes": broker_volumes
@@ -267,11 +259,9 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
         }));
     }
     if input.advertise_kodo_gateways {
-        let cleanup_enabled = input.activate_kodo_cleanup
-            && cluster.spec.kodo_compatibility.effective_cleanup_enabled();
         discovery_env.extend([
             json!({"name": "RUSTQUEUE_KODO_COMPATIBILITY_ENABLED", "value": "true"}),
-            json!({"name": "RUSTQUEUE_KODO_CLEANUP_ENABLED", "value": cleanup_enabled.to_string()}),
+            json!({"name": "RUSTQUEUE_KODO_CLEANUP_ENABLED", "value": "false"}),
         ]);
         let address = format!("{kodo_gateway_publish_service_name}.{namespace}.svc");
         discovery_env.push(json!({"name": "RUSTQUEUE_KODO_GATEWAY_ADDRESS", "value": address}));
@@ -308,10 +298,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 },
                 "spec": {
                     "serviceAccountName": service_account_name,
-                    "securityContext": {
-                        "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
-                        "seccompProfile": {"type": "RuntimeDefault"}
-                    },
+                    "securityContext": hardened_pod_security_context(json!({"type": "RuntimeDefault"}), None),
                     "containers": [{
                         "name": "discovery", "image": input.image,
                         "imagePullPolicy": cluster.spec.image_pull_policy,
@@ -319,13 +306,9 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                         "ports": [{"name": "http", "containerPort": 4161}],
                         "env": discovery_env,
                         "volumeMounts": [{"name": "auth", "mountPath": "/run/secrets/rustqueue", "readOnly": true}],
-                        "securityContext": {
-                            "allowPrivilegeEscalation": false,
-                            "readOnlyRootFilesystem": true,
-                            "capabilities": {"drop": ["ALL"]}
-                        },
-                        "readinessProbe": {"httpGet": {"path": "/v1/health", "port": "http"}, "periodSeconds": 2},
-                        "livenessProbe": {"httpGet": {"path": "/ping", "port": "http"}, "periodSeconds": 10, "failureThreshold": 3},
+                        "securityContext": hardened_container_security_context(),
+                        "readinessProbe": http_readiness_probe("http", None),
+                        "livenessProbe": http_liveness_probe("http"),
                         "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}}
                     }],
                     "volumes": [{
@@ -370,10 +353,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 "spec": {
                     "nodeSelector": cluster.spec.proxy_node_selector,
                     "terminationGracePeriodSeconds": 45,
-                    "securityContext": {
-                        "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
-                        "seccompProfile": {"type": "RuntimeDefault"}
-                    },
+                    "securityContext": hardened_pod_security_context(json!({"type": "RuntimeDefault"}), None),
                     "containers": [{
                         "name": "proxy", "image": input.image,
                         "imagePullPolicy": cluster.spec.image_pull_policy,
@@ -384,13 +364,9 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                             {"name": "RUSTQUEUE_PROXY_TCP_MAX_CONNECTION_AGE_SECONDS", "value": cluster.spec.proxy_tcp_max_connection_age_seconds.to_string()},
                             {"name": "RUSTQUEUE_PROXY_SHUTDOWN_GRACE_SECONDS", "value": "30"}
                         ],
-                        "securityContext": {
-                            "allowPrivilegeEscalation": false,
-                            "readOnlyRootFilesystem": true,
-                            "capabilities": {"drop": ["ALL"]}
-                        },
-                        "readinessProbe": {"httpGet": {"path": "/v1/health", "port": "http"}, "periodSeconds": 2},
-                        "livenessProbe": {"httpGet": {"path": "/ping", "port": "http"}, "periodSeconds": 10, "failureThreshold": 3},
+                        "securityContext": hardened_container_security_context(),
+                        "readinessProbe": http_readiness_probe("http", None),
+                        "livenessProbe": http_liveness_probe("http"),
                         "resources": {"requests": {"cpu": "50m", "memory": "64Mi"}}
                     }]
                 }
@@ -404,7 +380,6 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 cluster,
                 replicas: input.kodo_gateway_replicas,
                 image: input.image,
-                secret_name: input.secret_name,
                 revision: &revision,
                 name: &name,
                 namespace: &namespace,
@@ -430,7 +405,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             Some(resources.network_policy),
         )
     });
-    let mut broker_ingress = if cluster.spec.kodo_compatibility.enabled {
+    let broker_ingress = if cluster.spec.kodo_compatibility.enabled {
         vec![
             json!({
                 "from": [
@@ -453,12 +428,6 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             ]
         })]
     };
-    if cluster.spec.kodo_compatibility.effective_cleanup_enabled() {
-        broker_ingress.push(json!({
-            "from": [kodo::allowed_peer(cluster)],
-            "ports": [{"protocol": "TCP", "port": 4152}]
-        }));
-    }
     let broker_network_policy = typed(json!({
         "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
         "metadata": metadata(&format!("{name}-broker-ingress"), "broker"),
@@ -532,19 +501,8 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
     } else {
         512 * 1024 * 1024
     };
-    let cleanup_enabled = cluster.spec.kodo_compatibility.effective_cleanup_enabled();
-    let kodo_cleanup_token = if cleanup_enabled {
-        "kodo_cleanup_token_file = \"/run/secrets/rustqueue/kodo-cleanup-token\"\n"
-    } else {
-        ""
-    };
     let publish_token = if kodo {
         "publish_token_file = \"/run/secrets/rustqueue/admin-token\"\n"
-    } else {
-        ""
-    };
-    let kodo_network = if cleanup_enabled {
-        "[network]\nkodo_http_address = \"0.0.0.0:4152\"\n\n"
     } else {
         ""
     };
@@ -567,7 +525,7 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
         String::new()
     };
     let mut output = format!(
-        "{kodo_network}{websocket}[storage]\ndata_path = \"/data\"\nfeature_level = {}\nio_uring_enabled = {}\nmax_segment_bytes = {max_segment_bytes}\nmin_free_bytes = {}\ndisk_high_watermark_percent = {}\ndisk_low_watermark_percent = {}\nprotective_eviction_enabled = {}\ndisk_pressure_grace_seconds = {}\nmaintenance_startup_delay_seconds = {}\n\n[queue]\nbootstrap_retention_seconds = {}\nmax_message_bytes = {}\nmax_topics = {}\nmax_publish_workers = {}\npublish_worker_idle_seconds = {}\npublish_ack_mode = \"{}\"\nrelaxed_sync_messages = {}\nrelaxed_sync_bytes = {}\nrelaxed_sync_interval_ms = {}\n\n[limits]\nmax_body_bytes = {max_body_bytes}\nnode_publish_inflight_bytes = {node_publish_inflight_bytes}\nconnection_publish_inflight_bytes = {connection_publish_inflight_bytes}\nnode_delivery_inflight_bytes = {}\nconnection_delivery_inflight_bytes = {}\ndisconnect_on_retriable_publish_error = false\n\n[metrics]\ndetailed_queue_metrics = {}\nmax_detailed_series = {}\n\n[security]\nadmin_token_file = \"/run/secrets/rustqueue/admin-token\"\n{publish_token}registry_token_file = \"/run/secrets/rustqueue/registry-token\"\nconsole_token_file = \"/run/secrets/rustqueue/console-token\"\n{kodo_cleanup_token}console_management_enabled = {}\nkodo_cleanup_enabled = {}\n# secret: {secret_name}\n",
+        "{websocket}[storage]\ndata_path = \"/data\"\nfeature_level = {}\nio_uring_enabled = {}\nmax_segment_bytes = {max_segment_bytes}\nmin_free_bytes = {}\ndisk_high_watermark_percent = {}\ndisk_low_watermark_percent = {}\nprotective_eviction_enabled = {}\ndisk_pressure_grace_seconds = {}\nmaintenance_startup_delay_seconds = {}\n\n[queue]\nbootstrap_retention_seconds = {}\nmax_message_bytes = {}\nmax_topics = {}\nmax_publish_workers = {}\npublish_worker_idle_seconds = {}\npublish_ack_mode = \"{}\"\nrelaxed_sync_messages = {}\nrelaxed_sync_bytes = {}\nrelaxed_sync_interval_ms = {}\n\n[limits]\nmax_body_bytes = {max_body_bytes}\nnode_publish_inflight_bytes = {node_publish_inflight_bytes}\nconnection_publish_inflight_bytes = {connection_publish_inflight_bytes}\nnode_delivery_inflight_bytes = {}\nconnection_delivery_inflight_bytes = {}\ndisconnect_on_retriable_publish_error = false\n\n[metrics]\ndetailed_queue_metrics = {}\nmax_detailed_series = {}\n\n[security]\nadmin_token_file = \"/run/secrets/rustqueue/admin-token\"\n{publish_token}registry_token_file = \"/run/secrets/rustqueue/registry-token\"\nconsole_token_file = \"/run/secrets/rustqueue/console-token\"\nconsole_management_enabled = {}\nkodo_cleanup_enabled = false\n# secret: {secret_name}\n",
         cluster.spec.storage_feature_level,
         cluster.spec.io_uring_enabled,
         cluster.spec.min_free_bytes,
@@ -590,12 +548,43 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
         cluster.spec.detailed_queue_metrics,
         cluster.spec.max_detailed_metric_series,
         cluster.spec.console_management_enabled,
-        cleanup_enabled,
     );
     if cluster.spec.client_tls_secret_name.is_some() {
         output.push_str("\n[security.tls]\ncertificate_file = \"/run/tls/rustqueue/tls.crt\"\nprivate_key_file = \"/run/tls/rustqueue/tls.key\"\nclient_ca_file = \"/run/tls/rustqueue/ca.crt\"\nrequire_client_certificate = false\nrequired = false\n");
     }
     output
+}
+
+fn hardened_pod_security_context(seccomp: Value, fs_group: Option<u32>) -> Value {
+    let mut ctx = json!({
+        "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
+        "seccompProfile": seccomp,
+    });
+    if let Some(group) = fs_group {
+        ctx["fsGroup"] = json!(group);
+        ctx["fsGroupChangePolicy"] = json!("OnRootMismatch");
+    }
+    ctx
+}
+
+fn hardened_container_security_context() -> Value {
+    json!({
+        "allowPrivilegeEscalation": false,
+        "readOnlyRootFilesystem": true,
+        "capabilities": {"drop": ["ALL"]}
+    })
+}
+
+fn http_readiness_probe(port: &str, failure_threshold: Option<u32>) -> Value {
+    let mut probe = json!({"httpGet": {"path": "/v1/health", "port": port}, "periodSeconds": 2});
+    if let Some(threshold) = failure_threshold {
+        probe["failureThreshold"] = json!(threshold);
+    }
+    probe
+}
+
+fn http_liveness_probe(port: &str) -> Value {
+    json!({"httpGet": {"path": "/ping", "port": port}, "periodSeconds": 10, "failureThreshold": 3})
 }
 
 fn base_labels(name: &str) -> BTreeMap<String, String> {
@@ -654,7 +643,6 @@ fn workload_resources(resources: &crate::crd::WorkloadResources) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crd::RustQueueSpec;
     use kube::api::ObjectMeta;
 
     fn cluster() -> RustQueue {
@@ -665,50 +653,13 @@ mod tests {
                 uid: Some("uid".into()),
                 ..Default::default()
             },
-            spec: RustQueueSpec {
-                image: "rustqueue:test".into(),
-                image_pull_policy: "Never".into(),
-                min_brokers: 1,
-                max_brokers: 500,
-                eligible_node_selector: "rustqueue.io/eligible=true".into(),
-                storage_class_name: "ssd".into(),
-                storage_size: "100Gi".into(),
-                storage_feature_level: 1,
-                io_uring_enabled: false,
-                broker_seccomp_profile_path: None,
-                message_index_cache_bytes: 64 * 1024 * 1024,
-                maintenance_startup_delay_seconds: 30,
-                node_delivery_inflight_bytes: 512 * 1024 * 1024,
-                connection_delivery_inflight_bytes: 32 * 1024 * 1024,
-                min_free_bytes: 1024,
-                disk_high_watermark_percent: 85,
-                disk_low_watermark_percent: 75,
-                protective_eviction_enabled: false,
-                disk_pressure_grace_seconds: 60,
-                bootstrap_retention_seconds: 90,
-                max_message_bytes: 20 * 1024 * 1024,
-                max_topics: 10_000,
-                max_publish_workers: 1_024,
-                publish_worker_idle_seconds: 60,
-                publish_ack_mode: "durable".into(),
-                relaxed_sync_messages: 2_500,
-                relaxed_sync_bytes: 8 * 1024 * 1024,
-                relaxed_sync_interval_ms: 10,
-                detailed_queue_metrics: false,
-                max_detailed_metric_series: 1_000,
-                registry_secret_name: None,
-                console_management_enabled: false,
-                client_tls_secret_name: None,
-                proxy_node_selector: BTreeMap::new(),
-                proxy_tcp_max_connection_age_seconds: 300,
-                discovery_replicas: 2,
-                websocket: crate::crd::WebSocketSpec::default(),
-                kodo_compatibility: crate::crd::KodoCompatibility::default(),
-                maintenance: None,
-                rollout: crate::crd::RolloutPolicy::default(),
-                broker_scheduling: crate::crd::BrokerScheduling::default(),
-                broker_resources: crate::crd::WorkloadResources::default(),
-            },
+            spec: serde_json::from_value(json!({
+                "image": "rustqueue:test",
+                "imagePullPolicy": "Never",
+                "storageClassName": "ssd",
+                "minFreeBytes": 1024,
+            }))
+            .unwrap(),
             status: None,
         }
     }

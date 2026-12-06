@@ -86,47 +86,40 @@ impl MessageIndex {
         path: &Path,
         metadata: RecoveryMetadataRef,
     ) -> Result<(), BrokerError> {
-        let count = self
-            .active
-            .iter()
-            .filter(|message| message.payload.path.as_ref() == path)
-            .count();
-        let first = self
-            .active
-            .iter()
-            .find(|message| message.payload.path.as_ref() == path)
-            .cloned()
+        let mut count = 0usize;
+        let mut first: Option<&MessageMeta> = None;
+        let mut last: Option<&MessageMeta> = None;
+        let mut min_available_at_ms = i64::MAX;
+        let mut max_available_at_ms = i64::MIN;
+        let mut is_prefix = true;
+        let mut seen_other = false;
+        let mut remaining_max_available = i64::MIN;
+        let mut remaining_first_pos: Option<u64> = None;
+        for message in &self.active {
+            if message.payload.path.as_ref() == path {
+                if seen_other {
+                    is_prefix = false;
+                }
+                count += 1;
+                if first.is_none() {
+                    first = Some(message);
+                }
+                last = Some(message);
+                min_available_at_ms = min_available_at_ms.min(message.available_at_ms);
+                max_available_at_ms = max_available_at_ms.max(message.available_at_ms);
+            } else {
+                seen_other = true;
+                remaining_first_pos.get_or_insert(message.position);
+                remaining_max_available = remaining_max_available.max(message.available_at_ms);
+            }
+        }
+        let first = first
             .ok_or_else(|| {
                 BrokerError::InvalidRecord("sealed segment has no message metadata".into())
-            })?;
-        let last = self
-            .active
-            .iter()
-            .rev()
-            .find(|message| message.payload.path.as_ref() == path)
-            .cloned()
-            .expect("non-empty metadata");
-        let (min_available_at_ms, max_available_at_ms) =
-            self.active_for_path(path)
-                .fold((i64::MAX, i64::MIN), |(min, max), message| {
-                    (
-                        min.min(message.available_at_ms),
-                        max.max(message.available_at_ms),
-                    )
-                });
-        self.active
-            .retain(|message| message.payload.path.as_ref() != path);
-        self.active_max_available_at_ms = self
-            .active
-            .iter()
-            .map(|message| message.available_at_ms)
-            .max()
-            .unwrap_or(i64::MIN);
-        // Cold topics must not retain uncharged buffers after their metadata spills.
-        self.active.shrink_to_fit();
-        self.cache.release_active(count);
-        self.total_count = self.total_count.saturating_sub(count as u64);
-        self.push_sealed(SealedMessages {
+            })?
+            .clone();
+        let last = last.expect("non-empty metadata").clone();
+        let segment = SealedMessages {
             metadata,
             count: count as u64,
             first_position: first.position,
@@ -138,7 +131,31 @@ impl MessageIndex {
             last_log_index: last.log_index,
             min_available_at_ms,
             max_available_at_ms,
-        })
+        };
+        if segment.count == 0
+            || segment.last_position != segment.first_position.saturating_add(segment.count - 1)
+            || self
+                .sealed
+                .back()
+                .is_some_and(|previous| previous.last_position >= segment.first_position)
+            || remaining_first_pos.is_some_and(|pos| segment.last_position >= pos)
+        {
+            return Err(BrokerError::InvalidRecord(
+                "sealed topic message range is invalid".into(),
+            ));
+        }
+        if is_prefix {
+            self.active.drain(..count);
+        } else {
+            self.active
+                .retain(|message| message.payload.path.as_ref() != path);
+        }
+        self.active_max_available_at_ms = remaining_max_available;
+        // Cold topics must not retain uncharged buffers after their metadata spills.
+        self.active.shrink_to_fit();
+        self.cache.release_active(count);
+        self.sealed.push_back(segment);
+        Ok(())
     }
 
     pub(crate) fn lookup(&self, position: u64) -> Lookup {
@@ -247,14 +264,26 @@ impl MessageIndex {
                 visit(segment.first_position, last);
                 continue;
             }
-            // Mixed deadlines require one bounded page, never a backlog-sized set.
+            // Mixed deadlines read bounded pages via the shared index cache.
             let count = last - segment.first_position + 1;
             let mut ordinal = 0;
             while ordinal < count {
-                let length = (count - ordinal).min(PAGE_MESSAGES) as usize;
-                let page = recovery::read_page(&segment.metadata, ordinal, length)?;
-                visit_deferred_ranges(page.iter(), now_ms, &mut visit);
-                ordinal += length as u64;
+                let page_index = ordinal / PAGE_MESSAGES;
+                let first_ordinal = page_index * PAGE_MESSAGES;
+                let page_len = (segment.count - first_ordinal).min(PAGE_MESSAGES) as usize;
+                let request = PageRequest {
+                    key: PageKey {
+                        segment: segment.metadata.segment_path().to_path_buf(),
+                        page: page_index,
+                    },
+                    metadata: segment.metadata.clone(),
+                    first_ordinal,
+                    count: page_len,
+                };
+                let loaded = self.cache.load_blocking(request)?;
+                let take = (count - ordinal).min(loaded.messages.len() as u64) as usize;
+                visit_deferred_ranges(loaded.messages[..take].iter(), now_ms, &mut visit);
+                ordinal += take as u64;
             }
         }
         if self.active_max_available_at_ms > now_ms {
@@ -271,6 +300,18 @@ impl MessageIndex {
 
     pub(crate) fn active_count(&self) -> usize {
         self.active.len()
+    }
+
+    pub(crate) fn clear_active(&mut self) -> usize {
+        let count = self.active.len();
+        if count > 0 {
+            self.active.clear();
+            self.active.shrink_to_fit();
+            self.active_max_available_at_ms = i64::MIN;
+            self.total_count = self.total_count.saturating_sub(count as u64);
+            self.cache.release_active(count);
+        }
+        count
     }
 
     #[cfg(test)]
@@ -491,12 +532,13 @@ impl MessageIndex {
                 let index = self.sealed.partition_point(|segment| segment.last_id < *id);
                 self.sealed
                     .get(index)
+                    .filter(|segment| *id >= segment.first_id)
                     .map(|segment| segment.first_position)
                     .or_else(|| {
                         self.active
-                            .iter()
-                            .find(|message| message.id == *id)
-                            .map(|message| message.position)
+                            .binary_search_by_key(id, |message| message.id)
+                            .ok()
+                            .map(|idx| self.active[idx].position)
                     })
             })
             .min()
@@ -525,16 +567,12 @@ impl MessageIndex {
             .take_while(|segment| segment.last_log_index <= through_index);
         let first = segments.next()?;
         let mut last = first;
+        let mut count = first.count;
         for segment in segments {
             last = segment;
+            count = count.saturating_add(segment.count);
         }
-        Some((
-            first.first_position,
-            last.last_position,
-            last.last_position
-                .saturating_sub(first.first_position)
-                .saturating_add(1),
-        ))
+        Some((first.first_position, last.last_position, count))
     }
 
     pub(crate) fn remove_missing_paths(&mut self, existing: &BTreeSet<PathBuf>) {
@@ -542,16 +580,9 @@ impl MessageIndex {
             .sealed
             .iter()
             .filter(|segment| !existing.contains(segment.metadata.segment_path()))
-            .map(|segment| {
-                (
-                    segment.metadata.segment_path().to_path_buf(),
-                    segment.count,
-                    segment.first_position,
-                    segment.last_position,
-                )
-            })
+            .map(|segment| (segment.metadata.segment_path().to_path_buf(), segment.count))
             .collect();
-        for (path, count, _, _) in &removed {
+        for (path, count) in &removed {
             self.total_count = self.total_count.saturating_sub(*count);
             self.cache.invalidate(path);
         }

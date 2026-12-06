@@ -2,7 +2,6 @@ use anyhow::{bail, Context};
 mod environment;
 mod validation;
 
-use environment::read_optional_secret;
 use rustqueue_queue::{PublishAckMode, RELAXED_SYNC_MIN_BYTES};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -31,91 +30,107 @@ pub fn runtime_capabilities() -> RuntimeCapabilities {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Config {
-    pub node: NodeConfig,
-    pub network: NetworkConfig,
-    pub websocket: WebSocketConfig,
-    pub storage: StorageConfig,
-    pub queue: QueueConfig,
-    pub security: SecurityConfig,
-    pub limits: LimitsConfig,
-    pub metrics: MetricsConfig,
-    pub shutdown: ShutdownConfig,
-    pub log_format: String,
+macro_rules! config_struct {
+    (pub struct $name:ident { $(pub $field:ident: $ty:ty = $default:expr,)* }) => {
+        #[derive(Clone, Debug, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct $name {
+            $(pub $field: $ty,)*
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self { $($field: $default,)* }
+            }
+        }
+    };
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WebSocketConfig {
-    pub enabled: bool,
-    pub max_connections: usize,
-    pub max_connections_per_topic: usize,
-    pub frame_inflight_bytes: usize,
-    pub allowed_origins: Vec<String>,
+config_struct! {
+    pub struct Config {
+        pub node: NodeConfig = NodeConfig::default(),
+        pub network: NetworkConfig = NetworkConfig::default(),
+        pub websocket: WebSocketConfig = WebSocketConfig::default(),
+        pub storage: StorageConfig = StorageConfig::default(),
+        pub queue: QueueConfig = QueueConfig::default(),
+        pub security: SecurityConfig = SecurityConfig::default(),
+        pub limits: LimitsConfig = LimitsConfig::default(),
+        pub metrics: MetricsConfig = MetricsConfig::default(),
+        pub shutdown: ShutdownConfig = ShutdownConfig::default(),
+        pub log_format: String = "text".into(),
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct NodeConfig {
-    pub id: u64,
-    pub broadcast_address: String,
+config_struct! {
+    pub struct WebSocketConfig {
+        pub enabled: bool = false,
+        pub max_connections: usize = 1_024,
+        pub max_connections_per_topic: usize = 256,
+        pub frame_inflight_bytes: usize = 128 * 1024 * 1024,
+        pub allowed_origins: Vec<String> = Vec::new(),
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct NetworkConfig {
-    pub tcp_address: SocketAddr,
-    pub http_address: SocketAddr,
-    pub kodo_http_address: Option<SocketAddr>,
-    pub advertised_tcp_port: u16,
-    pub advertised_http_port: u16,
-    pub snappy_enabled: bool,
-    pub deflate_enabled: bool,
-    pub max_deflate_level: i32,
+config_struct! {
+    pub struct NodeConfig {
+        pub id: u64 = 1,
+        pub broadcast_address: String = "127.0.0.1".into(),
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StorageConfig {
-    pub data_path: PathBuf,
-    pub io_uring_enabled: bool,
-    pub feature_level: u32,
-    pub max_segment_bytes: u64,
-    pub scrub_interval_seconds: u64,
-    pub scrub_bytes_per_second: u64,
-    pub entry_cache_bytes: usize,
-    pub message_index_cache_bytes: usize,
-    pub payload_read_workers: usize,
-    pub payload_read_queue: usize,
-    pub maintenance_startup_delay_seconds: u64,
-    pub disk_high_watermark_percent: u8,
-    pub disk_low_watermark_percent: u8,
-    pub min_free_bytes: u64,
-    pub protective_eviction_enabled: bool,
-    pub disk_pressure_grace_seconds: u64,
+config_struct! {
+    pub struct NetworkConfig {
+        pub tcp_address: SocketAddr = "0.0.0.0:4150".parse().unwrap(),
+        pub http_address: SocketAddr = "0.0.0.0:4151".parse().unwrap(),
+        pub kodo_http_address: Option<SocketAddr> = None,
+        pub advertised_tcp_port: u16 = 4150,
+        pub advertised_http_port: u16 = 4151,
+        pub snappy_enabled: bool = true,
+        pub deflate_enabled: bool = true,
+        pub max_deflate_level: i32 = 6,
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct QueueConfig {
-    pub max_message_bytes: usize,
-    pub message_timeout_ms: u64,
-    pub max_message_timeout_ms: u64,
-    pub max_defer_ms: u64,
-    pub max_ack_gap: usize,
-    pub max_topics: usize,
-    pub max_publish_workers: usize,
-    pub publish_worker_idle_seconds: u64,
-    pub publish_ack_mode: PublishAckMode,
-    pub relaxed_sync_messages: usize,
-    pub relaxed_sync_bytes: usize,
-    pub relaxed_sync_interval_ms: u64,
-    pub bootstrap_retention_seconds: u64,
-    pub message_retention_seconds: u64,
-    pub max_delivery_attempts: u16,
-    pub dead_letter_suffix: String,
+config_struct! {
+    pub struct StorageConfig {
+        pub data_path: PathBuf = "data".into(),
+        pub io_uring_enabled: bool = false,
+        pub feature_level: u32 = rustqueue_storage::BASE_STORAGE_FEATURE_LEVEL,
+        pub max_segment_bytes: u64 = 100 * 1024 * 1024,
+        pub scrub_interval_seconds: u64 = 3600,
+        pub scrub_bytes_per_second: u64 = 64 * 1024 * 1024,
+        pub entry_cache_bytes: usize = 64 * 1024 * 1024,
+        pub message_index_cache_bytes: usize = 64 * 1024 * 1024,
+        pub payload_read_workers: usize = 0,
+        pub payload_read_queue: usize = 4096,
+        pub maintenance_startup_delay_seconds: u64 = 30,
+        pub disk_high_watermark_percent: u8 = 85,
+        pub disk_low_watermark_percent: u8 = 75,
+        pub min_free_bytes: u64 = 10 * 1024 * 1024 * 1024,
+        pub protective_eviction_enabled: bool = false,
+        pub disk_pressure_grace_seconds: u64 = 60,
+    }
+}
+
+config_struct! {
+    pub struct QueueConfig {
+        pub max_message_bytes: usize = 20 * 1024 * 1024,
+        pub message_timeout_ms: u64 = 60_000,
+        pub max_message_timeout_ms: u64 = 15 * 60_000,
+        pub max_defer_ms: u64 = 60 * 60_000,
+        pub max_ack_gap: usize = 65_536,
+        pub max_topics: usize = 10_000,
+        pub max_publish_workers: usize = 1_024,
+        pub publish_worker_idle_seconds: u64 = 60,
+        pub publish_ack_mode: PublishAckMode = PublishAckMode::Durable,
+        pub relaxed_sync_messages: usize = 2_500,
+        pub relaxed_sync_bytes: usize = 8 * 1024 * 1024,
+        pub relaxed_sync_interval_ms: u64 = 10,
+        pub bootstrap_retention_seconds: u64 = 90,
+        pub message_retention_seconds: u64 = 0,
+        pub max_delivery_attempts: u16 = 16,
+        pub dead_letter_suffix: String = ".DLQ".into(),
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -132,7 +147,7 @@ pub struct SecurityConfig {
     pub kodo_cleanup_enabled: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TlsConfig {
     pub certificate_file: PathBuf,
@@ -142,202 +157,45 @@ pub struct TlsConfig {
     pub required: bool,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LimitsConfig {
-    pub max_body_bytes: usize,
-    pub node_publish_inflight_bytes: usize,
-    pub connection_publish_inflight_bytes: usize,
-    pub node_delivery_inflight_bytes: usize,
-    pub node_delivery_inflight_messages: usize,
-    pub connection_delivery_inflight_bytes: usize,
-    pub max_rdy_count: u64,
-    pub max_connections: usize,
-    pub client_handshake_timeout_ms: u64,
-    pub tcp_command_timeout_ms: u64,
-    pub heartbeat_interval_ms: u64,
-    pub max_heartbeat_interval_ms: u64,
-    pub output_buffer_size: usize,
-    pub max_output_buffer_size: usize,
-    pub output_buffer_timeout_ms: u64,
-    pub min_output_buffer_timeout_ms: u64,
-    pub max_output_buffer_timeout_ms: u64,
-    pub auth_response_bytes: usize,
-    pub auth_timeout_ms: u64,
-    pub auth_max_ttl_seconds: u64,
-    pub auth_cache_max_entries: usize,
-    pub auth_memory_bytes: usize,
-    pub http_body_timeout_ms: u64,
-    pub disconnect_on_retriable_publish_error: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MetricsConfig {
-    pub detailed_queue_metrics: bool,
-    pub max_detailed_series: usize,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ShutdownConfig {
-    pub grace_seconds: u64,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            node: NodeConfig::default(),
-            network: NetworkConfig::default(),
-            websocket: WebSocketConfig::default(),
-            storage: StorageConfig::default(),
-            queue: QueueConfig::default(),
-            security: SecurityConfig::default(),
-            limits: LimitsConfig::default(),
-            metrics: MetricsConfig::default(),
-            shutdown: ShutdownConfig::default(),
-            log_format: "text".into(),
-        }
+config_struct! {
+    pub struct LimitsConfig {
+        pub max_body_bytes: usize = 64 * 1024 * 1024,
+        pub node_publish_inflight_bytes: usize = 512 * 1024 * 1024,
+        pub connection_publish_inflight_bytes: usize = 80 * 1024 * 1024,
+        pub node_delivery_inflight_bytes: usize = 512 * 1024 * 1024,
+        pub node_delivery_inflight_messages: usize = 262_144,
+        pub connection_delivery_inflight_bytes: usize = 32 * 1024 * 1024,
+        pub max_rdy_count: u64 = 2500,
+        pub max_connections: usize = 10_000,
+        pub client_handshake_timeout_ms: u64 = 5_000,
+        pub tcp_command_timeout_ms: u64 = 30_000,
+        pub heartbeat_interval_ms: u64 = 30_000,
+        pub max_heartbeat_interval_ms: u64 = 60_000,
+        pub output_buffer_size: usize = 16 * 1024,
+        pub max_output_buffer_size: usize = 64 * 1024,
+        pub output_buffer_timeout_ms: u64 = 250,
+        pub min_output_buffer_timeout_ms: u64 = 25,
+        pub max_output_buffer_timeout_ms: u64 = 30_000,
+        pub auth_response_bytes: usize = 1024 * 1024,
+        pub auth_timeout_ms: u64 = 5_000,
+        pub auth_max_ttl_seconds: u64 = 3600,
+        pub auth_cache_max_entries: usize = 10_000,
+        pub auth_memory_bytes: usize = 256 * 1024 * 1024,
+        pub http_body_timeout_ms: u64 = 30_000,
+        pub disconnect_on_retriable_publish_error: bool = false,
     }
 }
 
-impl Default for WebSocketConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            max_connections: 1_024,
-            max_connections_per_topic: 256,
-            frame_inflight_bytes: 128 * 1024 * 1024,
-            allowed_origins: Vec::new(),
-        }
+config_struct! {
+    pub struct MetricsConfig {
+        pub detailed_queue_metrics: bool = false,
+        pub max_detailed_series: usize = 1_000,
     }
 }
 
-impl Default for NodeConfig {
-    fn default() -> Self {
-        Self {
-            id: 1,
-            broadcast_address: "127.0.0.1".into(),
-        }
-    }
-}
-
-impl Default for NetworkConfig {
-    fn default() -> Self {
-        Self {
-            tcp_address: "0.0.0.0:4150".parse().unwrap(),
-            http_address: "0.0.0.0:4151".parse().unwrap(),
-            kodo_http_address: None,
-            advertised_tcp_port: 4150,
-            advertised_http_port: 4151,
-            snappy_enabled: true,
-            deflate_enabled: true,
-            max_deflate_level: 6,
-        }
-    }
-}
-
-impl Default for StorageConfig {
-    fn default() -> Self {
-        Self {
-            data_path: "data".into(),
-            io_uring_enabled: false,
-            feature_level: rustqueue_storage::BASE_STORAGE_FEATURE_LEVEL,
-            max_segment_bytes: 100 * 1024 * 1024,
-            scrub_interval_seconds: 3600,
-            scrub_bytes_per_second: 64 * 1024 * 1024,
-            entry_cache_bytes: 64 * 1024 * 1024,
-            message_index_cache_bytes: 64 * 1024 * 1024,
-            payload_read_workers: 0,
-            payload_read_queue: 4096,
-            maintenance_startup_delay_seconds: 30,
-            disk_high_watermark_percent: 85,
-            disk_low_watermark_percent: 75,
-            min_free_bytes: 10 * 1024 * 1024 * 1024,
-            protective_eviction_enabled: false,
-            disk_pressure_grace_seconds: 60,
-        }
-    }
-}
-
-impl Default for QueueConfig {
-    fn default() -> Self {
-        Self {
-            max_message_bytes: 20 * 1024 * 1024,
-            message_timeout_ms: 60_000,
-            max_message_timeout_ms: 15 * 60_000,
-            max_defer_ms: 60 * 60_000,
-            max_ack_gap: 65_536,
-            max_topics: 10_000,
-            max_publish_workers: 1_024,
-            publish_worker_idle_seconds: 60,
-            publish_ack_mode: PublishAckMode::Durable,
-            relaxed_sync_messages: 2_500,
-            relaxed_sync_bytes: 8 * 1024 * 1024,
-            relaxed_sync_interval_ms: 10,
-            bootstrap_retention_seconds: 90,
-            message_retention_seconds: 0,
-            max_delivery_attempts: 16,
-            dead_letter_suffix: ".DLQ".into(),
-        }
-    }
-}
-
-impl Default for TlsConfig {
-    fn default() -> Self {
-        Self {
-            certificate_file: PathBuf::new(),
-            private_key_file: PathBuf::new(),
-            client_ca_file: None,
-            require_client_certificate: false,
-            required: false,
-        }
-    }
-}
-
-impl Default for LimitsConfig {
-    fn default() -> Self {
-        Self {
-            max_body_bytes: 64 * 1024 * 1024,
-            node_publish_inflight_bytes: 512 * 1024 * 1024,
-            connection_publish_inflight_bytes: 80 * 1024 * 1024,
-            node_delivery_inflight_bytes: 512 * 1024 * 1024,
-            node_delivery_inflight_messages: 262_144,
-            connection_delivery_inflight_bytes: 32 * 1024 * 1024,
-            max_rdy_count: 2500,
-            max_connections: 10_000,
-            client_handshake_timeout_ms: 5_000,
-            tcp_command_timeout_ms: 30_000,
-            heartbeat_interval_ms: 30_000,
-            max_heartbeat_interval_ms: 60_000,
-            output_buffer_size: 16 * 1024,
-            max_output_buffer_size: 64 * 1024,
-            output_buffer_timeout_ms: 250,
-            min_output_buffer_timeout_ms: 25,
-            max_output_buffer_timeout_ms: 30_000,
-            auth_response_bytes: 1024 * 1024,
-            auth_timeout_ms: 5_000,
-            auth_max_ttl_seconds: 3600,
-            auth_cache_max_entries: 10_000,
-            auth_memory_bytes: 256 * 1024 * 1024,
-            http_body_timeout_ms: 30_000,
-            disconnect_on_retriable_publish_error: false,
-        }
-    }
-}
-
-impl Default for ShutdownConfig {
-    fn default() -> Self {
-        Self { grace_seconds: 30 }
-    }
-}
-
-impl Default for MetricsConfig {
-    fn default() -> Self {
-        Self {
-            detailed_queue_metrics: false,
-            max_detailed_series: 1_000,
-        }
+config_struct! {
+    pub struct ShutdownConfig {
+        pub grace_seconds: u64 = 30,
     }
 }
 
@@ -445,20 +303,7 @@ impl Config {
         {
             bail!("websocket connection limits must be non-zero and frame_inflight_bytes must fit at least one maximum message and u32");
         }
-        if self.websocket.allowed_origins.iter().any(|origin| {
-            let authority = origin
-                .strip_prefix("http://")
-                .or_else(|| origin.strip_prefix("https://"));
-            origin == "*"
-                || authority.is_none_or(|authority| {
-                    authority.is_empty()
-                        || authority.contains('/')
-                        || authority.contains('?')
-                        || authority.contains('#')
-                        || authority.contains(',')
-                        || authority.trim() != authority
-                })
-        }) {
+        if rustqueue_telemetry::has_invalid_allowed_origin(&self.websocket.allowed_origins) {
             bail!("websocket.allowed_origins must contain exact HTTP origins without paths or wildcards");
         }
         if self.security.kodo_cleanup_enabled {
@@ -466,14 +311,8 @@ impl Config {
                 "Kodo automatic cleanup is disabled until cluster-wide atomic deletion is available"
             );
         }
-        if self.security.kodo_cleanup_enabled != self.network.kodo_http_address.is_some() {
+        if self.network.kodo_http_address.is_some() {
             bail!("network.kodo_http_address is required exactly when Kodo cleanup is enabled");
-        }
-        if self.network.kodo_http_address.is_some_and(|address| {
-            address.port() == self.network.tcp_address.port()
-                || address.port() == self.network.http_address.port()
-        }) {
-            bail!("network.kodo_http_address must use a dedicated port");
         }
         if self.shutdown.grace_seconds == 0 {
             bail!("shutdown.grace_seconds must be greater than zero");
@@ -513,44 +352,11 @@ impl Config {
         if self.security.console_management_enabled && self.security.console_token_file.is_none() {
             bail!("security.console_token_file is required when console management is enabled");
         }
-        if self.security.kodo_cleanup_enabled && self.security.kodo_cleanup_token_file.is_none() {
-            bail!("security.kodo_cleanup_token_file is required when Kodo cleanup is enabled");
-        }
-        if self.security.kodo_cleanup_enabled {
-            let cleanup = self
-                .read_kodo_cleanup_token()?
-                .context("Kodo cleanup token is unavailable")?;
-            for (scope, token) in [
-                ("admin", self.read_admin_token()?),
-                ("publish", self.read_publish_token()?),
-                ("registry", self.read_registry_token()?),
-                ("console", self.read_console_token()?),
-            ] {
-                if token.as_deref() == Some(cleanup.as_str()) {
-                    bail!("Kodo cleanup token must be distinct from the {scope} token");
-                }
-            }
-        }
         Ok(())
     }
 
     pub fn message_timeout(&self) -> Duration {
         Duration::from_millis(self.queue.message_timeout_ms)
-    }
-    pub fn read_admin_token(&self) -> anyhow::Result<Option<String>> {
-        read_optional_secret(self.security.admin_token_file.as_deref())
-    }
-    pub fn read_publish_token(&self) -> anyhow::Result<Option<String>> {
-        read_optional_secret(self.security.publish_token_file.as_deref())
-    }
-    pub fn read_registry_token(&self) -> anyhow::Result<Option<String>> {
-        read_optional_secret(self.security.registry_token_file.as_deref())
-    }
-    pub fn read_console_token(&self) -> anyhow::Result<Option<String>> {
-        read_optional_secret(self.security.console_token_file.as_deref())
-    }
-    pub fn read_kodo_cleanup_token(&self) -> anyhow::Result<Option<String>> {
-        read_optional_secret(self.security.kodo_cleanup_token_file.as_deref())
     }
 }
 

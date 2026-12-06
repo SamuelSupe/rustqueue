@@ -89,6 +89,8 @@ async fn publish_worker(
     if max_batch_body > u32::MAX as usize {
         anyhow::bail!("batch body exceeds the NSQ 32-bit frame limit");
     }
+    let mut wire = Vec::with_capacity(command.len() + 4 + max_batch_body);
+    let mut cached_wire_count = 0usize;
     let mut local = Histogram::<u64>::new_with_max(60_000_000, 3)?;
     let period = match rate {
         Some(0) => anyhow::bail!("fixed rate is lower than producer count"),
@@ -122,25 +124,24 @@ async fn publish_worker(
         } else {
             Instant::now()
         };
-        stream.write_all(command.as_bytes()).await?;
-        if batch_size == 1 {
-            stream
-                .write_all(&(message_bytes as u32).to_be_bytes())
-                .await?;
-            stream.write_all(&body).await?;
-        } else {
-            let batch_body = 4usize + send_messages * (4 + message_bytes);
-            stream.write_all(&(batch_body as u32).to_be_bytes()).await?;
-            stream
-                .write_all(&(send_messages as u32).to_be_bytes())
-                .await?;
-            for _ in 0..send_messages {
-                stream
-                    .write_all(&(message_bytes as u32).to_be_bytes())
-                    .await?;
-                stream.write_all(&body).await?;
+        if cached_wire_count != send_messages {
+            wire.clear();
+            wire.extend_from_slice(command.as_bytes());
+            if batch_size == 1 {
+                wire.extend_from_slice(&(message_bytes as u32).to_be_bytes());
+                wire.extend_from_slice(&body);
+            } else {
+                let batch_body = 4usize + send_messages * (4 + message_bytes);
+                wire.extend_from_slice(&(batch_body as u32).to_be_bytes());
+                wire.extend_from_slice(&(send_messages as u32).to_be_bytes());
+                for _ in 0..send_messages {
+                    wire.extend_from_slice(&(message_bytes as u32).to_be_bytes());
+                    wire.extend_from_slice(&body);
+                }
             }
+            cached_wire_count = send_messages;
         }
+        stream.write_all(&wire).await?;
         loop {
             let size = stream.read_u32().await? as usize;
             if !(4..=1024).contains(&size) {

@@ -70,7 +70,9 @@ pub(super) fn inspect(
         let page = read_page(reference, ordinal, (count - ordinal).min(1024) as usize)?;
         for message in page {
             if last.as_ref().is_some_and(|previous| {
-                message.position != previous.position.saturating_add(1) || message.id < previous.id
+                message.position != previous.position.saturating_add(1)
+                    || message.id <= previous.id
+                    || message.timestamp_ns < previous.timestamp_ns
             }) {
                 return Err(BrokerError::InvalidRecord(
                     "topic recovery index range is invalid".into(),

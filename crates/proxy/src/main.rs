@@ -298,7 +298,7 @@ fn build_kodo_config(cli: &Cli) -> anyhow::Result<Option<kodo::KodoConfig>> {
         );
     }
     if !cli.kodo_compatibility_enabled {
-        if cli.kodo_cleanup_enabled || cli.kodo_gateway_ordinal.is_some() {
+        if cli.kodo_gateway_ordinal.is_some() {
             anyhow::bail!("Kodo cleanup and gateway ordinal require Kodo compatibility");
         }
         return Ok(None);
@@ -314,19 +314,11 @@ fn build_kodo_config(cli: &Cli) -> anyhow::Result<Option<kodo::KodoConfig>> {
     if ordinal >= 3 {
         anyhow::bail!("Kodo gateway ordinal must be in 0..3");
     }
-    let cleanup_token = read_token(cli.kodo_cleanup_token_file.as_deref())?;
-    let registry_token = read_token(cli.registry_token_file.as_deref())?;
-    if cli.kodo_cleanup_enabled && (cleanup_token.is_none() || registry_token.is_none()) {
-        anyhow::bail!("Kodo cleanup requires non-empty cleanup and registry token files");
-    }
-    if cli.kodo_cleanup_enabled && cleanup_token == registry_token {
-        anyhow::bail!("Kodo cleanup and registry tokens must be distinct");
-    }
     Ok(Some(kodo::KodoConfig {
         ordinal,
-        cleanup_enabled: cli.kodo_cleanup_enabled,
-        cleanup_token,
-        registry_token,
+        cleanup_enabled: false,
+        cleanup_token: read_token(cli.kodo_cleanup_token_file.as_deref())?,
+        registry_token: read_token(cli.registry_token_file.as_deref())?,
     }))
 }
 

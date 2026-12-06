@@ -124,7 +124,7 @@ impl SegmentLog {
         self.refresh_aggregates();
         self.start_index = self
             .first_index()
-            .unwrap_or_else(|| through_index.saturating_add(1));
+            .unwrap_or_else(|| removed_through.saturating_add(1));
         directory.sync_all()?;
         Ok(removable.len())
     }

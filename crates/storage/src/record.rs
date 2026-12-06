@@ -154,13 +154,30 @@ impl RecordHeader {
         let payload_len = payload
             .iter()
             .try_fold(0usize, |total, part| total.checked_add(part.len()));
-        let Some(payload_len) = payload_len.filter(|len| *len <= MAX_RECORD_BYTES) else {
+        let Some(payload_len) = payload_len else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "record payload exceeds storage limit",
             ));
         };
-        let payload_len = u32::try_from(payload_len).map_err(|_| {
+        let payload_crc = payload
+            .iter()
+            .fold(0u32, |crc, part| crc32c::crc32c_append(crc, part));
+        self.encode_with_payload_crc(payload_len, payload_crc)
+    }
+
+    pub fn encode_with_payload_crc(
+        &self,
+        payload_len: usize,
+        payload_crc: u32,
+    ) -> io::Result<[u8; HEADER_LEN]> {
+        if payload_len > MAX_RECORD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "record payload exceeds storage limit",
+            ));
+        }
+        let payload_len_u32 = u32::try_from(payload_len).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "record payload is too large")
         })?;
         let mut header = [0u8; HEADER_LEN];
@@ -172,12 +189,9 @@ impl RecordHeader {
         header[16..24].copy_from_slice(&self.timestamp_ns.to_be_bytes());
         header[24..32].copy_from_slice(&self.message_id.to_be_bytes());
         header[32..40].copy_from_slice(&self.available_at_ms.to_be_bytes());
-        header[40..44].copy_from_slice(&payload_len.to_be_bytes());
-        let checksum = payload
-            .iter()
-            .fold(crc32c::crc32c(&header[..44]), |crc, part| {
-                crc32c::crc32c_append(crc, part)
-            });
+        header[40..44].copy_from_slice(&payload_len_u32.to_be_bytes());
+        let checksum =
+            crc32c::crc32c_combine(crc32c::crc32c(&header[..44]), payload_crc, payload_len);
         header[44..48].copy_from_slice(&checksum.to_be_bytes());
         Ok(header)
     }

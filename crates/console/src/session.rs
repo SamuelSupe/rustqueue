@@ -138,25 +138,11 @@ fn purge_expired(sessions: &mut HashMap<String, Session>) {
     sessions.retain(|_, session| session.expires_at_ms > now);
 }
 
-pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
+use rustqueue_telemetry::constant_time_eq;
+pub use rustqueue_telemetry::now_ms_u64 as now_ms;
 
 fn random_token(length: usize) -> String {
     Alphanumeric.sample_string(&mut rand::thread_rng(), length)
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |diff, (left, right)| diff | (left ^ right))
-            == 0
 }
 
 #[cfg(test)]

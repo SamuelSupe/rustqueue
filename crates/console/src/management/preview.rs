@@ -26,7 +26,7 @@ pub struct PreviewRequest {
     pub message_ttl_seconds: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct Impact {
     pub owners: Vec<String>,
     pub stored_messages: u64,
@@ -253,7 +253,10 @@ fn resolve_target(
                     "topic delivery policy cannot change while ownership is migrating",
                 ));
             }
-            let owner = match visible_owners.into_iter().next() {
+            let owner = match visible_owners
+                .into_iter()
+                .find(|owner| snapshot.brokers.iter().any(|broker| &broker.name == owner))
+            {
                 Some(owner) => owner,
                 None => choose_broker(snapshot)?,
             };
@@ -285,18 +288,7 @@ fn resolve_target(
         }
         let topic = topic
             .ok_or_else(|| ManagementError::conflict("E_NOT_FOUND", "topic does not exist"))?;
-        if request.action == "retry" && topic.managed_phase != "FAILED" {
-            return Err(ManagementError::conflict(
-                "E_RETRY_NOT_FAILED",
-                "only a failed topic operation can be retried",
-            ));
-        }
-        if request.action != "retry" && topic.managed_phase != "ACTIVE" {
-            return Err(ManagementError::conflict(
-                "E_OPERATION_IN_PROGRESS",
-                "topic has another management operation in progress",
-            ));
-        }
+        validate_existing_phase(&request.action, &topic.managed_phase, "topic")?;
         if topic
             .channels
             .iter()
@@ -308,7 +300,9 @@ fn resolve_target(
             ));
         }
         let destructive = is_destructive(&request.action);
-        if (destructive || request.action == "configure") && topic.owners.len() > 1 {
+        if (destructive || matches!(request.action.as_str(), "configure" | "retry"))
+            && topic.owners.len() > 1
+        {
             return Err(ManagementError::conflict(
                 "E_MIGRATION_IN_PROGRESS",
                 "destructive topic operations are blocked while multiple owners are visible",
@@ -362,24 +356,13 @@ fn resolve_target(
             impact: Impact {
                 owners: topic.owners.clone(),
                 connections: snapshot.summary.connections,
-                ..Impact::empty()
+                ..Impact::default()
             },
         });
     }
     let channel = channel
         .ok_or_else(|| ManagementError::conflict("E_NOT_FOUND", "channel does not exist"))?;
-    if request.action == "retry" && channel.managed_phase != "FAILED" {
-        return Err(ManagementError::conflict(
-            "E_RETRY_NOT_FAILED",
-            "only a failed channel operation can be retried",
-        ));
-    }
-    if request.action != "retry" && channel.managed_phase != "ACTIVE" {
-        return Err(ManagementError::conflict(
-            "E_OPERATION_IN_PROGRESS",
-            "channel has another management operation in progress",
-        ));
-    }
+    validate_existing_phase(&request.action, &channel.managed_phase, "channel")?;
     if channel.ephemeral {
         return Err(ManagementError::conflict(
             "E_EPHEMERAL_UNMANAGED",
@@ -408,6 +391,22 @@ fn resolve_target(
             },
         },
     })
+}
+
+fn validate_existing_phase(action: &str, phase: &str, kind: &str) -> Result<(), ManagementError> {
+    if action == "retry" && phase != "FAILED" {
+        return Err(ManagementError::conflict(
+            "E_RETRY_NOT_FAILED",
+            format!("only a failed {kind} operation can be retried"),
+        ));
+    }
+    if action != "retry" && phase != "ACTIVE" {
+        return Err(ManagementError::conflict(
+            "E_OPERATION_IN_PROGRESS",
+            format!("{kind} has another management operation in progress"),
+        ));
+    }
+    Ok(())
 }
 
 fn choose_broker(snapshot: &Snapshot) -> Result<String, ManagementError> {
@@ -543,20 +542,6 @@ struct ResolvedTarget {
     impact: Impact,
 }
 
-impl Impact {
-    fn empty() -> Self {
-        Self {
-            owners: Vec::new(),
-            stored_messages: 0,
-            depth: 0,
-            in_flight: 0,
-            deferred: 0,
-            connections: 0,
-            warnings: Vec::new(),
-        }
-    }
-}
-
 struct Subject {
     kind: String,
     uid: String,
@@ -654,5 +639,90 @@ mod tests {
         });
 
         assert!(resolve_target(&snapshot, &topic_request("create", None, None)).is_err());
+    }
+
+    proptest::proptest! {
+        /// Console Bugs #18, #19, and commit 4029637:
+        /// - Multi-owner topics ALWAYS reject configure/retry/delete/empty and tombstone create.
+        /// - Recreating a tombstoned topic whose prior owner is absent falls back to a healthy,
+        ///   disk-eligible broker (or errors cleanly if none exist).
+        #[test]
+        fn prop_multi_owner_guard_and_tombstone_recreate_fallback(
+            action_idx in 0usize..5,
+            owner_count in 2usize..5,
+            healthy_brokers in 0usize..4,
+            unhealthy_brokers in 0usize..3,
+        ) {
+            let actions = ["configure", "retry", "delete", "empty", "create"];
+            let action = actions[action_idx];
+            let mut snapshot = Snapshot::default();
+            let owners: Vec<String> = (0..owner_count).map(|i| format!("broker-{i}")).collect();
+            let phase = match action {
+                "create" => "TOMBSTONED",
+                "retry" => "FAILED",
+                _ => "ACTIVE",
+            };
+            snapshot.topics.push(TopicView {
+                name: "events".into(),
+                owners,
+                managed_phase: phase.into(),
+                ..TopicView::default()
+            });
+            let req = if action == "configure" {
+                topic_request(action, Some("TTL_DISCARD"), Some(60))
+            } else {
+                topic_request(action, None, None)
+            };
+            proptest::prop_assert!(
+                resolve_target(&snapshot, &req).is_err(),
+                "multi-owner {action} in phase {phase} must be blocked"
+            );
+
+            // Single absent owner in TOMBSTONED phase must fall back to a healthy disk-eligible broker
+            let mut fallback_snap = Snapshot::default();
+            fallback_snap.topics.push(TopicView {
+                name: "events".into(),
+                owners: vec!["absent-broker".into()],
+                managed_phase: "TOMBSTONED".into(),
+                ..TopicView::default()
+            });
+            for i in 0..unhealthy_brokers {
+                fallback_snap.brokers.push(BrokerView {
+                    name: format!("bad-{i}"),
+                    ready: false,
+                    ..BrokerView::default()
+                });
+            }
+            for i in 0..healthy_brokers {
+                let mut head = crate::model::BrokerObservationHead {
+                    registry_revision: 1,
+                    ..Default::default()
+                };
+                head.readiness.process_ready = true;
+                head.readiness.storage_healthy = true;
+                head.readiness.disk_ready = true;
+                head.readiness.management_fences_ready = true;
+                head.disk.available_bytes = 10_000 + (i as u64) * 100;
+                head.disk.min_free_bytes = 1_000;
+                let obs = crate::model::BrokerObservation {
+                    head,
+                    ..Default::default()
+                };
+                fallback_snap.brokers.push(BrokerView {
+                    name: format!("good-{i}"),
+                    ready: true,
+                    observation: Some(obs),
+                    ..BrokerView::default()
+                });
+            }
+            let res = resolve_target(&fallback_snap, &topic_request("create", None, None));
+            if healthy_brokers == 0 {
+                proptest::prop_assert!(res.is_err());
+            } else {
+                let target = res.unwrap();
+                proptest::prop_assert_eq!(target.owners.len(), 1);
+                proptest::prop_assert!(target.owners[0].starts_with("good-"));
+            }
+        }
     }
 }

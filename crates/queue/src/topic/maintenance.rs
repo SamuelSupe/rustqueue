@@ -101,11 +101,25 @@ impl Topic {
         if self.messages.total_count() == 0 {
             return Ok(None);
         }
-        self.seal_log()?;
-        let Some((segment, through_index)) = self
+        let mut boundary = self
             .log
-            .oldest_inactive_boundary_retaining(retained_paths)?
-        else {
+            .oldest_inactive_boundary_retaining(retained_paths)?;
+        if boundary.is_none() {
+            // Only seal the active segment if there are no older sealed segments
+            // blocked by reader leases and the active segment itself is unleased.
+            let segments = self.log.segment_paths()?;
+            let oldest_is_current = segments
+                .first()
+                .is_some_and(|path| path == self.log.current_segment_path());
+            if !oldest_is_current || retained_paths.contains(self.log.current_segment_path()) {
+                return Ok(None);
+            }
+            self.seal_log()?;
+            boundary = self
+                .log
+                .oldest_inactive_boundary_retaining(retained_paths)?;
+        }
+        let Some((segment, through_index)) = boundary else {
             return Ok(None);
         };
         let Some((first_position, through_position, messages)) =
@@ -186,6 +200,11 @@ impl Topic {
             .messages
             .active_last_position()
             .is_some_and(|position| position < retain_from)
+            && !retained_paths.contains(self.log.current_segment_path())
+            && self
+                .messages
+                .first_purge_path(retain_from)
+                .is_none_or(|path| !retained_paths.contains(path))
         {
             self.seal_log()?;
         }
@@ -327,6 +346,15 @@ impl Topic {
     fn remove_purged_messages(&mut self) -> Result<(), BrokerError> {
         let existing: BTreeSet<_> = self.log.segment_paths()?.into_iter().collect();
         self.messages.remove_missing_paths(&existing);
+        let last = self.manifest.next_position.saturating_sub(1);
+        self.position_gaps = Arc::from(self.messages.position_gaps(last));
+        for channel in self.channels.values_mut() {
+            if channel.state.ephemeral {
+                channel
+                    .state
+                    .set_absent_ranges(Arc::clone(&self.position_gaps));
+            }
+        }
         Ok(())
     }
 }

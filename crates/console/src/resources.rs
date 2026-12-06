@@ -209,24 +209,23 @@ fn apply_observed_topic(resource: &mut RustQueueTopic, topic: &TopicView) -> boo
     let policy_changed = stable_owner
         && (resource.spec.delivery_mode != delivery_mode
             || resource.spec.message_ttl_seconds != topic.message_ttl_seconds);
-    let changed = resource.spec.owners != topic.owners
-        || resource.spec.paused != topic.paused
-        || resource.spec.phase != ManagedResourcePhase::Active
-        || resource.spec.tombstone_until_ms.is_some()
-        || policy_changed;
-    if !changed {
+    if !apply_observed_common(
+        &mut resource.spec.owners,
+        &mut resource.spec.paused,
+        &mut resource.spec.phase,
+        &mut resource.spec.tombstone_until_ms,
+        &mut resource.spec.last_error,
+        &mut resource.spec.revision,
+        &topic.owners,
+        topic.paused,
+        policy_changed,
+    ) {
         return false;
     }
-    resource.spec.owners = topic.owners.clone();
-    resource.spec.paused = topic.paused;
     if stable_owner {
         resource.spec.delivery_mode = delivery_mode;
         resource.spec.message_ttl_seconds = topic.message_ttl_seconds;
     }
-    resource.spec.phase = ManagedResourcePhase::Active;
-    resource.spec.tombstone_until_ms = None;
-    resource.spec.last_error = None;
-    resource.spec.revision = resource.spec.revision.saturating_add(1);
     true
 }
 
@@ -234,21 +233,49 @@ fn apply_observed_channel(
     resource: &mut RustQueueChannel,
     channel: &crate::model::ChannelView,
 ) -> bool {
-    let changed = resource.spec.owners != channel.owners
-        || resource.spec.paused != channel.paused
-        || resource.spec.ephemeral != channel.ephemeral
-        || resource.spec.phase != ManagedResourcePhase::Active
-        || resource.spec.tombstone_until_ms.is_some();
+    if !apply_observed_common(
+        &mut resource.spec.owners,
+        &mut resource.spec.paused,
+        &mut resource.spec.phase,
+        &mut resource.spec.tombstone_until_ms,
+        &mut resource.spec.last_error,
+        &mut resource.spec.revision,
+        &channel.owners,
+        channel.paused,
+        resource.spec.ephemeral != channel.ephemeral,
+    ) {
+        return false;
+    }
+    resource.spec.ephemeral = channel.ephemeral;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_observed_common(
+    owners: &mut Vec<String>,
+    paused: &mut bool,
+    phase: &mut ManagedResourcePhase,
+    tombstone_until_ms: &mut Option<i64>,
+    last_error: &mut Option<String>,
+    revision: &mut u64,
+    observed_owners: &[String],
+    observed_paused: bool,
+    extra_changed: bool,
+) -> bool {
+    let changed = owners.as_slice() != observed_owners
+        || *paused != observed_paused
+        || *phase != ManagedResourcePhase::Active
+        || tombstone_until_ms.is_some()
+        || extra_changed;
     if !changed {
         return false;
     }
-    resource.spec.owners = channel.owners.clone();
-    resource.spec.paused = channel.paused;
-    resource.spec.ephemeral = channel.ephemeral;
-    resource.spec.phase = ManagedResourcePhase::Active;
-    resource.spec.tombstone_until_ms = None;
-    resource.spec.last_error = None;
-    resource.spec.revision = resource.spec.revision.saturating_add(1);
+    *owners = observed_owners.to_vec();
+    *paused = observed_paused;
+    *phase = ManagedResourcePhase::Active;
+    *tombstone_until_ms = None;
+    *last_error = None;
+    *revision = revision.saturating_add(1);
     true
 }
 

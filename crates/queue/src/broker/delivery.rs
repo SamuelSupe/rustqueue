@@ -81,16 +81,11 @@ impl Broker {
         };
         let hold = hold.expect("delivery payload read returns its byte-budget hold");
         self.expire_topic_if_due(topic).await?;
-        let expired = {
+        let still_valid = {
             let state = handle.state.lock();
-            let now = now_ns();
-            batch.items.iter().any(|item| {
-                state
-                    .expiration_ns_for_timestamp(item.timestamp_ns)
-                    .is_some_and(|deadline| deadline <= now)
-            })
+            state.are_reservations_valid(channel, &batch.items, None)
         };
-        if expired {
+        if !still_valid {
             return Ok(DeliveryBatch::new(Vec::new(), DeliveryGuard::empty()));
         }
         let handle = Arc::clone(&batch.handle);
@@ -121,7 +116,7 @@ impl Broker {
     ) -> Result<ReservedBatch, BrokerError> {
         let mut batch = ReservedBatch::new(handle, channel);
         let mut loaded = None;
-        for _ in 0..=max_messages {
+        for _ in 0..=(max_messages.saturating_add(64)) {
             let (request, read_lease) = {
                 let topic_lock_started = Instant::now();
                 let mut topic_state = batch.handle.state.lock();

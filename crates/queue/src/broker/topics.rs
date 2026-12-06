@@ -105,7 +105,11 @@ impl Broker {
         };
         let commit_gate = handle.commit_gate.lock();
         let channel_commit_gate = handle.channel_commit_gate.lock();
-        handle.state.lock().mark_deleted()?;
+        {
+            let mut state = handle.state.lock();
+            state.mark_deleted()?;
+            state.release_active_metadata();
+        }
         self.inner.expiration_schedule.lock().update(name, None);
         drop(channel_commit_gate);
         drop(commit_gate);

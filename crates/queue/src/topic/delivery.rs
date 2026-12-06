@@ -20,6 +20,11 @@ impl Topic {
         if self.manifest.paused {
             return Ok(None);
         }
+        let ttl_ns = self
+            .policy()
+            .ttl_seconds()
+            .map(|seconds| seconds.saturating_mul(1_000_000_000).min(i64::MAX as u64) as i64);
+        let now_ns = ttl_ns.map(|_| now_ns());
         let last = self.deliverable_position;
         let messages = &self.messages;
         let channel = self
@@ -44,6 +49,12 @@ impl Topic {
                 NextCandidate::None => break,
             };
             let position = message.position;
+            if let (Some(ttl_ns), Some(now_ns)) = (ttl_ns, now_ns) {
+                if message.timestamp_ns.saturating_add(ttl_ns) <= now_ns {
+                    channel.state.defer_candidate(position);
+                    break;
+                }
+            }
             let next_bytes = message.payload.len as usize;
             if !reserved.is_empty() && bytes.saturating_add(next_bytes) > max_bytes {
                 channel.state.defer_candidate(position);
@@ -82,6 +93,44 @@ impl Topic {
                     .cancel(reservation.position, reservation.token);
             }
         }
+    }
+
+    pub fn is_channel_ephemeral(&self, channel: &str) -> Result<bool, BrokerError> {
+        Ok(self
+            .channels
+            .get(channel)
+            .ok_or(BrokerError::ChannelNotFound)?
+            .state
+            .ephemeral)
+    }
+
+    pub fn are_reservations_valid(
+        &self,
+        channel: &str,
+        items: &[ReservedDelivery],
+        now_ns: Option<i64>,
+    ) -> bool {
+        if self.manifest.deleted {
+            return false;
+        }
+        let Some(runtime) = self.channels.get(channel) else {
+            return false;
+        };
+        let ttl_ns = self
+            .policy()
+            .ttl_seconds()
+            .map(|seconds| seconds.saturating_mul(1_000_000_000).min(i64::MAX as u64) as i64);
+        let now = ttl_ns.map(|_| now_ns.unwrap_or_else(rustqueue_telemetry::now_ns));
+        items.iter().all(|item| {
+            runtime
+                .state
+                .in_flight_token_at(item.position)
+                .is_some_and(|token| token == item.token)
+                && match (ttl_ns, now) {
+                    (Some(ttl), Some(now)) => item.timestamp_ns.saturating_add(ttl) > now,
+                    _ => true,
+                }
+        })
     }
 
     pub fn finish(

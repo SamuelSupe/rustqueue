@@ -8,23 +8,38 @@ pub(super) fn write_parts(
     header: &[u8; HEADER_LEN],
     payload: &[&[u8]],
 ) -> io::Result<()> {
-    let parts: Vec<_> = std::iter::once(header.as_slice())
-        .chain(payload.iter().copied())
-        .filter(|part| !part.is_empty())
-        .collect();
-    let mut part_index = 0usize;
+    let mut part_index = 0usize; // 0 = header, 1..=payload.len() = payload[idx - 1]
     let mut part_offset = 0usize;
-    let mut vectors = Vec::with_capacity(MAX_VECTORS);
-    while part_index < parts.len() {
-        vectors.clear();
-        vectors.push(IoSlice::new(&parts[part_index][part_offset..]));
-        vectors.extend(
-            parts[part_index + 1..]
-                .iter()
-                .take(MAX_VECTORS - 1)
-                .map(|part| IoSlice::new(part)),
-        );
-        let written = match writer.write_vectored(&vectors) {
+    let total_parts = 1 + payload.len();
+    let part_at = |idx: usize| -> &[u8] {
+        if idx == 0 {
+            header.as_slice()
+        } else {
+            payload[idx - 1]
+        }
+    };
+    while part_index < total_parts {
+        while part_index < total_parts && part_offset >= part_at(part_index).len() {
+            part_index += 1;
+            part_offset = 0;
+        }
+        if part_index >= total_parts {
+            break;
+        }
+        let mut vectors = [IoSlice::new(&[]); MAX_VECTORS];
+        let mut count = 0usize;
+        let mut scan = part_index;
+        let mut scan_offset = part_offset;
+        while scan < total_parts && count < MAX_VECTORS {
+            let slice = &part_at(scan)[scan_offset..];
+            if !slice.is_empty() {
+                vectors[count] = IoSlice::new(slice);
+                count += 1;
+            }
+            scan += 1;
+            scan_offset = 0;
+        }
+        let written = match writer.write_vectored(&vectors[..count]) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             result => result?,
         };
@@ -36,8 +51,11 @@ pub(super) fn write_parts(
         }
         let mut remaining = written;
         while remaining > 0 {
-            let available = parts[part_index].len() - part_offset;
-            if remaining < available {
+            let available = part_at(part_index).len() - part_offset;
+            if available == 0 {
+                part_index += 1;
+                part_offset = 0;
+            } else if remaining < available {
                 part_offset += remaining;
                 remaining = 0;
             } else {

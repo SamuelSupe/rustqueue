@@ -34,14 +34,22 @@ pub(crate) fn encode(
     let mut payload_offset = 4usize;
     for (ordinal, body) in bodies.iter().enumerate() {
         let len = u32::try_from(body.len()).map_err(|_| BrokerError::MessageTooLarge)?;
-        let position = first_position.saturating_add(ordinal as u64);
-        let id = first_id.saturating_add(ordinal as u64);
+        let position = first_position
+            .checked_add(ordinal as u64)
+            .ok_or_else(|| BrokerError::InvalidRecord("publish batch position overflow".into()))?;
+        let id = first_id.checked_add(ordinal as u64).ok_or_else(|| {
+            BrokerError::InvalidRecord("publish batch message ID overflow".into())
+        })?;
         let mut header = [0u8; ITEM_HEADER];
         header[0..8].copy_from_slice(&position.to_be_bytes());
         header[8..16].copy_from_slice(&id.to_be_bytes());
         header[16..20].copy_from_slice(&len.to_be_bytes());
-        let body_offset = payload_offset.saturating_add(ITEM_HEADER);
-        payload_offset = body_offset.saturating_add(body.len());
+        let body_offset = payload_offset
+            .checked_add(ITEM_HEADER)
+            .ok_or_else(|| BrokerError::InvalidRecord("publish batch offset overflow".into()))?;
+        payload_offset = body_offset
+            .checked_add(body.len())
+            .ok_or_else(|| BrokerError::InvalidRecord("publish batch length overflow".into()))?;
         entries.push(EncodedEntry {
             header,
             position,
@@ -67,6 +75,15 @@ impl EncodedBatch<'_> {
             parts.push(body.as_ref());
         }
         parts
+    }
+
+    pub fn payload_crc32c(&self) -> u32 {
+        let mut crc = crc32c::crc32c(&self.count);
+        for entry in &self.entries {
+            crc = crc32c::crc32c_append(crc, &entry.header);
+            crc = crc32c::crc32c_combine(crc, entry.crc32c, entry.len as usize);
+        }
+        crc
     }
 }
 

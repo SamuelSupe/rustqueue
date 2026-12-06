@@ -124,79 +124,30 @@ pub(super) async fn run_session(
                     subscription_policy_changes.as_mut(),
                 )
                 .await?;
-                if !accepting.load(Ordering::Acquire) && publish_command(&command.command) {
-                    if config.limits.disconnect_on_retriable_publish_error {
-                        break;
-                    }
-                    write_error_timed(
-                        &mut writer,
-                        state.heartbeat,
-                        "E_DRAINING",
-                        "broker is draining",
-                    )
-                    .await?;
-                    continue;
-                }
-                if !publish_admission.storage_ready() && publish_command(&command.command) {
-                    if config.limits.disconnect_on_retriable_publish_error {
-                        break;
-                    }
-                    write_error_timed(
-                        &mut writer,
-                        state.heartbeat,
-                        "E_THROTTLED",
-                        "local disk is above its publish watermark",
-                    )
-                    .await?;
-                    continue;
-                }
-                if !broker.storage_healthy() && publish_command(&command.command) {
-                    metrics.storage_errors.fetch_add(1, Ordering::Relaxed);
-                    write_error_timed(
-                        &mut writer,
-                        state.heartbeat,
-                        "E_PUB_RETRY",
-                        "local storage was unavailable before publish",
-                    )
-                    .await?;
-                    continue;
-                }
-                if state.closing && !shutdown_command_allowed(&command.command) {
-                    write_error_timed(
-                        &mut writer,
-                        state.heartbeat,
-                        "E_CLOSING",
-                        "node is shutting down",
-                    )
-                    .await?;
-                    continue;
-                }
-                let progress_timeout = connection_progress_timeout(state.heartbeat);
-                let keep_open = tokio::time::timeout(
-                    progress_timeout,
-                    process_command(
-                        command,
-                        peer,
-                        config,
-                        broker,
-                        metrics,
-                        authenticator.as_deref(),
-                        &ephemeral_consumers,
-                        &subscriptions,
-                        &channel_ops,
-                        &mut state,
-                        &mut writer,
-                    ),
+                match dispatch_client_command(
+                    command,
+                    peer,
+                    config,
+                    broker,
+                    metrics,
+                    &accepting,
+                    &publish_admission,
+                    authenticator.as_deref(),
+                    &ephemeral_consumers,
+                    &subscriptions,
+                    &channel_ops,
+                    &mut state,
+                    &mut writer,
                 )
-                .await
-                .map_err(|_| anyhow::anyhow!("client command timed out"))??;
-                // Broker work and response I/O must not consume the peer's
-                // heartbeat window before it can react to the response.
-                last_command = Instant::now();
-                if !keep_open {
-                    break;
+                .await?
+                {
+                    DispatchOutcome::Continue => {
+                        last_command = Instant::now();
+                        continue;
+                    }
+                    DispatchOutcome::Rejected => continue,
+                    DispatchOutcome::Close => break,
                 }
-                continue;
             }
 
             state.update_subscription_flow();
@@ -246,57 +197,26 @@ pub(super) async fn run_session(
                             break;
                         }
                     };
-                    if !accepting.load(Ordering::Acquire) && publish_command(&command.command) {
-                        if config.limits.disconnect_on_retriable_publish_error {
-                            break;
-                        }
-                        write_error_timed(&mut writer, state.heartbeat, "E_DRAINING", "broker is draining").await?;
-                        continue;
-                    }
-                    if !publish_admission.storage_ready() && publish_command(&command.command) {
-                        if config.limits.disconnect_on_retriable_publish_error {
-                            break;
-                        }
-                        write_error_timed(&mut writer, state.heartbeat, "E_THROTTLED", "local disk is above its publish watermark").await?;
-                        continue;
-                    }
-                    if !broker.storage_healthy() && publish_command(&command.command) {
-                        metrics.storage_errors.fetch_add(1, Ordering::Relaxed);
-                        write_error_timed(
-                            &mut writer,
-                            state.heartbeat,
-                            "E_PUB_RETRY",
-                            "local storage was unavailable before publish",
-                        )
-                        .await?;
-                        continue;
-                    }
-                    if state.closing && !shutdown_command_allowed(&command.command) {
-                        write_error_timed(&mut writer, state.heartbeat, "E_CLOSING", "node is shutting down").await?;
-                        continue;
-                    }
-                    let progress_timeout = connection_progress_timeout(state.heartbeat);
-                    let keep_open = tokio::time::timeout(
-                        progress_timeout,
-                        process_command(
-                            command,
-                            peer,
-                            config,
-                            broker,
-                            metrics,
-                            authenticator.as_deref(),
-                            &ephemeral_consumers,
-                            &subscriptions,
-                            &channel_ops,
-                            &mut state,
-                            &mut writer,
-                        ),
+                    match dispatch_client_command(
+                        command,
+                        peer,
+                        config,
+                        broker,
+                        metrics,
+                        &accepting,
+                        &publish_admission,
+                        authenticator.as_deref(),
+                        &ephemeral_consumers,
+                        &subscriptions,
+                        &channel_ops,
+                        &mut state,
+                        &mut writer,
                     )
-                    .await
-                    .map_err(|_| anyhow::anyhow!("client command timed out"))??;
-                    last_command = Instant::now();
-                    if !keep_open {
-                        break;
+                    .await?
+                    {
+                        DispatchOutcome::Continue => last_command = Instant::now(),
+                        DispatchOutcome::Rejected => continue,
+                        DispatchOutcome::Close => break,
                     }
                 }
                 completion = channel_op_results.recv(), if !state.pending_channel_ops.is_empty() => {
@@ -369,25 +289,47 @@ pub(super) async fn run_session(
                                         .ok_or_else(|| anyhow::anyhow!("delivery token is missing"))
                                 })
                                 .collect::<anyhow::Result<Vec<_>>>()?;
-                            broker
-                                .touch_deliveries(
-                                    &delivery_topic,
-                                    &delivery_channel,
-                                    &delivery_tokens,
-                                    Some(handoff_timeout),
-                                )
-                                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                            let mut expired_in_batch = HashSet::new();
+                            if let Err(error) = broker.touch_deliveries(
+                                &delivery_topic,
+                                &delivery_channel,
+                                &delivery_tokens,
+                                Some(handoff_timeout),
+                            ) {
+                                if matches!(error, BrokerError::MessageNotInFlight) {
+                                    let _ = broker.expire_topic_if_due(&delivery_topic).await;
+                                    for &(id, token) in &delivery_tokens {
+                                        if matches!(
+                                            broker.touch_delivery(
+                                                &delivery_topic,
+                                                &delivery_channel,
+                                                id,
+                                                token,
+                                                Some(handoff_timeout),
+                                            ),
+                                            Err(BrokerError::MessageNotInFlight)
+                                        ) {
+                                            delivery_guard.accept(id);
+                                            expired_in_batch.insert(id);
+                                        }
+                                    }
+                                } else {
+                                    return Err(anyhow::anyhow!(error.to_string()));
+                                }
+                            }
+                            let mut policy_changes = match subscription_policy_changes.as_ref() {
+                                Some(changes) => changes.clone(),
+                                None => broker
+                                    .subscribe_topic_policy(&delivery_topic)
+                                    .map_err(|error| anyhow::anyhow!(error.to_string()))?,
+                            };
                             let mut handed_off = Vec::with_capacity(deliveries.len());
                             for mut delivery in deliveries {
-                                if delivery_is_outstanding(
-                                    &state.in_flight,
-                                    delivery.id,
-                                ) {
+                                if expired_in_batch.contains(&delivery.id)
+                                    || delivery_is_outstanding(&state.in_flight, delivery.id)
+                                {
                                     continue;
                                 }
-                                let mut policy_changes = broker
-                                    .subscribe_topic_policy(&delivery_topic)
-                                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
                                 ensure_buffered_policy_is_current(
                                     &writer,
                                     subscription_policy_changes.as_mut(),
@@ -435,8 +377,9 @@ pub(super) async fn run_session(
                                         state.message_timeout,
                                     )
                                     .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-                                    if let Some(remaining) = ttl_remaining {
-                                        deadline = cap_deadline_at_ttl(deadline, remaining);
+                                    let ttl_deadline = ttl_remaining.map(|r| Instant::now() + r);
+                                    if let Some(ttl) = ttl_deadline {
+                                        deadline = deadline.min(ttl);
                                     }
                                     channel_ops
                                         .finish_sampled(
@@ -450,6 +393,7 @@ pub(super) async fn run_session(
                                         delivery.id,
                                         InFlightDelivery {
                                             deadline,
+                                            ttl_deadline,
                                             token,
                                             _lease: delivery_guard.accept_with_lease(delivery.id).map(|(_, lease)| lease),
                                         },
@@ -479,15 +423,15 @@ pub(super) async fn run_session(
                                     .accept_with_lease(delivery.id)
                                     .ok_or_else(|| anyhow::anyhow!("delivery token is missing"))?;
                                 debug_assert_eq!(accepted_token, token);
-                                let mut delivery_deadline = handoff_deadline;
-                                if let Some(remaining) = expiration_ns.map(remaining_until_ns) {
-                                    delivery_deadline =
-                                        cap_deadline_at_ttl(delivery_deadline, remaining);
-                                }
+                                let ttl_deadline = expiration_ns
+                                    .map(remaining_until_ns)
+                                    .map(|remaining| Instant::now() + remaining);
+                                let delivery_deadline = ttl_deadline.map_or(handoff_deadline, |ttl| handoff_deadline.min(ttl));
                                 state.record_delivery(
                                     delivery.id,
                                     InFlightDelivery {
                                         deadline: delivery_deadline,
+                                        ttl_deadline,
                                         token,
                                         _lease: Some(lease),
                                     },
@@ -500,14 +444,27 @@ pub(super) async fn run_session(
                             }
                             if !handed_off.is_empty() {
                                 let deadline = Instant::now() + visibility_timeout;
-                                broker
-                                    .touch_deliveries(
-                                        &delivery_topic,
-                                        &delivery_channel,
-                                        &handed_off,
-                                        Some(visibility_timeout),
-                                    )
-                                    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+                                if let Err(error) = broker.touch_deliveries(
+                                    &delivery_topic,
+                                    &delivery_channel,
+                                    &handed_off,
+                                    Some(visibility_timeout),
+                                ) {
+                                    if matches!(error, BrokerError::MessageNotInFlight) {
+                                        let _ = broker.expire_topic_if_due(&delivery_topic).await;
+                                        for &(id, token) in &handed_off {
+                                            let _ = broker.touch_delivery(
+                                                &delivery_topic,
+                                                &delivery_channel,
+                                                id,
+                                                token,
+                                                Some(visibility_timeout),
+                                            );
+                                        }
+                                    } else {
+                                        return Err(anyhow::anyhow!(error.to_string()));
+                                    }
+                                }
                                 for (id, token) in handed_off {
                                     if let Some(delivery) = state.in_flight.get(&id).cloned() {
                                         debug_assert_eq!(delivery.token, token);
@@ -644,10 +601,94 @@ fn ensure_buffered_policy_is_current(
     }
 }
 
-fn cap_deadline_at_ttl(deadline: Instant, remaining: Duration) -> Instant {
-    Instant::now()
-        .checked_add(remaining)
-        .map_or(deadline, |ttl_deadline| deadline.min(ttl_deadline))
+enum DispatchOutcome {
+    Continue,
+    Rejected,
+    Close,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_client_command(
+    command: ParsedCommand,
+    peer: SocketAddr,
+    config: &Config,
+    broker: &Broker,
+    metrics: &Metrics,
+    accepting: &AtomicBool,
+    publish_admission: &PublishAdmission,
+    authenticator: Option<&Authenticator>,
+    ephemeral_consumers: &EphemeralConsumers,
+    subscriptions: &SubscriptionRegistry,
+    channel_ops: &ChannelOpSender,
+    state: &mut SessionState,
+    writer: &mut ClientWriter,
+) -> anyhow::Result<DispatchOutcome> {
+    if publish_command(&command.command) {
+        if !accepting.load(Ordering::Acquire) {
+            if config.limits.disconnect_on_retriable_publish_error {
+                return Ok(DispatchOutcome::Close);
+            }
+            write_error_timed(writer, state.heartbeat, "E_DRAINING", "broker is draining").await?;
+            return Ok(DispatchOutcome::Rejected);
+        }
+        if !publish_admission.storage_ready() {
+            if config.limits.disconnect_on_retriable_publish_error {
+                return Ok(DispatchOutcome::Close);
+            }
+            write_error_timed(
+                writer,
+                state.heartbeat,
+                "E_THROTTLED",
+                "local disk is above its publish watermark",
+            )
+            .await?;
+            return Ok(DispatchOutcome::Rejected);
+        }
+        if !broker.storage_healthy() {
+            metrics.storage_errors.fetch_add(1, Ordering::Relaxed);
+            write_error_timed(
+                writer,
+                state.heartbeat,
+                "E_PUB_RETRY",
+                "local storage was unavailable before publish",
+            )
+            .await?;
+            return Ok(DispatchOutcome::Rejected);
+        }
+    }
+    if state.closing && !shutdown_command_allowed(&command.command) {
+        write_error_timed(
+            writer,
+            state.heartbeat,
+            "E_CLOSING",
+            "node is shutting down",
+        )
+        .await?;
+        return Ok(DispatchOutcome::Rejected);
+    }
+    let keep_open = tokio::time::timeout(
+        connection_progress_timeout(state.heartbeat),
+        process_command(
+            command,
+            peer,
+            config,
+            broker,
+            metrics,
+            authenticator,
+            ephemeral_consumers,
+            subscriptions,
+            channel_ops,
+            state,
+            writer,
+        ),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("client command timed out"))??;
+    Ok(if keep_open {
+        DispatchOutcome::Continue
+    } else {
+        DispatchOutcome::Close
+    })
 }
 
 async fn fetch_deliveries(
@@ -818,6 +859,7 @@ mod tests {
     fn delivery(deadline: Instant, token: u64) -> InFlightDelivery {
         InFlightDelivery {
             deadline,
+            ttl_deadline: None,
             token,
             _lease: None,
         }
@@ -1045,6 +1087,7 @@ mod tests {
                 delivery.id,
                 InFlightDelivery {
                     deadline: Instant::now() + message_timeout,
+                    ttl_deadline: None,
                     token,
                     _lease: Some(lease),
                 },

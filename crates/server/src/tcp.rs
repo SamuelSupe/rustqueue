@@ -126,6 +126,7 @@ struct RemoteDelivery {
 #[derive(Clone, Debug)]
 struct InFlightDelivery {
     deadline: Instant,
+    ttl_deadline: Option<Instant>,
     token: u64,
     _lease: Option<rustqueue_queue::DeliveryLease>,
 }

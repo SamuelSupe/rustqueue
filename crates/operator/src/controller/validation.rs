@@ -114,20 +114,7 @@ pub(super) fn validate(cluster: &RustQueue, active_feature_floor: u32) -> anyhow
     {
         bail!("WebSocket limits must fit one maximum message and satisfy per-Topic <= global connections");
     }
-    if cluster.spec.websocket.allowed_origins.iter().any(|origin| {
-        let authority = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"));
-        origin == "*"
-            || authority.is_none_or(|authority| {
-                authority.is_empty()
-                    || authority.contains('/')
-                    || authority.contains('?')
-                    || authority.contains('#')
-                    || authority.contains(',')
-                    || authority.trim() != authority
-            })
-    }) {
+    if rustqueue_telemetry::has_invalid_allowed_origin(&cluster.spec.websocket.allowed_origins) {
         bail!("WebSocket allowedOrigins must be exact HTTP origins without paths or wildcards");
     }
     validate_message_storage_contract(

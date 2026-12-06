@@ -11,14 +11,14 @@
 [NSQ performance boundaries](docs/architecture/nsq-performance.md) ·
 [Kubernetes operations](docs/operations/kubernetes.md) ·
 [Console operations](docs/operations/console.md) ·
-[v0.11.1 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.1)
+[v0.11.2 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.2)
 
-RustQueue 0.11.1 is a Kubernetes-native, NSQ V2-compatible message queue for
+RustQueue 0.11.2 is a Kubernetes-native, NSQ V2-compatible message queue for
 trusted internal networks. It is written in Rust and uses a deliberately
 simple share-nothing model: each Broker owns one durable RWO PVC, while
 Kubernetes provides scheduling, rollout and discovery.
 
-> Current release: [v0.11.1](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.1).
+> Current release: [v0.11.2](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.2).
 > RustQueue is a production candidate for workloads that accept single-PVC
 > durability and at-least-once delivery. It does not replicate messages between
 > Brokers and is not an HA replacement for a replicated log.
@@ -45,41 +45,37 @@ messages stored on that Broker are lost. Configure disk pressure protection,
 monitor the exported metrics, and choose PVC/storage failure policies that fit
 your workload before deploying to production.
 
-## What's new in 0.11.1
+## What's new in 0.11.2
 
-- **Delivery under cache pressure.** One byte budget covers a fetch across
-  index pages. A verified page stays available to the reader during cache
-  eviction, and the payload cache accounts for the overhead of tiny entries.
-- **Durable recovery and TTL.** A new Topic's parent directory is synced before
-  its first durable publish acknowledgement. Queued FIN and REQ recheck
-  storage health. Interrupted TTL sweeps leave pending Topics scheduled, and a
-  backwards clock adjustment cannot advance the durable discard position.
-- **Delayed requeues and monitoring.** Ready deliveries avoid scanning future
-  REQ deadlines. Stats reads wait for storage on blocking workers, and
-  Discovery can detect catalog changes concurrent with a registry snapshot.
+- Preserve queue and Channel state across recovery, out-of-order settlement,
+  sparse segment retention and interrupted management operations.
+- Keep Discovery and Proxy routing aligned with Broker readiness and separate
+  publish and consume availability during drain.
+- Improve Broker, Operator and Console handling of storage and management
+  transitions. Exercise these paths with crash recovery and property tests.
 
-See the [v0.11.1 release notes](docs/releases/v0.11.1.md) and the
+See the [v0.11.2 release notes](docs/releases/v0.11.2.md) and the
 [optional io_uring configuration](docs/architecture/io-uring.md).
 
-## Download 0.11.1
+## Download 0.11.2
 
 Every release contains native Linux binaries, the Console UI, source, the Helm
 Chart and a checksum manifest:
 
 | Asset | Contents |
 | --- | --- |
-| `rustqueue-0.11.1-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI and example configuration |
-| `rustqueue-0.11.1-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI and example configuration |
-| `rustqueue-0.11.1-source.tar.gz` | Source archive for the tagged commit |
-| `rustqueue-0.11.1.tgz` | Helm Chart |
-| `SHA256SUMS-0.11.1` | SHA-256 checksums for every downloadable artifact |
+| `rustqueue-0.11.2-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI and example configuration |
+| `rustqueue-0.11.2-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI and example configuration |
+| `rustqueue-0.11.2-source.tar.gz` | Source archive for the tagged commit |
+| `rustqueue-0.11.2.tgz` | Helm Chart |
+| `SHA256SUMS-0.11.2` | SHA-256 checksums for every downloadable artifact |
 
 ```sh
 arch="$(uname -m)"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.1/rustqueue-0.11.1-linux-${arch}.tar.gz"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.1/SHA256SUMS-0.11.1"
-sha256sum --check --ignore-missing SHA256SUMS-0.11.1
-tar -xzf "rustqueue-0.11.1-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.2/rustqueue-0.11.2-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.2/SHA256SUMS-0.11.2"
+sha256sum --check --ignore-missing SHA256SUMS-0.11.2
+tar -xzf "rustqueue-0.11.2-linux-${arch}.tar.gz"
 ```
 
 ## Architecture
@@ -379,7 +375,7 @@ kubectl label node worker-1 rustqueue.io/eligible=true
 
 helm upgrade --install rustqueue deploy/helm/rustqueue \
   --namespace rustqueue --create-namespace \
-  --set queue.image=registry.example/rustqueue:0.11.1 \
+  --set queue.image=registry.example/rustqueue:0.11.2 \
   --set queue.storageClassName=ssd-rwo
 ```
 
@@ -641,7 +637,7 @@ long-term integrity; it does not qualify saturation throughput. Inspect the
 report's duplicates, publish errors and unconfirmed deliveries as well as its
 exit status, missing messages and final Broker backlog.
 
-The v0.11.1 CI/CD workflow publishes a Release only after the non-Kubernetes
+The v0.11.2 CI/CD workflow publishes a Release only after the non-Kubernetes
 release gate, both native Linux builds, packaging and checksum verification
 succeed. The v0.8.0 Kodo compatibility baseline additionally passed the
 unmodified Kodo source replay, an exact 104,857,500-byte `PUB`/`DPUB` with one

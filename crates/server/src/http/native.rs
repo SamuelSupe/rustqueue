@@ -119,13 +119,22 @@ pub(super) async fn registry_head(
         && storage_ready
         && management_ready
         && state.publish_admission.storage_ready();
+    let consume_ready = if !delivery_ready || !storage_ready || !management_ready {
+        false
+    } else if process_ready {
+        true
+    } else {
+        let stats = state.broker.settled_filtered_stats(None, None).await?;
+        let (stored_messages, depth, in_flight) = backlog(&stats);
+        stored_messages > 0 || depth > 0 || in_flight > 0
+    };
     Ok(Json(json!({
         "format": 7,
         "revision": state.broker.registry_revision(),
         "node_id": state.config.node.id,
-        "ready": delivery_ready && storage_ready && management_ready,
+        "ready": consume_ready,
         "publish_ready": publish_ready,
-        "consume_ready": delivery_ready && storage_ready && management_ready,
+        "consume_ready": consume_ready,
     })))
 }
 
@@ -163,18 +172,9 @@ pub(super) fn registry_topics(stats: &BrokerStats) -> Vec<Value> {
         .collect()
 }
 
-pub(super) async fn drain_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<Value>, ApiError> {
-    authorize_any(
-        &headers,
-        &[&state.tokens.registry, &state.tokens.console],
-        "registry or console",
-    )?;
+async fn drain_status_json(state: &AppState, draining: bool) -> Result<Json<Value>, ApiError> {
     let stats = state.broker.settled_metrics_stats(false, 0).await?;
     let (stored_messages, depth, in_flight) = backlog(&stats);
-    let draining = !state.accepting.load(Ordering::Acquire);
     let delivery_frozen = !state.delivering.load(Ordering::Acquire);
     let publish_inflight_bytes = state.metrics.publish_inflight_bytes.load(Ordering::Acquire);
     let delivery_inflight_bytes = stats.delivery_budget.in_flight_bytes;
@@ -198,6 +198,18 @@ pub(super) async fn drain_status(
     })))
 }
 
+pub(super) async fn drain_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    authorize_any(
+        &headers,
+        &[&state.tokens.registry, &state.tokens.console],
+        "registry or console",
+    )?;
+    drain_status_json(&state, !state.accepting.load(Ordering::Acquire)).await
+}
+
 pub(super) async fn set_drain(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -214,29 +226,7 @@ pub(super) async fn set_drain(
         freeze_deliveries = request.freeze_deliveries,
         "broker drain state changed"
     );
-    let stats = state.broker.settled_metrics_stats(false, 0).await?;
-    let (stored_messages, depth, in_flight) = backlog(&stats);
-    let publish_inflight_bytes = state.metrics.publish_inflight_bytes.load(Ordering::Acquire);
-    let delivery_frozen = !state.delivering.load(Ordering::Acquire);
-    let delivery_inflight_bytes = stats.delivery_budget.in_flight_bytes;
-    let empty = stored_messages == 0
-        && depth == 0
-        && in_flight == 0
-        && publish_inflight_bytes == 0
-        && delivery_inflight_bytes == 0;
-    Ok(Json(json!({
-        "draining": request.enabled,
-        "delivery_frozen": delivery_frozen,
-        "quiesced": request.enabled && delivery_frozen && in_flight == 0
-            && publish_inflight_bytes == 0 && delivery_inflight_bytes == 0,
-        "empty": empty,
-        "drained": empty,
-        "stored_messages": stored_messages,
-        "depth": depth,
-        "in_flight": in_flight,
-        "publish_inflight_bytes": publish_inflight_bytes,
-        "delivery_inflight_bytes": delivery_inflight_bytes,
-    })))
+    drain_status_json(&state, request.enabled).await
 }
 
 pub(super) async fn native_stats(
@@ -349,10 +339,4 @@ pub(super) async fn scrub(
     Ok(Json(json!({"status": "ok", "records_checked": records})))
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
+use rustqueue_telemetry::now_ms_u64 as now_ms;

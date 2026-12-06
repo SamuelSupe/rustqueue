@@ -1,3 +1,4 @@
+use super::resource_state::ManagedObject;
 use super::{backend, event, resource_state, ManagementError};
 use crate::app::AppState;
 use crate::management::preview::{current_snapshot, ensure_owners_healthy};
@@ -38,7 +39,7 @@ impl Reconciler {
         )
         .await
         .map_err(|error| ManagementError::unavailable(error.to_string()))?;
-        for topic in catalog.topics.into_iter().filter(topic_pending) {
+        for topic in catalog.topics.into_iter().filter(is_pending) {
             self.reconcile_topic(&snapshot, topic).await;
         }
         let catalog = resources::list(
@@ -57,7 +58,7 @@ impl Reconciler {
         for channel in catalog
             .channels
             .into_iter()
-            .filter(channel_pending)
+            .filter(is_pending)
             .filter(|channel| active_topics.contains(channel.spec.topic.as_str()))
         {
             self.reconcile_channel(&snapshot, channel).await;
@@ -67,67 +68,28 @@ impl Reconciler {
 
     async fn reconcile_topic(&self, snapshot: &crate::model::Snapshot, resource: RustQueueTopic) {
         let operation = resource.spec.operation.clone().expect("pending operation");
-        let action = resource_state::action_name(operation.action);
+        let is_policy_op = matches!(
+            operation.action,
+            ManagedResourceAction::Create | ManagedResourceAction::Configure
+        );
+        let delivery_mode = is_policy_op.then_some(match resource.spec.delivery_mode {
+            rustqueue_operator::TopicDeliveryMode::Reliable => "RELIABLE",
+            rustqueue_operator::TopicDeliveryMode::TtlDiscard => "TTL_DISCARD",
+        });
+        let message_ttl_seconds = is_policy_op
+            .then_some(resource.spec.message_ttl_seconds)
+            .flatten();
         let target = resource.spec.topic.clone();
-        let result = async {
-            if matches!(
-                operation.action,
-                ManagedResourceAction::Create | ManagedResourceAction::Configure
-            ) {
-                ensure_policy_owner_stable(snapshot, &resource.spec.topic, &resource.spec.owners)?;
-            }
-            ensure_owners_healthy(snapshot, &resource.spec.owners)?;
-            if matches!(
-                operation.action,
-                ManagedResourceAction::Create | ManagedResourceAction::Delete
-            ) {
-                backend::sync_fences(&self.state, snapshot).await?;
-            }
-            if let Some(owner) = next_owner(&resource.spec.owners, &operation.completed_owners) {
-                backend::apply_owner(
-                    &self.state,
-                    snapshot,
-                    backend::OwnerOperation {
-                        owner,
-                        operation_id: &operation.id,
-                        topic: &resource.spec.topic,
-                        channel: None,
-                        action,
-                        tombstone_until_ms: resource.spec.tombstone_until_ms,
-                        delivery_mode: matches!(
-                            operation.action,
-                            ManagedResourceAction::Create | ManagedResourceAction::Configure
-                        )
-                        .then(|| match resource.spec.delivery_mode {
-                            rustqueue_operator::TopicDeliveryMode::Reliable => "RELIABLE",
-                            rustqueue_operator::TopicDeliveryMode::TtlDiscard => "TTL_DISCARD",
-                        }),
-                        message_ttl_seconds: matches!(
-                            operation.action,
-                            ManagedResourceAction::Create | ManagedResourceAction::Configure
-                        )
-                        .then_some(resource.spec.message_ttl_seconds)
-                        .flatten(),
-                    },
-                )
-                .await?;
-                resource_state::record_topic_owner(&self.state, resource.clone(), owner).await?;
-                return Ok(false);
-            }
-            if operation.action == ManagedResourceAction::Delete {
-                resource_state::tombstone_topic_channels(
-                    &self.state,
-                    &resource.spec.topic,
-                    resource.spec.tombstone_until_ms,
-                )
-                .await?;
-            }
-            resource_state::finish_topic(&self.state, resource.clone()).await?;
-            Ok(true)
-        }
+        self.reconcile_object(
+            snapshot,
+            resource,
+            target,
+            is_policy_op,
+            None,
+            delivery_mode,
+            message_ttl_seconds,
+        )
         .await;
-        self.finish_topic_attempt(resource, action, &target, result)
-            .await;
     }
 
     async fn reconcile_channel(
@@ -135,57 +97,76 @@ impl Reconciler {
         snapshot: &crate::model::Snapshot,
         resource: RustQueueChannel,
     ) {
-        let operation = resource.spec.operation.clone().expect("pending operation");
-        let action = resource_state::action_name(operation.action);
         let target = format!("{}/{}", resource.spec.topic, resource.spec.channel);
-        let result = async {
-            ensure_owners_healthy(snapshot, &resource.spec.owners)?;
+        let channel = Some(resource.spec.channel.clone());
+        self.reconcile_object(snapshot, resource, target, false, channel, None, None)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_object<K: ManagedObject>(
+        &self,
+        snapshot: &crate::model::Snapshot,
+        resource: K,
+        target: String,
+        check_policy_owner: bool,
+        channel: Option<String>,
+        delivery_mode: Option<&str>,
+        message_ttl_seconds: Option<u64>,
+    ) {
+        let operation = resource.operation().cloned().expect("pending operation");
+        let action = resource_state::action_name(operation.action);
+        let topic = match channel.as_deref() {
+            Some(_) => target.split_once('/').expect("topic/channel").0,
+            None => target.as_str(),
+        };
+        let mut owned = resource.clone();
+        let owners = owned.owners_mut().clone();
+        let tombstone_until_ms = *owned.tombstone_mut();
+        let result: Result<bool, ManagementError> = async {
+            if check_policy_owner {
+                ensure_policy_owner_stable(snapshot, topic, &owners)?;
+            }
+            ensure_owners_healthy(snapshot, &owners)?;
             if matches!(
                 operation.action,
                 ManagedResourceAction::Create | ManagedResourceAction::Delete
             ) {
                 backend::sync_fences(&self.state, snapshot).await?;
             }
-            if let Some(owner) = next_owner(&resource.spec.owners, &operation.completed_owners) {
+            if let Some(owner) = next_owner(&owners, &operation.completed_owners) {
                 backend::apply_owner(
                     &self.state,
                     snapshot,
                     backend::OwnerOperation {
                         owner,
                         operation_id: &operation.id,
-                        topic: &resource.spec.topic,
-                        channel: Some(&resource.spec.channel),
+                        topic,
+                        channel: channel.as_deref(),
                         action,
-                        tombstone_until_ms: resource.spec.tombstone_until_ms,
-                        delivery_mode: None,
-                        message_ttl_seconds: None,
+                        tombstone_until_ms,
+                        delivery_mode,
+                        message_ttl_seconds,
                     },
                 )
                 .await?;
-                resource_state::record_channel_owner(&self.state, resource.clone(), owner).await?;
+                resource_state::record_owner(&self.state, resource.clone(), owner).await?;
                 return Ok(false);
             }
-            resource_state::finish_channel(&self.state, resource.clone()).await?;
+            if channel.is_none() && operation.action == ManagedResourceAction::Delete {
+                resource_state::tombstone_topic_channels(&self.state, topic, tombstone_until_ms)
+                    .await?;
+            }
+            resource_state::finish_operation(&self.state, resource.clone()).await?;
             Ok(true)
         }
         .await;
-        self.finish_channel_attempt(resource, action, &target, result)
-            .await;
-    }
-
-    async fn finish_topic_attempt(
-        &self,
-        resource: RustQueueTopic,
-        action: &str,
-        target: &str,
-        result: Result<bool, ManagementError>,
-    ) {
         match result {
             Ok(true) => {
                 event::emit(
                     &self.state,
-                    &format!("topic.{action}"),
-                    target,
+                    &format!("{}.{action}", K::KIND),
+                    &target,
                     "success",
                     "operation completed",
                 )
@@ -193,50 +174,14 @@ impl Reconciler {
             }
             Ok(false) => {}
             Err(error) if error.retryable() => {
-                resource_state::note_topic_error(&self.state, resource, error.detail()).await;
+                resource_state::note_error(&self.state, resource, error.detail()).await;
             }
             Err(error) => {
-                resource_state::fail_topic(&self.state, resource, error.detail()).await;
+                resource_state::fail_operation(&self.state, resource, error.detail()).await;
                 event::emit(
                     &self.state,
-                    &format!("topic.{action}"),
-                    target,
-                    "failed",
-                    error.detail(),
-                )
-                .await;
-            }
-        }
-    }
-
-    async fn finish_channel_attempt(
-        &self,
-        resource: RustQueueChannel,
-        action: &str,
-        target: &str,
-        result: Result<bool, ManagementError>,
-    ) {
-        match result {
-            Ok(true) => {
-                event::emit(
-                    &self.state,
-                    &format!("channel.{action}"),
-                    target,
-                    "success",
-                    "operation completed",
-                )
-                .await;
-            }
-            Ok(false) => {}
-            Err(error) if error.retryable() => {
-                resource_state::note_channel_error(&self.state, resource, error.detail()).await;
-            }
-            Err(error) => {
-                resource_state::fail_channel(&self.state, resource, error.detail()).await;
-                event::emit(
-                    &self.state,
-                    &format!("channel.{action}"),
-                    target,
+                    &format!("{}.{action}", K::KIND),
+                    &target,
                     "failed",
                     error.detail(),
                 )
@@ -246,18 +191,11 @@ impl Reconciler {
     }
 }
 
-fn topic_pending(resource: &RustQueueTopic) -> bool {
+fn is_pending<K: ManagedObject>(resource: &K) -> bool {
     matches!(
-        resource.spec.phase,
+        resource.phase(),
         ManagedResourcePhase::Preparing | ManagedResourcePhase::Applying
-    ) && resource.spec.operation.is_some()
-}
-
-fn channel_pending(resource: &RustQueueChannel) -> bool {
-    matches!(
-        resource.spec.phase,
-        ManagedResourcePhase::Preparing | ManagedResourcePhase::Applying
-    ) && resource.spec.operation.is_some()
+    ) && resource.operation().is_some()
 }
 
 fn next_owner<'a>(owners: &'a [String], completed: &[String]) -> Option<&'a str> {

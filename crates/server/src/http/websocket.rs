@@ -19,7 +19,7 @@ use axum::extract::Path;
 use rustqueue_queue::{BrokerError, DeliveryMode};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::debug;
 
@@ -507,16 +507,8 @@ async fn close_control(socket: &mut WebSocket, code: &'static str, detail: &str,
 }
 
 fn remaining_until(deadline_ns: i64) -> Duration {
-    let remaining = deadline_ns.saturating_sub(now_ns());
+    let remaining = deadline_ns.saturating_sub(rustqueue_telemetry::now_ns());
     Duration::from_nanos(remaining.max(0) as u64)
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(i64::MAX as u128) as i64
 }
 
 struct EphemeralCleanup {

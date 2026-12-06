@@ -16,18 +16,10 @@ pub struct Backend {
 
 impl Backend {
     pub fn tcp_address(&self) -> String {
-        if self.broadcast_address.contains(':') && !self.broadcast_address.starts_with('[') {
-            format!("[{}]:{}", self.broadcast_address, self.tcp_port)
-        } else {
-            format!("{}:{}", self.broadcast_address, self.tcp_port)
-        }
+        rustqueue_telemetry::format_host_port(&self.broadcast_address, self.tcp_port)
     }
     pub fn http_origin(&self) -> String {
-        if self.broadcast_address.contains(':') && !self.broadcast_address.starts_with('[') {
-            format!("http://[{}]:{}", self.broadcast_address, self.http_port)
-        } else {
-            format!("http://{}:{}", self.broadcast_address, self.http_port)
-        }
+        rustqueue_telemetry::http_origin(&self.broadcast_address, self.http_port)
     }
 }
 
@@ -115,39 +107,80 @@ impl BackendPool {
     }
 
     pub fn shuffled(&self, limit: usize) -> Vec<Backend> {
-        let mut backends = self.inner.read().backends.clone();
-        backends.shuffle(&mut rand::thread_rng());
-        backends.truncate(limit.min(backends.len()));
-        backends
+        let state = self.inner.read();
+        let len = state.backends.len();
+        let take = limit.min(len);
+        if take == 0 {
+            return Vec::new();
+        }
+        let mut rng = rand::thread_rng();
+        if take == 1 {
+            use rand::Rng;
+            return vec![state.backends[rng.gen_range(0..len)].clone()];
+        }
+        if take == 2 {
+            use rand::Rng;
+            let first = rng.gen_range(0..len);
+            let second_raw = rng.gen_range(0..len - 1);
+            let second = if second_raw >= first {
+                second_raw + 1
+            } else {
+                second_raw
+            };
+            return vec![
+                state.backends[first].clone(),
+                state.backends[second].clone(),
+            ];
+        }
+        let mut indices: Vec<usize> = (0..len).collect();
+        indices.shuffle(&mut rng);
+        indices
+            .into_iter()
+            .take(take)
+            .map(|idx| state.backends[idx].clone())
+            .collect()
     }
 
     pub fn lease(&self) -> Option<BackendLease> {
         let mut state = self.inner.write();
-        let minimum = state
+        let mut minimum = usize::MAX;
+        let mut tie_count = 0usize;
+        for backend in &state.backends {
+            let active = state
+                .active_connections
+                .get(&backend.node_id)
+                .copied()
+                .unwrap_or_default();
+            if active < minimum {
+                minimum = active;
+                tie_count = 1;
+            } else if active == minimum {
+                tie_count += 1;
+            }
+        }
+        if tie_count == 0 {
+            return None;
+        }
+        let target_tie = state.next_tie % tie_count;
+        let mut seen = 0usize;
+        let backend = state
             .backends
             .iter()
-            .map(|backend| {
-                state
+            .find(|backend| {
+                let active = state
                     .active_connections
                     .get(&backend.node_id)
                     .copied()
-                    .unwrap_or_default()
-            })
-            .min()?;
-        let candidates: Vec<_> = state
-            .backends
-            .iter()
-            .filter(|backend| {
-                state
-                    .active_connections
-                    .get(&backend.node_id)
-                    .copied()
-                    .unwrap_or_default()
-                    == minimum
-            })
-            .cloned()
-            .collect();
-        let backend = candidates[state.next_tie % candidates.len()].clone();
+                    .unwrap_or_default();
+                if active == minimum {
+                    let chosen = seen == target_tie;
+                    seen += 1;
+                    chosen
+                } else {
+                    false
+                }
+            })?
+            .clone();
         state.next_tie = state.next_tie.wrapping_add(1);
         *state.active_connections.entry(backend.node_id).or_default() += 1;
         let invalidation = state
@@ -278,5 +311,38 @@ mod tests {
         let mut invalidation = lease.invalidation();
         pool.replace(Vec::new());
         assert!(invalidation.changed().await.is_ok() || invalidation.has_changed().is_err());
+    }
+
+    proptest::proptest! {
+        /// Partial-selection shuffle correctness & deduplication invariant:
+        /// BackendPool::shuffled(limit) must return min(limit, unique_backends) distinct pool members.
+        #[test]
+        fn prop_backend_pool_shuffled_distinct_and_bounded(
+            node_ids in proptest::collection::vec(1u64..32, 0..30),
+            limit in 0usize..36,
+        ) {
+            let pool = BackendPool::default();
+            let backends: Vec<Backend> = node_ids
+                .iter()
+                .map(|&node_id| Backend {
+                    broadcast_address: format!("broker-{node_id}"),
+                    tcp_port: 4150,
+                    http_port: 4151,
+                    node_id,
+                })
+                .collect();
+            let unique: std::collections::BTreeSet<u64> = node_ids.into_iter().collect();
+            pool.replace(backends);
+
+            proptest::prop_assert_eq!(pool.len(), unique.len());
+            let picked = pool.shuffled(limit);
+            proptest::prop_assert_eq!(picked.len(), limit.min(unique.len()));
+            let picked_ids: std::collections::BTreeSet<u64> =
+                picked.iter().map(|b| b.node_id).collect();
+            proptest::prop_assert_eq!(picked_ids.len(), picked.len());
+            for id in picked_ids {
+                proptest::prop_assert!(unique.contains(&id));
+            }
+        }
     }
 }

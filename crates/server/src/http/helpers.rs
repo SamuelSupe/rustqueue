@@ -163,21 +163,20 @@ pub(super) fn authorize_any(
     expected: &[&TokenSource],
     scope: &'static str,
 ) -> Result<(), ApiError> {
-    let expected: Vec<_> = expected
-        .iter()
-        .map(|source| {
-            source.expected().map_err(|unavailable| {
-                ApiError::unavailable(
-                    "E_AUTH_UNAVAILABLE",
-                    format!("{unavailable} authorization token is unavailable"),
-                )
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .flatten()
-        .collect();
-    if expected.is_empty() {
+    let mut configured = Vec::with_capacity(expected.len());
+    let mut unavailable = None;
+    for source in expected {
+        match source.expected() {
+            Ok(Some(token)) => configured.push(token),
+            Ok(None) => {}
+            Err(scope_name) => {
+                if unavailable.is_none() {
+                    unavailable = Some(scope_name);
+                }
+            }
+        }
+    }
+    if configured.is_empty() && unavailable.is_none() {
         return Ok(());
     }
     let provided = headers
@@ -190,11 +189,17 @@ pub(super) fn authorize_any(
                 .and_then(|value| value.to_str().ok())
         });
     if provided.is_some_and(|provided| {
-        expected
+        configured
             .iter()
             .any(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
     }) {
         return Ok(());
+    }
+    if let Some(unavailable) = unavailable {
+        return Err(ApiError::unavailable(
+            "E_AUTH_UNAVAILABLE",
+            format!("{unavailable} authorization token is unavailable"),
+        ));
     }
     Err(ApiError {
         status: StatusCode::UNAUTHORIZED,
@@ -203,14 +208,7 @@ pub(super) fn authorize_any(
     })
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .fold(0u8, |diff, (left, right)| diff | (left ^ right))
-            == 0
-}
+use rustqueue_telemetry::constant_time_eq;
 
 pub(super) fn validate_defer(defer: u64, config: &Config) -> Result<(), ApiError> {
     if defer > config.queue.max_defer_ms {
@@ -228,4 +226,65 @@ pub(super) fn backlog(stats: &BrokerStats) -> (u64, u64, u64) {
         stats.aggregate.channel_depth,
         stats.aggregate.channel_in_flight,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use proptest::prelude::*;
+
+    proptest! {
+        /// Server Bug #10: authorize_any must succeed whenever ANY configured token matches,
+        /// even if another token source in the slice is Unavailable or Unconfigured.
+        #[test]
+        fn prop_authorize_any_accepts_any_matching_token(
+            // 0 = Unconfigured, 1 = Unavailable, 2..=5 = Ready(tok-k)
+            states in proptest::collection::vec(0u8..6, 1..6),
+            provided in proptest::option::of(2u8..7),
+            use_bearer in any::<bool>(),
+        ) {
+            let sources: Vec<TokenSource> = states
+                .iter()
+                .map(|&s| match s {
+                    0 => TokenSource::unconfigured("scope"),
+                    1 => TokenSource::unavailable("scope"),
+                    k => TokenSource::fixed("scope", &format!("secret-{k}")),
+                })
+                .collect();
+            let refs: Vec<&TokenSource> = sources.iter().collect();
+            let mut headers = HeaderMap::new();
+            if let Some(p) = provided {
+                let tok = format!("secret-{p}");
+                if use_bearer {
+                    headers.insert(
+                        header::AUTHORIZATION,
+                        HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
+                    );
+                } else {
+                    headers.insert(
+                        "x-rustqueue-token",
+                        HeaderValue::from_str(&tok).unwrap(),
+                    );
+                }
+            }
+
+            let any_configured = states.iter().any(|&s| s >= 2);
+            let any_unavailable = states.contains(&1);
+            let matches_any = provided.is_some_and(|p| states.contains(&p));
+
+            let res = authorize_any(&headers, &refs, "admin");
+            if (!any_configured && !any_unavailable) || matches_any {
+                prop_assert!(res.is_ok(), "expected Ok, got {res:?}");
+            } else if any_unavailable {
+                let err = res.unwrap_err();
+                prop_assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+                prop_assert_eq!(err.code, "E_AUTH_UNAVAILABLE");
+            } else {
+                let err = res.unwrap_err();
+                prop_assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+                prop_assert_eq!(err.code, "E_UNAUTHORIZED");
+            }
+        }
+    }
 }

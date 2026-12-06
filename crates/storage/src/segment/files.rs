@@ -1,7 +1,7 @@
 use super::{RecordLocation, StorageError};
 use crate::{Record, RecordHeader, HEADER_LEN};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -30,8 +30,42 @@ pub(super) fn visit_record<T>(
 ) -> Result<T, StorageError> {
     let mut file = File::open(location.segment.as_ref())?;
     file.seek(SeekFrom::Start(location.offset))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    visit_record_from_reader(&mut reader, location, visitor)
+}
+
+pub(super) fn visit_segment_records<T>(
+    path: &Path,
+    locations: &[RecordLocation],
+    mut visitor: impl FnMut(&RecordLocation, RecordHeader, usize, &mut dyn Read) -> io::Result<T>,
+) -> Result<Vec<T>, StorageError> {
+    if locations.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let mut cursor = 0u64;
+    let mut results = Vec::with_capacity(locations.len());
+    for location in locations {
+        if cursor != location.offset {
+            reader.seek(SeekFrom::Start(location.offset))?;
+            cursor = location.offset;
+        }
+        let value = visit_record_from_reader(&mut reader, location, |header, len, body| {
+            visitor(location, header, len, body)
+        })?;
+        cursor = cursor.saturating_add(location.encoded_len);
+        results.push(value);
+    }
+    Ok(results)
+}
+
+fn visit_record_from_reader<R: Read, T>(
+    source: &mut R,
+    location: &RecordLocation,
+    visitor: impl FnOnce(RecordHeader, usize, &mut dyn Read) -> io::Result<T>,
+) -> Result<T, StorageError> {
     let mut header = [0u8; HEADER_LEN];
-    file.read_exact(&mut header)?;
+    source.read_exact(&mut header)?;
     let payload_len = Record::payload_len(&header)?;
     if location.encoded_len != HEADER_LEN as u64 + payload_len as u64 {
         return Err(corrupt(
@@ -50,7 +84,7 @@ pub(super) fn visit_record<T>(
     }
     let expected_crc = u32::from_be_bytes(header[44..48].try_into().unwrap());
     let mut reader = ChecksummedReader {
-        inner: file.take(payload_len as u64),
+        inner: source.take(payload_len as u64),
         crc32c: crc32c::crc32c(&header[..44]),
         bytes_read: 0,
     };
@@ -86,7 +120,7 @@ pub(super) fn scan_segment(
     path: &Path,
     allow_tail_repair: bool,
 ) -> Result<(Vec<RecordLocation>, u64, u64, u32), StorageError> {
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(allow_tail_repair)
         .open(path)?;
@@ -95,11 +129,15 @@ pub(super) fn scan_segment(
     let mut locations = Vec::new();
     let mut checksum = 0u32;
     let segment = Arc::new(path.to_path_buf());
+    let mut expected_index: Option<u64> = None;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
 
     while offset < original_len {
         let remaining = original_len - offset;
         if remaining < HEADER_LEN as u64 {
             if allow_tail_repair {
+                let file = reader.into_inner();
                 file.set_len(offset)?;
                 file.sync_all()?;
                 return Ok((locations, original_len - offset, offset, checksum));
@@ -107,14 +145,14 @@ pub(super) fn scan_segment(
             return Err(corrupt(path, offset, "partial record header"));
         }
 
-        file.seek(SeekFrom::Start(offset))?;
         let mut header = [0u8; HEADER_LEN];
-        file.read_exact(&mut header)?;
+        reader.read_exact(&mut header)?;
         let payload_len = Record::payload_len(&header)
             .map_err(|error| corrupt(path, offset, error.to_string()))?;
         let record_len = HEADER_LEN as u64 + payload_len as u64;
         if remaining < record_len {
             if allow_tail_repair {
+                let file = reader.into_inner();
                 file.set_len(offset)?;
                 file.sync_all()?;
                 return Ok((locations, original_len - offset, offset, checksum));
@@ -123,13 +161,20 @@ pub(super) fn scan_segment(
         }
         let decoded = RecordHeader::decode(&header)
             .map_err(|error| corrupt(path, offset, error.to_string()))?;
+        if let Some(expected) = expected_index {
+            if decoded.index != expected {
+                return Err(StorageError::NonContiguous {
+                    expected,
+                    actual: decoded.index,
+                });
+            }
+        }
         checksum = crc32c::crc32c_append(checksum, &header);
         let mut record_crc = crc32c::crc32c(&header[..44]);
         let mut remaining = payload_len;
-        let mut buffer = [0u8; 64 * 1024];
         while remaining > 0 {
             let wanted = remaining.min(buffer.len());
-            file.read_exact(&mut buffer[..wanted])?;
+            reader.read_exact(&mut buffer[..wanted])?;
             checksum = crc32c::crc32c_append(checksum, &buffer[..wanted]);
             record_crc = crc32c::crc32c_append(record_crc, &buffer[..wanted]);
             remaining -= wanted;
@@ -138,6 +183,12 @@ pub(super) fn scan_segment(
         if record_crc != expected_crc {
             return Err(corrupt(path, offset, "record checksum mismatch"));
         }
+        expected_index = Some(
+            decoded
+                .index
+                .checked_add(1)
+                .ok_or_else(|| corrupt(path, offset, "record index overflow"))?,
+        );
         locations.push(RecordLocation {
             index: decoded.index,
             segment: Arc::clone(&segment),

@@ -63,8 +63,9 @@ struct Grant {
 }
 
 struct AuthCache {
-    values: HashMap<[u8; 32], AuthSession>,
-    order: VecDeque<[u8; 32]>,
+    values: HashMap<[u8; 32], (u64, AuthSession)>,
+    order: VecDeque<(u64, [u8; 32])>,
+    next_generation: u64,
     max_entries: usize,
 }
 
@@ -129,6 +130,7 @@ impl Authenticator {
             cache: Mutex::new(AuthCache {
                 values: HashMap::new(),
                 order: VecDeque::new(),
+                next_generation: 0,
                 max_entries: config.limits.auth_cache_max_entries,
             }),
             memory: Arc::new(Semaphore::new(memory_units as usize)),
@@ -178,7 +180,7 @@ impl Authenticator {
         common_name: &str,
         secret: &str,
     ) -> Result<AuthSession, AuthError> {
-        let mut response = self
+        let response = self
             .client
             .get(endpoint)
             .query(&[
@@ -201,23 +203,12 @@ impl Authenticator {
         if !response.status().is_success() {
             return Err(AuthError::Service);
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > self.max_response_bytes as u64)
-        {
-            return Err(AuthError::InvalidResponse);
-        }
-        let mut body = Vec::new();
-        loop {
-            let chunk = response.chunk().await.map_err(|_| AuthError::Service)?;
-            let Some(chunk) = chunk else {
-                break;
-            };
-            if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
-                return Err(AuthError::InvalidResponse);
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = rustqueue_telemetry::read_body_bounded(response, self.max_response_bytes)
+            .await
+            .map_err(|error| match error {
+                rustqueue_telemetry::BoundedBodyError::TooLarge => AuthError::InvalidResponse,
+                rustqueue_telemetry::BoundedBodyError::Transport(_) => AuthError::Service,
+            })?;
         let response: AuthResponse =
             serde_json::from_slice(&body).map_err(|_| AuthError::InvalidResponse)?;
         self.build_session(response)
@@ -242,11 +233,24 @@ impl Authenticator {
 }
 
 impl AuthCache {
+    fn prune_stale_front(&mut self) {
+        while let Some(&(generation, key)) = self.order.front() {
+            if self
+                .values
+                .get(&key)
+                .is_some_and(|(current, _)| *current == generation)
+            {
+                break;
+            }
+            self.order.pop_front();
+        }
+    }
+
     fn get(&mut self, key: &[u8; 32]) -> Option<AuthSession> {
-        let session = self.values.get(key)?.clone();
+        let session = self.values.get(key)?.1.clone();
         if session.is_expired() {
             self.values.remove(key);
-            self.order.retain(|candidate| candidate != key);
+            self.prune_stale_front();
             return None;
         }
         Some(session)
@@ -256,9 +260,18 @@ impl AuthCache {
         if session.is_expired() {
             return;
         }
-        self.values.insert(key, session);
-        self.order.retain(|candidate| candidate != &key);
-        self.order.push_back(key);
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.values.insert(key, (generation, session));
+        self.order.push_back((generation, key));
+        self.prune_stale_front();
+        if self.order.len() > self.max_entries.saturating_mul(4).max(16) {
+            self.order.retain(|(generation, key)| {
+                self.values
+                    .get(key)
+                    .is_some_and(|(current, _)| current == generation)
+            });
+        }
         while self.values.len() > self.max_entries {
             if !self.evict_oldest() {
                 break;
@@ -267,8 +280,13 @@ impl AuthCache {
     }
 
     fn evict_oldest(&mut self) -> bool {
-        while let Some(oldest) = self.order.pop_front() {
-            if self.values.remove(&oldest).is_some() {
+        while let Some((generation, oldest)) = self.order.pop_front() {
+            if self
+                .values
+                .get(&oldest)
+                .is_some_and(|(current, _)| *current == generation)
+            {
+                self.values.remove(&oldest);
                 return true;
             }
         }
@@ -541,6 +559,7 @@ mod tests {
         let mut cache = AuthCache {
             values: HashMap::new(),
             order: VecDeque::new(),
+            next_generation: 0,
             max_entries: 1,
         };
         cache.insert([1; 32], session());
@@ -560,6 +579,7 @@ mod tests {
         let mut cache = AuthCache {
             values: HashMap::new(),
             order: VecDeque::new(),
+            next_generation: 0,
             max_entries: 2,
         };
         for ordinal in 0..1_000u16 {
@@ -574,7 +594,7 @@ mod tests {
                 }),
             };
             cache.insert(key, session);
-            if let Some(value) = cache.values.get_mut(&key) {
+            if let Some((_, value)) = cache.values.get_mut(&key) {
                 Arc::get_mut(&mut value.inner).unwrap().expires_at = Instant::now();
             }
             assert!(cache.get(&key).is_none());
@@ -702,5 +722,67 @@ mod tests {
             axum::serve(listener, router).await.unwrap();
         });
         (format!("http://{address}"), task)
+    }
+
+    proptest::proptest! {
+        /// v0.8.1 + AuthCache compaction invariant:
+        /// Random insert/update/get/evict churn over a bounded keyspace must strictly bound
+        /// both `values.len() <= max_entries` and `order.len() <= max(16, 4 * max_entries)`,
+        /// preserve exact FIFO eviction order of live generations, and reject expired inserts.
+        #[test]
+        fn prop_auth_cache_bounded_and_prunes_stale_order(
+            max_entries in 1usize..8,
+            ops in proptest::collection::vec((0u8..4, 0u8..12), 1..160),
+        ) {
+            let mut cache = AuthCache {
+                values: HashMap::new(),
+                order: VecDeque::new(),
+                next_generation: 0,
+                max_entries,
+            };
+            let make_session = |expired: bool| AuthSession {
+                inner: Arc::new(AuthSessionInner {
+                    identity: "u".into(),
+                    identity_url: String::new(),
+                    expires_at: if expired {
+                        Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now)
+                    } else {
+                        Instant::now() + Duration::from_secs(600)
+                    },
+                    grants: Vec::new(),
+                    _memory: Vec::new(),
+                }),
+            };
+            for (op, key_byte) in ops {
+                let key = [key_byte; 32];
+                match op {
+                    0 => cache.insert(key, make_session(false)),
+                    1 => cache.insert(key, make_session(true)),
+                    2 => {
+                        let _ = cache.get(&key);
+                    }
+                    _ => {
+                        let expected_oldest = cache
+                            .values
+                            .iter()
+                            .min_by_key(|(_, (generation, _))| *generation)
+                            .map(|(k, _)| *k);
+                        let evicted = cache.evict_oldest();
+                        proptest::prop_assert_eq!(evicted, expected_oldest.is_some());
+                        if let Some(oldest_key) = expected_oldest {
+                            proptest::prop_assert!(!cache.values.contains_key(&oldest_key));
+                        }
+                    }
+                }
+                proptest::prop_assert!(cache.values.len() <= max_entries);
+                proptest::prop_assert!(cache.order.len() <= max_entries.saturating_mul(4).max(16));
+                for (k, (generation, _)) in &cache.values {
+                    proptest::prop_assert!(
+                        cache.order.contains(&(*generation, *k)),
+                        "live key missing from order queue"
+                    );
+                }
+            }
+        }
     }
 }

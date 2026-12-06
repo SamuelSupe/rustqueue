@@ -7,24 +7,28 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BrokerObservation {
-    pub schema_version: u32,
-    pub collected_at_ms: u64,
+    #[serde(flatten)]
+    pub head: BrokerObservationHead,
     #[serde(default)]
     pub catalog_collected_at_ms: u64,
-    #[serde(default)]
-    pub registry_revision: u64,
-    pub node: ObserverNode,
-    pub readiness: ObserverReadiness,
-    pub disk: ObserverDisk,
     pub storage: ObserverStorage,
-    pub runtime: RuntimeCounters,
-    #[serde(default)]
-    pub delivery_budget: rustqueue_queue::DeliveryBudgetStats,
     pub queue: Arc<BrokerStats>,
-    pub limits: ObserverLimits,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+impl std::ops::Deref for BrokerObservation {
+    type Target = BrokerObservationHead;
+    fn deref(&self) -> &Self::Target {
+        &self.head
+    }
+}
+
+impl std::ops::DerefMut for BrokerObservation {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.head
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct BrokerObservationHead {
     pub schema_version: u32,
     pub collected_at_ms: u64,
@@ -41,15 +45,7 @@ pub struct BrokerObservationHead {
 
 impl BrokerObservationHead {
     pub fn merge_into(self, observation: &mut BrokerObservation) {
-        observation.schema_version = self.schema_version;
-        observation.collected_at_ms = self.collected_at_ms;
-        observation.registry_revision = self.registry_revision;
-        observation.node = self.node;
-        observation.readiness = self.readiness;
-        observation.disk = self.disk;
-        observation.runtime = self.runtime;
-        observation.delivery_budget = self.delivery_budget;
-        observation.limits = self.limits;
+        observation.head = self;
     }
 }
 
@@ -199,11 +195,7 @@ pub struct BrokerView {
 
 impl BrokerView {
     pub fn http_origin(&self, port: u16) -> String {
-        if self.pod_ip.contains(':') && !self.pod_ip.starts_with('[') {
-            format!("http://[{}]:{port}", self.pod_ip)
-        } else {
-            format!("http://{}:{port}", self.pod_ip)
-        }
+        rustqueue_telemetry::http_origin(&self.pod_ip, port)
     }
 }
 

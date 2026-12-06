@@ -1,7 +1,7 @@
 use super::StorageError;
 use crate::{Record, RecordKind, HEADER_LEN};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -35,9 +35,10 @@ pub(super) fn verify(target: &ScrubTarget, bytes_per_second: u64) -> Result<usiz
         ));
     }
     if let ScrubKind::RecoveryIndex { body_offset } = target.kind {
-        return verify_bytes(&mut file, target, body_offset, bytes_per_second);
+        return verify_recovery_index(&mut file, target, body_offset, bytes_per_second);
     }
     file.seek(SeekFrom::Start(0))?;
+    let mut reader = BufReader::with_capacity(BUFFER_BYTES, file);
     let mut limiter = RateLimiter::new(bytes_per_second);
     let mut offset = 0u64;
     let mut records = 0usize;
@@ -48,7 +49,7 @@ pub(super) fn verify(target: &ScrubTarget, bytes_per_second: u64) -> Result<usiz
             return Err(corrupt(target, offset, "partial record header"));
         }
         let mut header = [0u8; HEADER_LEN];
-        file.read_exact(&mut header)?;
+        reader.read_exact(&mut header)?;
         limiter.consume(HEADER_LEN as u64);
         let payload_len = Record::payload_len(&header)
             .map_err(|error| corrupt(target, offset, error.to_string()))?;
@@ -63,7 +64,7 @@ pub(super) fn verify(target: &ScrubTarget, bytes_per_second: u64) -> Result<usiz
         let mut remaining = payload_len;
         while remaining > 0 {
             let wanted = remaining.min(buffer.len());
-            file.read_exact(&mut buffer[..wanted])?;
+            reader.read_exact(&mut buffer[..wanted])?;
             record_crc = crc32c::crc32c_append(record_crc, &buffer[..wanted]);
             segment_crc = crc32c::crc32c_append(segment_crc, &buffer[..wanted]);
             remaining -= wanted;
@@ -82,20 +83,34 @@ pub(super) fn verify(target: &ScrubTarget, bytes_per_second: u64) -> Result<usiz
     Ok(records)
 }
 
-fn verify_bytes(
+fn verify_recovery_index(
     file: &mut File,
     target: &ScrubTarget,
     offset: u64,
     bytes_per_second: u64,
 ) -> Result<usize, StorageError> {
-    if offset > target.expected_len {
+    if offset > target.expected_len || offset < 64 {
         return Err(corrupt(target, 0, "recovery index body offset is invalid"));
     }
-    file.seek(SeekFrom::Start(offset))?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)?;
+    let expected_header_crc = u32::from_be_bytes(header[56..60].try_into().unwrap());
+    if crc32c::crc32c(&header[..56]) != expected_header_crc || header[60..64] != [0; 4] {
+        return Err(corrupt(
+            target,
+            0,
+            "recovery index header checksum mismatch",
+        ));
+    }
+    if offset != 64 {
+        file.seek(SeekFrom::Start(offset))?;
+    }
     let mut remaining = target.expected_len - offset;
     let mut checksum = 0u32;
     let mut buffer = vec![0u8; BUFFER_BYTES];
     let mut limiter = RateLimiter::new(bytes_per_second);
+    limiter.consume(64);
     while remaining > 0 {
         let wanted = remaining.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..wanted])?;

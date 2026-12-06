@@ -32,70 +32,78 @@ impl Command {
         let line = std::str::from_utf8(line)
             .map_err(|_| CommandError::Invalid("command is not UTF-8"))?
             .trim_end_matches(['\r', '\n']);
-        let parts: Vec<&str> = line.split_ascii_whitespace().collect();
-        let command = parts
-            .first()
-            .ok_or(CommandError::Invalid("empty command"))?;
+        let mut parts = line.split_ascii_whitespace();
+        let command = parts.next().ok_or(CommandError::Invalid("empty command"))?;
+        let arg1 = parts.next();
+        let arg2 = parts.next();
+        let extra = parts.next();
 
-        match (*command, parts.as_slice()) {
-            ("IDENTIFY", [..]) if parts.len() == 1 => Ok(Self::Identify),
-            ("AUTH", [..]) if parts.len() == 1 => Ok(Self::Auth),
-            ("SUB", [_, topic, channel]) => {
+        match (command, arg1, arg2, extra) {
+            ("IDENTIFY", None, None, None) => Ok(Self::Identify),
+            ("AUTH", None, None, None) => Ok(Self::Auth),
+            ("SUB", Some(topic), Some(channel), None) => {
                 validate_name(topic).map_err(|_| CommandError::BadTopic)?;
                 validate_name(channel).map_err(|_| CommandError::BadChannel)?;
                 Ok(Self::Subscribe {
-                    topic: (*topic).to_owned(),
-                    channel: (*channel).to_owned(),
+                    topic: topic.to_owned(),
+                    channel: channel.to_owned(),
                 })
             }
-            ("PUB", [_, topic]) => {
+            ("PUB", Some(topic), None, None) => {
                 validate_name(topic).map_err(|_| CommandError::BadTopic)?;
                 Ok(Self::Publish {
-                    topic: (*topic).to_owned(),
+                    topic: topic.to_owned(),
                 })
             }
-            ("MPUB", [_, topic]) => {
+            ("MPUB", Some(topic), None, None) => {
                 validate_name(topic).map_err(|_| CommandError::BadTopic)?;
                 Ok(Self::MultiPublish {
-                    topic: (*topic).to_owned(),
+                    topic: topic.to_owned(),
                 })
             }
-            ("DPUB", [_, topic, delay]) => {
+            ("DPUB", Some(topic), Some(delay), None) => {
                 validate_name(topic).map_err(|_| CommandError::BadTopic)?;
                 Ok(Self::DeferredPublish {
-                    topic: (*topic).to_owned(),
+                    topic: topic.to_owned(),
                     delay_ms: parse_u64(delay)?,
                 })
             }
-            ("RDY", [_]) => Ok(Self::Ready(1)),
-            ("RDY", [_, count]) => Ok(Self::Ready(parse_u64(count)?)),
-            ("FIN", [_, id]) => Ok(Self::Finish(parse_id(id)?)),
-            ("REQ", [_, id, delay]) => Ok(Self::Requeue {
+            ("RDY", None, None, None) => Ok(Self::Ready(1)),
+            ("RDY", Some(count), None, None) => Ok(Self::Ready(parse_u64(count)?)),
+            ("FIN", Some(id), None, None) => Ok(Self::Finish(parse_id(id)?)),
+            ("REQ", Some(id), Some(delay), None) => Ok(Self::Requeue {
                 id: parse_id(id)?,
                 delay_ms: parse_i64(delay)?,
             }),
-            ("TOUCH", [_, id]) => Ok(Self::Touch(parse_id(id)?)),
-            ("CLS", [..]) if parts.len() == 1 => Ok(Self::Close),
-            ("NOP", [..]) if parts.len() == 1 => Ok(Self::Noop),
+            ("TOUCH", Some(id), None, None) => Ok(Self::Touch(parse_id(id)?)),
+            ("CLS", None, None, None) => Ok(Self::Close),
+            ("NOP", None, None, None) => Ok(Self::Noop),
             _ => Err(CommandError::Invalid("unsupported command or arguments")),
         }
     }
 }
 
 fn parse_u64(value: &str) -> Result<u64, CommandError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CommandError::Invalid("expected unsigned integer"));
+    }
     value
         .parse()
         .map_err(|_| CommandError::Invalid("expected unsigned integer"))
 }
 
 fn parse_i64(value: &str) -> Result<i64, CommandError> {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(CommandError::Invalid("expected integer"));
+    }
     value
         .parse()
         .map_err(|_| CommandError::Invalid("expected integer"))
 }
 
 fn parse_id(value: &str) -> Result<u64, CommandError> {
-    if value.len() != 16 {
+    if value.len() != 16 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(CommandError::Invalid(
             "message ID must contain 16 hex bytes",
         ));

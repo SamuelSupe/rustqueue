@@ -1,9 +1,8 @@
-use super::group_commit::{copy_error, is_storage_error};
+use super::group_commit::{copy_error, is_storage_error, TopicWorkerPool};
 use super::{Broker, BrokerError, BrokerInner};
 use crate::model::ChannelGroupCommitStats;
-use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -25,22 +24,7 @@ pub(super) enum ChannelOperation {
     },
 }
 
-pub(super) struct ChannelGroups {
-    senders: Mutex<HashMap<String, WorkerEntry>>,
-    max_workers: usize,
-    idle_timeout: Duration,
-    next_worker_id: AtomicU64,
-    commits: AtomicU64,
-    requests: AtomicU64,
-    max_batch_requests: AtomicU64,
-    retired_workers: AtomicU64,
-    rejected_workers: AtomicU64,
-}
-
-struct WorkerEntry {
-    id: u64,
-    sender: mpsc::Sender<ChannelRequest>,
-}
+pub(super) struct ChannelGroups(TopicWorkerPool<ChannelRequest>);
 
 struct ChannelRequest {
     channel: Arc<str>,
@@ -55,17 +39,7 @@ struct PendingChannel {
 
 impl ChannelGroups {
     pub(super) fn new(max_workers: usize, idle_timeout: Duration) -> Self {
-        Self {
-            senders: Mutex::new(HashMap::new()),
-            max_workers,
-            idle_timeout,
-            next_worker_id: AtomicU64::new(1),
-            commits: AtomicU64::new(0),
-            requests: AtomicU64::new(0),
-            max_batch_requests: AtomicU64::new(0),
-            retired_workers: AtomicU64::new(0),
-            rejected_workers: AtomicU64::new(0),
-        }
+        Self(TopicWorkerPool::new(max_workers, idle_timeout))
     }
 
     pub(super) async fn submit(
@@ -75,7 +49,13 @@ impl ChannelGroups {
         channel: Arc<str>,
         operation: ChannelOperation,
     ) -> Result<(), BrokerError> {
-        let sender = self.sender(broker, topic)?;
+        let sender = self.0.sender(
+            broker,
+            topic,
+            QUEUE_CAPACITY,
+            BrokerError::ChannelWorkerLimit,
+            run_worker,
+        )?;
         let (reply, result) = oneshot::channel();
         sender
             .send(ChannelRequest {
@@ -89,71 +69,15 @@ impl ChannelGroups {
         result.await.map_err(|_| BrokerError::StorageUnavailable)?
     }
 
-    fn sender(
-        &self,
-        broker: &Broker,
-        topic: &str,
-    ) -> Result<mpsc::Sender<ChannelRequest>, BrokerError> {
-        let mut senders = self.senders.lock();
-        if let Some(entry) = senders.get(topic).filter(|entry| !entry.sender.is_closed()) {
-            return Ok(entry.sender.clone());
-        }
-        senders.retain(|_, entry| !entry.sender.is_closed());
-        if senders.len() >= self.max_workers {
-            self.rejected_workers.fetch_add(1, Ordering::Relaxed);
-            return Err(BrokerError::ChannelWorkerLimit);
-        }
-        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        senders.insert(
-            topic.to_owned(),
-            WorkerEntry {
-                id: worker_id,
-                sender: sender.clone(),
-            },
-        );
-        tokio::spawn(run_worker(
-            Arc::downgrade(&broker.inner),
-            topic.to_owned(),
-            worker_id,
-            self.idle_timeout,
-            receiver,
-        ));
-        Ok(sender)
-    }
-
-    fn retire_idle(&self, topic: &str, worker_id: u64) -> bool {
-        let mut senders = self.senders.lock();
-        let removable = senders
-            .get(topic)
-            .is_some_and(|entry| entry.id == worker_id && entry.sender.strong_count() == 1);
-        if removable {
-            senders.remove(topic);
-            self.retired_workers.fetch_add(1, Ordering::Relaxed);
-        }
-        removable
-    }
-
-    fn record(&self, requests: usize) {
-        self.commits.fetch_add(1, Ordering::Relaxed);
-        self.requests.fetch_add(requests as u64, Ordering::Relaxed);
-        self.max_batch_requests
-            .fetch_max(requests as u64, Ordering::Relaxed);
-    }
-
     pub(super) fn stats(&self) -> ChannelGroupCommitStats {
-        let active_workers = {
-            let mut senders = self.senders.lock();
-            senders.retain(|_, entry| !entry.sender.is_closed());
-            senders.len() as u64
-        };
+        let s = self.0.snapshot();
         ChannelGroupCommitStats {
-            commits: self.commits.load(Ordering::Relaxed),
-            requests: self.requests.load(Ordering::Relaxed),
-            max_batch_requests: self.max_batch_requests.load(Ordering::Relaxed),
-            active_workers,
-            retired_workers: self.retired_workers.load(Ordering::Relaxed),
-            rejected_workers: self.rejected_workers.load(Ordering::Relaxed),
+            commits: s.commits,
+            requests: s.requests,
+            max_batch_requests: s.max_batch_requests,
+            active_workers: s.active_workers,
+            retired_workers: s.retired_workers,
+            rejected_workers: s.rejected_workers,
         }
     }
 }
@@ -260,16 +184,48 @@ impl Broker {
             fail_pending(pending);
             return;
         }
-        let mut topic_state = handle.state.lock();
-        if let Err(error) = topic_state.checkpoint_channels_if_needed(touched.iter()) {
-            self.observe_storage_result::<()>(Err(copy_error(&error)))
-                .ok();
-            fail_pending(pending);
-            return;
+        let snapshots = {
+            let topic_state = handle.state.lock();
+            match topic_state.prepare_channel_checkpoints(touched.iter()) {
+                Ok(snapshots) => snapshots,
+                Err(error) => {
+                    self.observe_storage_result::<()>(Err(copy_error(&error)))
+                        .ok();
+                    fail_pending(pending);
+                    return;
+                }
+            }
+        };
+        if !snapshots.is_empty() {
+            // Write and fsync checkpoint files outside handle.state.lock() while
+            // channel_commit_gate serializes durable Channel WAL/checkpoint mutations.
+            for (_, path, checkpoint) in &snapshots {
+                if let Err(error) = crate::channel_store::write_checkpoint(path, checkpoint) {
+                    handle
+                        .state
+                        .lock()
+                        .mark_channel_wal_sync_failed(touched.iter());
+                    self.observe_storage_result::<()>(Err(copy_error(&error)))
+                        .ok();
+                    fail_pending(pending);
+                    return;
+                }
+            }
+            let reset_names: Vec<_> = snapshots
+                .iter()
+                .map(|(name, _, _)| Arc::clone(name))
+                .collect();
+            let mut topic_state = handle.state.lock();
+            if let Err(error) = topic_state.reset_channel_wals_after_checkpoint(reset_names.iter())
+            {
+                self.observe_storage_result::<()>(Err(copy_error(&error)))
+                    .ok();
+                fail_pending(pending);
+                return;
+            }
         }
         rustqueue_storage::crash_failpoint("channel_group_after_fsync_before_reply");
-        drop(topic_state);
-        self.inner.channel_groups.record(pending.len());
+        self.inner.channel_groups.0.record(pending.len());
         handle.signal();
         for pending in pending {
             let _ = pending.reply.send(Ok(()));
@@ -292,7 +248,7 @@ async fn run_worker(
                 let Some(inner) = broker.upgrade() else {
                     return;
                 };
-                if inner.channel_groups.retire_idle(&topic, worker_id) {
+                if inner.channel_groups.0.retire_idle(&topic, worker_id) {
                     return;
                 }
                 continue;

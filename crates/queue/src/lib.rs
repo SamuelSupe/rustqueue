@@ -32,6 +32,9 @@ pub use model::{
     TopicPolicy, TopicStats, TtlDiscardReport,
 };
 
+#[cfg(test)]
+mod proptest_invariants;
+
 #[doc(hidden)]
 pub fn fuzz_channel_state(checkpoint: &[u8], wal: &[u8]) {
     channel_store::fuzz_channel_state(checkpoint, wal);

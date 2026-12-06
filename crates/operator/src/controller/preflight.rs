@@ -451,11 +451,7 @@ fn waiting_failure(pod: &Pod) -> Option<&str> {
 }
 
 fn origin(ip: &str) -> String {
-    if ip.contains(':') {
-        format!("http://[{ip}]:4151")
-    } else {
-        format!("http://{ip}:4151")
-    }
+    rustqueue_telemetry::http_origin(ip, 4151)
 }
 
 #[cfg(test)]

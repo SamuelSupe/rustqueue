@@ -1,10 +1,7 @@
 use super::apply::ApplyRequest;
 use super::ManagementError;
 use crate::session::ActionChallenge;
-use rustqueue_operator::{
-    ManagedResourceAction, ManagedResourceOperation, ManagedResourcePhase, RustQueueChannel,
-    RustQueueTopic,
-};
+use rustqueue_operator::{ManagedResourceAction, ManagedResourceOperation, ManagedResourcePhase};
 use sha2::{Digest, Sha256};
 
 pub struct StartedOperation {
@@ -68,17 +65,13 @@ pub(super) fn retry_operation(
     Ok(())
 }
 
-pub(super) fn started_topic(resource: &RustQueueTopic) -> StartedOperation {
+pub(super) fn started_operation(
+    operation: &Option<ManagedResourceOperation>,
+    revision: u64,
+) -> StartedOperation {
     StartedOperation {
-        id: resource.spec.operation.as_ref().unwrap().id.clone(),
-        revision: resource.spec.revision,
-    }
-}
-
-pub(super) fn started_channel(resource: &RustQueueChannel) -> StartedOperation {
-    StartedOperation {
-        id: resource.spec.operation.as_ref().unwrap().id.clone(),
-        revision: resource.spec.revision,
+        id: operation.as_ref().unwrap().id.clone(),
+        revision,
     }
 }
 

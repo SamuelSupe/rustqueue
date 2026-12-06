@@ -13,7 +13,6 @@ const MAX_COMMAND_BYTES: usize = 1024 * 1024;
 const ENCODED_COMMAND_BYTES: usize = 35;
 const MAX_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: usize = 8 * 1024;
-const MAX_RECOVERY_COMMANDS: usize = CHECKPOINT_INTERVAL * 2;
 
 pub(crate) struct ChannelStore {
     directory: PathBuf,
@@ -73,11 +72,8 @@ impl ChannelStore {
             ));
         }
         let wal_path = directory.join(format!("{}.wal", stem.to_string_lossy()));
-        let commands = recover_wal(&wal_path)?;
         let mut state = ChannelState::from_checkpoint(checkpoint, max_ack_gap)?;
-        for command in &commands {
-            state.apply(command);
-        }
+        let replayed = recover_wal(&wal_path, |command| state.apply(&command))?;
         let wal = OpenOptions::new()
             .create(true)
             .read(true)
@@ -91,7 +87,7 @@ impl ChannelStore {
                 wal_path,
                 wal,
                 pending_wal: Vec::new(),
-                commands_since_checkpoint: commands.len(),
+                commands_since_checkpoint: replayed,
                 isolated: false,
             },
         ))
@@ -142,6 +138,38 @@ impl ChannelStore {
 
     pub fn mark_sync_failed(&mut self) {
         self.isolated = true;
+    }
+
+    pub fn needs_checkpoint(&self) -> bool {
+        self.commands_since_checkpoint >= CHECKPOINT_INTERVAL
+    }
+
+    pub fn checkpoint_path(&self) -> &Path {
+        &self.checkpoint_path
+    }
+
+    pub fn reset_wal_after_checkpoint(&mut self) -> Result<(), BrokerError> {
+        self.ensure_available()?;
+        debug_assert!(self.pending_wal.is_empty());
+        let result = (|| -> Result<(), BrokerError> {
+            self.wal = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&self.wal_path)?;
+            self.wal.sync_all()?;
+            self.wal = OpenOptions::new()
+                .read(true)
+                .append(true)
+                .open(&self.wal_path)?;
+            File::open(&self.directory)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            self.isolated = true;
+        } else {
+            self.commands_since_checkpoint = 0;
+        }
+        result
     }
 
     pub fn checkpoint_if_needed(&mut self, state: &ChannelState) -> Result<(), BrokerError> {
@@ -233,7 +261,10 @@ pub(crate) fn checkpoint_paths(directory: &Path) -> Result<Vec<PathBuf>, BrokerE
     Ok(paths)
 }
 
-fn write_checkpoint(path: &Path, checkpoint: &ChannelCheckpoint) -> Result<(), BrokerError> {
+pub(crate) fn write_checkpoint(
+    path: &Path,
+    checkpoint: &ChannelCheckpoint,
+) -> Result<(), BrokerError> {
     let body = serde_json::to_vec(checkpoint)
         .map_err(|error| BrokerError::InvalidRecord(error.to_string()))?;
     if body.len() as u64 > MAX_CHECKPOINT_BYTES {
@@ -323,7 +354,7 @@ pub(crate) fn fuzz_channel_state(checkpoint: &[u8], wal: &[u8]) {
     let _ = state.checkpoint();
 }
 
-fn recover_wal(path: &Path) -> Result<Vec<ChannelCommand>, BrokerError> {
+fn recover_wal(path: &Path, mut apply: impl FnMut(ChannelCommand)) -> Result<usize, BrokerError> {
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -332,7 +363,8 @@ fn recover_wal(path: &Path) -> Result<Vec<ChannelCommand>, BrokerError> {
         .open(path)?;
     let length = file.metadata()?.len();
     let mut offset = 0u64;
-    let mut commands = Vec::new();
+    let mut count = 0usize;
+    let mut body = Vec::new();
     while offset < length {
         if length - offset < HEADER_LEN as u64 {
             file.set_len(offset)?;
@@ -359,7 +391,7 @@ fn recover_wal(path: &Path) -> Result<Vec<ChannelCommand>, BrokerError> {
             file.sync_all()?;
             break;
         }
-        let mut body = vec![0; body_len];
+        body.resize(body_len, 0);
         file.read_exact(&mut body)?;
         let expected = u32::from_be_bytes(header[8..12].try_into().unwrap());
         if crc32c::crc32c(&body) != expected {
@@ -367,15 +399,11 @@ fn recover_wal(path: &Path) -> Result<Vec<ChannelCommand>, BrokerError> {
                 "channel WAL checksum failure at byte {offset}"
             )));
         }
-        commands.push(decode_command(&body)?);
-        if commands.len() > MAX_RECOVERY_COMMANDS {
-            return Err(BrokerError::InvalidRecord(
-                "channel WAL contains too many commands without a checkpoint".into(),
-            ));
-        }
+        apply(decode_command(&body)?);
+        count = count.saturating_add(1);
         offset = end;
     }
-    Ok(commands)
+    Ok(count)
 }
 
 fn encode_command(command: &ChannelCommand, body: &mut [u8; ENCODED_COMMAND_BYTES]) -> usize {
@@ -575,7 +603,7 @@ mod tests {
     #[test]
     fn recovery_accepts_a_commit_group_past_the_checkpoint_interval() {
         let root = tempdir().unwrap();
-        let state = ChannelState::new("workers".into(), 0, false, MAX_RECOVERY_COMMANDS);
+        let state = ChannelState::new("workers".into(), 0, false, CHECKPOINT_INTERVAL * 2);
         let mut store = ChannelStore::create(root.path(), &state).unwrap();
         for position in 1..=(CHECKPOINT_INTERVAL as u64 + 1) {
             store
@@ -591,7 +619,7 @@ mod tests {
         let checkpoint = root
             .path()
             .join(format!("{}.checkpoint", hex::encode("workers")));
-        let (recovered, _) = ChannelStore::open(&checkpoint, MAX_RECOVERY_COMMANDS).unwrap();
+        let (recovered, _) = ChannelStore::open(&checkpoint, CHECKPOINT_INTERVAL * 2).unwrap();
         assert_eq!(recovered.ack_floor_position, CHECKPOINT_INTERVAL as u64 + 1);
     }
 

@@ -67,14 +67,7 @@ pub(super) async fn manage_channel(
     apply_channel_management(state, &action, headers, request, cleanup_enabled).await
 }
 
-pub(super) async fn delete_idle_channel(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<ChannelManageRequest>,
-) -> Result<Json<Value>, ApiError> {
-    apply_channel_management(state, "delete-if-idle", headers, request, true).await
-}
-
+#[cfg(test)]
 pub(super) async fn delete_idle_channel_compat(
     State(state): State<AppState>,
     Query(query): Query<ChannelQuery>,
@@ -230,14 +223,10 @@ async fn manage_idle_channel(
 }
 
 fn kodo_cleanup_deadline() -> i64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    now.saturating_add(10 * 60 * 1_000)
+    rustqueue_telemetry::now_ms().saturating_add(10 * 60 * 1_000)
 }
 
+#[cfg(test)]
 fn kodo_compat_operation_id(revision: u64, topic: &str, channel: &str) -> String {
     let target = format!("{topic}\0{channel}");
     format!(
@@ -412,5 +401,59 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn compatibility_delete_is_idle_only_without_an_http_token() {
+        let root = tempdir().unwrap();
+        let broker = Arc::new(
+            Broker::open(BrokerConfig {
+                data_path: root.path().into(),
+                ..BrokerConfig::default()
+            })
+            .unwrap(),
+        );
+        broker.create_channel("events", "workers").await.unwrap();
+        let metrics = Arc::new(Metrics::default());
+        let state = AppState {
+            config: Arc::new(Config::default()),
+            broker: Arc::clone(&broker),
+            metrics: Arc::clone(&metrics),
+            tokens: TokenSet::from_config(&Config::default()).unwrap(),
+            accepting: Arc::new(AtomicBool::new(true)),
+            delivering: Arc::new(AtomicBool::new(true)),
+            publish_admission: Arc::new(PublishAdmission::new(1024, metrics)),
+            subscriptions: SubscriptionRegistry::default(),
+            authenticator: None,
+            ephemeral_consumers: EphemeralConsumers::default(),
+            websocket: WebSocketRuntime::new(&Config::default().websocket),
+            shutdown: tokio::sync::watch::channel(false).1,
+            started_at: 1,
+        };
+
+        let response = delete_idle_channel_compat(
+            State(state.clone()),
+            Query(ChannelQuery {
+                topic: "events".into(),
+                channel: "workers".into(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(broker.stats().unwrap().topics[0].channels.is_empty());
+
+        let missing = delete_idle_channel_compat(
+            State(state),
+            Query(ChannelQuery {
+                topic: "events".into(),
+                channel: "workers".into(),
+            }),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let body = axum::body::to_bytes(missing.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("CHANNEL_NOT_FOUND"));
     }
 }

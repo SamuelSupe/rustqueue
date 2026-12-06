@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "rustqueue-discovery"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "rustqueue-protocol"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "bytes",
  "serde",
@@ -2130,7 +2130,7 @@ dependencies = [
 
 [[package]]
 name = "rustqueue-proxy"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -2150,7 +2150,7 @@ dependencies = [
 
 [[package]]
 name = "rustqueue-queue"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "rustqueue-storage"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
  "anyhow",
  "crc32c",
@@ -2183,9 +2183,13 @@ dependencies = [
 
 [[package]]
 name = "rustqueue-telemetry"
-version = "0.11.1"
+version = "0.11.2"
 dependencies = [
+ "anyhow",
+ "bytes",
+ "reqwest",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

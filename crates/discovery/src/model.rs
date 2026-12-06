@@ -9,19 +9,17 @@ pub struct BrokerEndpoint {
 
 impl BrokerEndpoint {
     pub fn registry_url(&self) -> String {
-        match self.address {
-            IpAddr::V4(address) => format!("http://{address}:{}/v1/registry", self.http_port),
-            IpAddr::V6(address) => format!("http://[{address}]:{}/v1/registry", self.http_port),
-        }
+        format!(
+            "{}/v1/registry",
+            rustqueue_telemetry::http_origin(&self.address.to_string(), self.http_port)
+        )
     }
 
     pub fn registry_head_url(&self) -> String {
-        match self.address {
-            IpAddr::V4(address) => format!("http://{address}:{}/v1/registry/head", self.http_port),
-            IpAddr::V6(address) => {
-                format!("http://[{address}]:{}/v1/registry/head", self.http_port)
-            }
-        }
+        format!(
+            "{}/v1/registry/head",
+            rustqueue_telemetry::http_origin(&self.address.to_string(), self.http_port)
+        )
     }
 }
 

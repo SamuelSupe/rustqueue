@@ -43,7 +43,39 @@ impl SyncBackend {
         if let Some(worker) = &self.uring {
             return worker.sync_data(files);
         }
-        files.into_iter().try_for_each(|file| file.sync_data())
+        let workers = files.len().min(16);
+        let chunk_size = files.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in files.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut first_error = None;
+                    for file in chunk {
+                        if let Err(error) = file.sync_data() {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                        }
+                    }
+                    first_error
+                }));
+            }
+            let mut first_error = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Some(error)) if first_error.is_none() => first_error = Some(error),
+                    Ok(_) => {}
+                    Err(_) if first_error.is_none() => {
+                        first_error = Some(io::Error::other("sync worker panicked"));
+                    }
+                    Err(_) => {}
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
     }
 }
 

@@ -151,117 +151,50 @@ pub(super) async fn metrics_handler(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
-pub(super) async fn create_topic(
-    State(state): State<AppState>,
-    Query(query): Query<TopicQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state.broker.create_topic(&query.topic).await?;
-    Ok("OK")
+macro_rules! topic_admin_handlers {
+    ($($fn_name:ident => $method:ident ($($extra:expr),*)),* $(,)?) => {
+        $(
+            pub(super) async fn $fn_name(
+                State(state): State<AppState>,
+                Query(query): Query<TopicQuery>,
+                headers: HeaderMap,
+            ) -> Result<&'static str, ApiError> {
+                authorize(&headers, &state.tokens.admin, "admin")?;
+                state.broker.$method(&query.topic $(, $extra)*).await?;
+                Ok("OK")
+            }
+        )*
+    };
 }
 
-pub(super) async fn delete_topic(
-    State(state): State<AppState>,
-    Query(query): Query<TopicQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state.broker.delete_topic(&query.topic).await?;
-    Ok("OK")
+macro_rules! channel_admin_handlers {
+    ($($fn_name:ident => $method:ident ($($extra:expr),*)),* $(,)?) => {
+        $(
+            pub(super) async fn $fn_name(
+                State(state): State<AppState>,
+                Query(query): Query<ChannelQuery>,
+                headers: HeaderMap,
+            ) -> Result<&'static str, ApiError> {
+                authorize(&headers, &state.tokens.admin, "admin")?;
+                state.broker.$method(&query.topic, &query.channel $(, $extra)*).await?;
+                Ok("OK")
+            }
+        )*
+    };
 }
 
-pub(super) async fn empty_topic(
-    State(state): State<AppState>,
-    Query(query): Query<TopicQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state.broker.empty_topic(&query.topic).await?;
-    Ok("OK")
+topic_admin_handlers! {
+    create_topic => create_topic(),
+    delete_topic => delete_topic(),
+    empty_topic => empty_topic(),
+    pause_topic => set_topic_paused(true),
+    unpause_topic => set_topic_paused(false),
 }
 
-pub(super) async fn pause_topic(
-    State(state): State<AppState>,
-    Query(query): Query<TopicQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state.broker.set_topic_paused(&query.topic, true).await?;
-    Ok("OK")
-}
-
-pub(super) async fn unpause_topic(
-    State(state): State<AppState>,
-    Query(query): Query<TopicQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state.broker.set_topic_paused(&query.topic, false).await?;
-    Ok("OK")
-}
-
-pub(super) async fn create_channel(
-    State(state): State<AppState>,
-    Query(query): Query<ChannelQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state
-        .broker
-        .create_channel(&query.topic, &query.channel)
-        .await?;
-    Ok("OK")
-}
-
-pub(super) async fn delete_channel(
-    State(state): State<AppState>,
-    Query(query): Query<ChannelQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state
-        .broker
-        .delete_channel(&query.topic, &query.channel)
-        .await?;
-    Ok("OK")
-}
-
-pub(super) async fn empty_channel(
-    State(state): State<AppState>,
-    Query(query): Query<ChannelQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state
-        .broker
-        .empty_channel(&query.topic, &query.channel)
-        .await?;
-    Ok("OK")
-}
-
-pub(super) async fn pause_channel(
-    State(state): State<AppState>,
-    Query(query): Query<ChannelQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state
-        .broker
-        .set_channel_paused(&query.topic, &query.channel, true)
-        .await?;
-    Ok("OK")
-}
-
-pub(super) async fn unpause_channel(
-    State(state): State<AppState>,
-    Query(query): Query<ChannelQuery>,
-    headers: HeaderMap,
-) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
-    state
-        .broker
-        .set_channel_paused(&query.topic, &query.channel, false)
-        .await?;
-    Ok("OK")
+channel_admin_handlers! {
+    create_channel => create_channel(),
+    delete_channel => delete_channel(),
+    empty_channel => empty_channel(),
+    pause_channel => set_channel_paused(true),
+    unpause_channel => set_channel_paused(false),
 }

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const EXPECTED_BROKERS: usize = 3;
 const MAX_STATS_BYTES: usize = 16 * 1024 * 1024;
@@ -400,42 +399,19 @@ fn merge_channel(existing: &mut ChannelStats, mut incoming: ChannelStats) {
     existing.paused |= incoming.paused;
 }
 
-async fn read_json_bounded<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-    maximum: usize,
-) -> anyhow::Result<T> {
-    read_json_bounded_with_size(response, maximum)
-        .await
-        .map(|(value, _)| value)
-}
-
-async fn read_json_bounded_with_size<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-    maximum: usize,
-) -> anyhow::Result<(T, usize)> {
-    let bytes = read_bytes_bounded(response, maximum).await?;
-    let length = bytes.len();
-    Ok((serde_json::from_slice(&bytes)?, length))
-}
+use rustqueue_telemetry::{read_json_bounded, read_json_bounded_with_size, unix_seconds};
 
 async fn read_bytes_bounded(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     maximum: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum as u64)
-    {
-        anyhow::bail!("response body exceeds {maximum} bytes");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > maximum {
-            anyhow::bail!("response body exceeds {maximum} bytes");
+    match rustqueue_telemetry::read_body_bounded(response, maximum).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        Err(rustqueue_telemetry::BoundedBodyError::TooLarge) => {
+            anyhow::bail!("response body exceeds {maximum} bytes")
         }
-        bytes.extend_from_slice(&chunk);
+        Err(rustqueue_telemetry::BoundedBodyError::Transport(error)) => Err(error.into()),
     }
-    Ok(bytes)
 }
 
 fn stable_hash(topic: &str, channel: &str) -> u64 {
@@ -446,14 +422,6 @@ fn stable_hash(topic: &str, channel: &str) -> u64 {
         .fold(0xcbf29ce484222325, |hash, byte| {
             (hash ^ byte as u64).wrapping_mul(0x100000001b3)
         })
-}
-
-fn unix_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
 }
 
 fn unavailable(detail: &'static str) -> Response {

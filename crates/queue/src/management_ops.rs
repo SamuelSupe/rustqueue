@@ -1,7 +1,7 @@
 use crate::management::ManagementResult;
 use crate::metadata::{load_optional, store_atomic};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,10 @@ pub(crate) struct OperationCatalog {
     records: BTreeMap<String, OperationRecord>,
     #[serde(default)]
     completed_order: VecDeque<String>,
+    #[serde(skip)]
+    pending_topics: HashMap<String, usize>,
+    #[serde(skip)]
+    pending_total: usize,
 }
 
 pub(crate) enum OperationLookup {
@@ -44,14 +48,27 @@ impl Default for OperationCatalog {
             format: FORMAT,
             records: BTreeMap::new(),
             completed_order: VecDeque::new(),
+            pending_topics: HashMap::new(),
+            pending_total: 0,
         }
     }
 }
 
 impl OperationCatalog {
+    fn rebuild_pending_index(&mut self) {
+        self.pending_topics.clear();
+        self.pending_total = 0;
+        for record in self.records.values() {
+            if record.state == OperationState::Pending {
+                *self.pending_topics.entry(record.topic.clone()).or_default() += 1;
+                self.pending_total += 1;
+            }
+        }
+    }
+
     pub(crate) fn load(data_path: &Path) -> io::Result<(PathBuf, Self)> {
         let path = data_path.join("management-operations.json");
-        let catalog = load_optional::<Self>(&path)?.unwrap_or_default();
+        let mut catalog = load_optional::<Self>(&path)?.unwrap_or_default();
         if catalog.format != FORMAT
             || catalog
                 .records
@@ -63,6 +80,7 @@ impl OperationCatalog {
                 "invalid management operation catalog",
             ));
         }
+        catalog.rebuild_pending_index();
         Ok((path, catalog))
     }
 
@@ -108,6 +126,23 @@ impl OperationCatalog {
             },
         );
         store_atomic(path, &next)?;
+        next.rebuild_pending_index();
+        *self = next;
+        Ok(())
+    }
+
+    pub(crate) fn abort(&mut self, path: &Path, id: &str) -> io::Result<()> {
+        if !self
+            .records
+            .get(id)
+            .is_some_and(|record| record.state == OperationState::Pending)
+        {
+            return Ok(());
+        }
+        let mut next = self.clone();
+        next.records.remove(id);
+        store_atomic(path, &next)?;
+        next.rebuild_pending_index();
         *self = next;
         Ok(())
     }
@@ -166,14 +201,17 @@ impl OperationCatalog {
             }
         }
         store_atomic(path, &next)?;
+        next.rebuild_pending_index();
         *self = next;
         Ok(())
     }
 
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending_total
+    }
+
     pub(crate) fn blocks_topic(&self, topic: &str) -> bool {
-        self.records
-            .values()
-            .any(|record| record.topic == topic && record.state == OperationState::Pending)
+        self.pending_topics.contains_key(topic)
     }
 }
 
