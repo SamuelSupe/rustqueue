@@ -98,10 +98,14 @@ impl Collector {
         let (mut snapshot, counters) = build_snapshot(&cluster, brokers, events);
         if self.config.management_enabled {
             let _catalog_guard = self.mutation_lock.lock().await;
-            let managed = resources::reconcile(&self.client, &cluster, &snapshot.topics).await?;
+            let managed = if snapshot.complete {
+                resources::reconcile(&self.client, &cluster, &snapshot.topics).await?
+            } else {
+                managed
+            };
             managed_view::merge(&mut snapshot.topics, &managed);
             snapshot.management.enabled = true;
-            snapshot.management.crd_fresh = true;
+            snapshot.management.crd_fresh = snapshot.complete;
             drop(_catalog_guard);
             snapshot.management.registry_available = self.registry_available().await;
             if !snapshot.management.registry_available {
@@ -446,10 +450,4 @@ fn anomalies(cluster: &RustQueue, brokers: &[BrokerView], errors: &[String]) -> 
     output
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u64::MAX as u128) as u64
-}
+use crate::session::now_ms;

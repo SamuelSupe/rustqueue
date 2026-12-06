@@ -181,9 +181,7 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crd::{BrokerScheduling, RolloutPolicy, RustQueueSpec, WorkloadResources};
     use kube::api::ObjectMeta;
-    use std::collections::BTreeMap;
 
     fn cluster() -> RustQueue {
         RustQueue {
@@ -193,50 +191,21 @@ mod tests {
                 generation: Some(4),
                 ..Default::default()
             },
-            spec: RustQueueSpec {
-                image: "queue:v2".into(),
-                image_pull_policy: "IfNotPresent".into(),
-                min_brokers: 1,
-                max_brokers: 3,
-                eligible_node_selector: "queue=true".into(),
-                storage_class_name: "ssd".into(),
-                storage_size: "10Gi".into(),
-                storage_feature_level: 1,
-                io_uring_enabled: false,
-                broker_seccomp_profile_path: None,
-                message_index_cache_bytes: 1024,
-                maintenance_startup_delay_seconds: 30,
-                node_delivery_inflight_bytes: 4096,
-                connection_delivery_inflight_bytes: 1024,
-                min_free_bytes: 0,
-                disk_high_watermark_percent: 85,
-                disk_low_watermark_percent: 75,
-                protective_eviction_enabled: false,
-                disk_pressure_grace_seconds: 60,
-                bootstrap_retention_seconds: 90,
-                max_message_bytes: 1024,
-                max_topics: 100,
-                max_publish_workers: 32,
-                publish_worker_idle_seconds: 60,
-                publish_ack_mode: "durable".into(),
-                relaxed_sync_messages: 2_500,
-                relaxed_sync_bytes: 8 * 1024 * 1024,
-                relaxed_sync_interval_ms: 10,
-                detailed_queue_metrics: false,
-                max_detailed_metric_series: 1_000,
-                registry_secret_name: None,
-                console_management_enabled: false,
-                client_tls_secret_name: None,
-                proxy_node_selector: BTreeMap::new(),
-                proxy_tcp_max_connection_age_seconds: 300,
-                discovery_replicas: 2,
-                websocket: crate::crd::WebSocketSpec::default(),
-                kodo_compatibility: crate::crd::KodoCompatibility::default(),
-                maintenance: None,
-                rollout: RolloutPolicy::default(),
-                broker_scheduling: BrokerScheduling::default(),
-                broker_resources: WorkloadResources::default(),
-            },
+            spec: serde_json::from_value(serde_json::json!({
+                "image": "queue:v2",
+                "maxBrokers": 3,
+                "eligibleNodeSelector": "queue=true",
+                "storageClassName": "ssd",
+                "storageSize": "10Gi",
+                "messageIndexCacheBytes": 1024,
+                "nodeDeliveryInflightBytes": 4096,
+                "connectionDeliveryInflightBytes": 1024,
+                "minFreeBytes": 0,
+                "maxMessageBytes": 1024,
+                "maxTopics": 100,
+                "maxPublishWorkers": 32,
+            }))
+            .unwrap(),
             status: None,
         }
     }
@@ -352,5 +321,57 @@ mod tests {
             );
         }
         assert!(!resume_resets_operation_clock("Draining", "Replacing"));
+    }
+
+    proptest::proptest! {
+        /// v0.10.1: Resuming an operation from ANY inactive phase to ANY active phase always
+        /// restarts `started_at` and clears `completed_at`; active->active preserves `started_at`.
+        #[test]
+        fn prop_resume_inactive_operation_always_resets_clock(
+            from_idx in 0usize..8,
+            to_idx in 0usize..8,
+        ) {
+            let inactive = ["Paused", "AwaitingCanaryApproval", "Blocked", "Completed"];
+            let active = ["Pending", "Draining", "Replacing", "WaitingForReady"];
+            let all = [
+                inactive[0], inactive[1], inactive[2], inactive[3],
+                active[0], active[1], active[2], active[3],
+            ];
+            let from_phase = all[from_idx];
+            let to_phase = all[to_idx];
+            let from_is_inactive = from_idx < 4;
+            let to_is_active = to_idx >= 4;
+
+            let mut resource = cluster();
+            let mk = |phase: &'static str| OperationUpdate {
+                id: "op-1",
+                kind: "Rollout",
+                phase,
+                target: "queue:v2",
+                revision: "r2",
+                message: "step",
+                previous_image: Some("queue:v1".into()),
+                current_broker: Some("queue-0".into()),
+            };
+            let mut initial = StatusBuilder::new(&resource, 3, 3, 1)
+                .operation(mk(from_phase))
+                .build();
+            initial.current_operation.as_mut().unwrap().started_at = "2000-01-01T00:00:00Z".into();
+            resource.status = Some(initial);
+
+            let next = StatusBuilder::new(&resource, 3, 2, 1)
+                .operation(mk(to_phase))
+                .build();
+            let op = next.current_operation.unwrap();
+            if from_is_inactive && to_is_active {
+                proptest::prop_assert_ne!(op.started_at, "2000-01-01T00:00:00Z");
+                proptest::prop_assert!(op.completed_at.is_none());
+            } else {
+                proptest::prop_assert_eq!(op.started_at, "2000-01-01T00:00:00Z");
+            }
+            if to_phase == "Completed" {
+                proptest::prop_assert!(op.completed_at.is_some());
+            }
+        }
     }
 }

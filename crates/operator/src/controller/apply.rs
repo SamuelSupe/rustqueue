@@ -2,13 +2,60 @@ use crate::crd::RustQueueStatus;
 use crate::resources::{ResourceSet, MANAGER};
 use crate::RustQueue;
 use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, StatefulSet};
-use k8s_openapi::api::core::v1::{ConfigMap, Service, ServiceAccount};
+use k8s_openapi::api::core::v1::{Service, ServiceAccount};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::api::rbac::v1::{Role, RoleBinding};
 use kube::api::{Api, DeleteParams, ObjectMeta, Patch, PatchParams};
-use kube::ResourceExt;
+use kube::core::NamespaceResourceScope;
+use kube::{Resource, ResourceExt};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
 use serde_json::json;
+use std::fmt::Debug;
+
+async fn ssa_apply<K>(
+    client: &kube::Client,
+    namespace: &str,
+    params: &PatchParams,
+    resource: &K,
+) -> anyhow::Result<()>
+where
+    K: Resource<Scope = NamespaceResourceScope, DynamicType = ()>
+        + Clone
+        + Debug
+        + DeserializeOwned
+        + Serialize,
+{
+    Api::<K>::namespaced(client.clone(), namespace)
+        .patch(&resource.name_any(), params, &Patch::Apply(resource))
+        .await?;
+    Ok(())
+}
+
+async fn delete_if_owned<K>(
+    client: &kube::Client,
+    namespace: &str,
+    name: &str,
+    owner_uid: Option<&str>,
+) -> anyhow::Result<()>
+where
+    K: Resource<Scope = NamespaceResourceScope, DynamicType = ()>
+        + Clone
+        + Debug
+        + DeserializeOwned,
+{
+    let api = Api::<K>::namespaced(client.clone(), namespace);
+    if api
+        .get_opt(name)
+        .await?
+        .as_ref()
+        .is_some_and(|resource| controlled_by(resource.meta(), owner_uid))
+    {
+        api.delete(name, &DeleteParams::default()).await?;
+    }
+    Ok(())
+}
 
 pub(super) async fn resources(
     client: &kube::Client,
@@ -24,99 +71,54 @@ pub(super) async fn resources(
         .as_deref()
         .and_then(|owners| owners.iter().find(|owner| owner.controller == Some(true)))
         .map(|owner| owner.uid.clone());
-    let network_policies = Api::<NetworkPolicy>::namespaced(client.clone(), namespace);
-    Api::<ConfigMap>::namespaced(client.clone(), namespace)
-        .patch(&set.config.name_any(), &params, &Patch::Apply(&set.config))
-        .await?;
-    network_policies
-        .patch(
-            &set.broker_network_policy.name_any(),
-            &params,
-            &Patch::Apply(&set.broker_network_policy),
-        )
-        .await?;
-    Api::<StatefulSet>::namespaced(client.clone(), namespace)
-        .patch(
-            &set.brokers.name_any(),
-            &params,
-            &Patch::Apply(&set.brokers),
-        )
-        .await?;
-    Api::<PodDisruptionBudget>::namespaced(client.clone(), namespace)
-        .patch(
-            &set.broker_pdb.name_any(),
-            &params,
-            &Patch::Apply(&set.broker_pdb),
-        )
-        .await?;
+    ssa_apply(client, namespace, &params, &set.config).await?;
+    ssa_apply(client, namespace, &params, &set.broker_network_policy).await?;
+    ssa_apply(client, namespace, &params, &set.brokers).await?;
+    ssa_apply(client, namespace, &params, &set.broker_pdb).await?;
     runtime_resources(client, namespace, &set).await?;
 
-    let services = Api::<Service>::namespaced(client.clone(), namespace);
-    let gateway_publish_service_name = format!("{cluster_name}-kodo-publish");
-    let statefulsets = Api::<StatefulSet>::namespaced(client.clone(), namespace);
-    let gateway_name = format!("{cluster_name}-kodo-gateway");
-    if set.kodo_gateway.is_none()
-        && !set.retain_existing_kodo_resources
-        && statefulsets
-            .get_opt(&gateway_name)
-            .await?
-            .as_ref()
-            .is_some_and(|resource| controlled_by(&resource.metadata, owner_uid.as_deref()))
-    {
-        statefulsets
-            .delete(&gateway_name, &DeleteParams::default())
+    if !set.retain_existing_kodo_resources {
+        let uid = owner_uid.as_deref();
+        let gateway_name = format!("{cluster_name}-kodo-gateway");
+        if set.kodo_gateway.is_none() {
+            delete_if_owned::<StatefulSet>(client, namespace, &gateway_name, uid).await?;
+        }
+        if set.kodo_gateway_service.is_none() {
+            delete_if_owned::<Service>(
+                client,
+                namespace,
+                &format!("{cluster_name}-kodo-publish"),
+                uid,
+            )
             .await?;
-    }
-    if !set.retain_existing_kodo_resources
-        && set.kodo_gateway_service.is_none()
-        && services
-            .get_opt(&gateway_publish_service_name)
-            .await?
-            .as_ref()
-            .is_some_and(|resource| controlled_by(&resource.metadata, owner_uid.as_deref()))
-    {
-        services
-            .delete(&gateway_publish_service_name, &DeleteParams::default())
+        }
+        if set.kodo_gateway_headless_service.is_none() {
+            delete_if_owned::<Service>(
+                client,
+                namespace,
+                &format!("{cluster_name}-kodo-gateways"),
+                uid,
+            )
             .await?;
-    }
-    let gateway_headless_service_name = format!("{cluster_name}-kodo-gateways");
-    if !set.retain_existing_kodo_resources
-        && set.kodo_gateway_headless_service.is_none()
-        && services
-            .get_opt(&gateway_headless_service_name)
-            .await?
-            .as_ref()
-            .is_some_and(|resource| controlled_by(&resource.metadata, owner_uid.as_deref()))
-    {
-        services
-            .delete(&gateway_headless_service_name, &DeleteParams::default())
+        }
+        if set.kodo_gateway_pdb.is_none() {
+            delete_if_owned::<PodDisruptionBudget>(
+                client,
+                namespace,
+                &format!("{gateway_name}-pdb"),
+                uid,
+            )
             .await?;
-    }
-    let pdbs = Api::<PodDisruptionBudget>::namespaced(client.clone(), namespace);
-    let gateway_pdb_name = format!("{gateway_name}-pdb");
-    if set.kodo_gateway_pdb.is_none()
-        && !set.retain_existing_kodo_resources
-        && pdbs
-            .get_opt(&gateway_pdb_name)
-            .await?
-            .as_ref()
-            .is_some_and(|resource| controlled_by(&resource.metadata, owner_uid.as_deref()))
-    {
-        pdbs.delete(&gateway_pdb_name, &DeleteParams::default())
+        }
+        if set.kodo_gateway_network_policy.is_none() {
+            delete_if_owned::<NetworkPolicy>(
+                client,
+                namespace,
+                &format!("{cluster_name}-kodo-gateway-ingress"),
+                uid,
+            )
             .await?;
-    }
-    let gateway_policy_name = format!("{cluster_name}-kodo-gateway-ingress");
-    if !set.retain_existing_kodo_resources
-        && set.kodo_gateway_network_policy.is_none()
-        && network_policies
-            .get_opt(&gateway_policy_name)
-            .await?
-            .as_ref()
-            .is_some_and(|resource| controlled_by(&resource.metadata, owner_uid.as_deref()))
-    {
-        network_policies
-            .delete(&gateway_policy_name, &DeleteParams::default())
-            .await?;
+        }
     }
     Ok(())
 }
@@ -127,39 +129,13 @@ pub(super) async fn runtime_resources(
     set: &ResourceSet,
 ) -> anyhow::Result<()> {
     let params = PatchParams::apply(MANAGER).force();
-    Api::<ServiceAccount>::namespaced(client.clone(), namespace)
-        .patch(
-            &set.service_account.name_any(),
-            &params,
-            &Patch::Apply(&set.service_account),
-        )
-        .await?;
-    Api::<Role>::namespaced(client.clone(), namespace)
-        .patch(&set.role.name_any(), &params, &Patch::Apply(&set.role))
-        .await?;
-    Api::<RoleBinding>::namespaced(client.clone(), namespace)
-        .patch(
-            &set.role_binding.name_any(),
-            &params,
-            &Patch::Apply(&set.role_binding),
-        )
-        .await?;
-
-    let network_policies = Api::<NetworkPolicy>::namespaced(client.clone(), namespace);
-    network_policies
-        .patch(
-            &set.network_policy.name_any(),
-            &params,
-            &Patch::Apply(&set.network_policy),
-        )
-        .await?;
+    ssa_apply::<ServiceAccount>(client, namespace, &params, &set.service_account).await?;
+    ssa_apply::<Role>(client, namespace, &params, &set.role).await?;
+    ssa_apply::<RoleBinding>(client, namespace, &params, &set.role_binding).await?;
+    ssa_apply::<NetworkPolicy>(client, namespace, &params, &set.network_policy).await?;
     if let Some(policy) = &set.kodo_gateway_network_policy {
-        network_policies
-            .patch(&policy.name_any(), &params, &Patch::Apply(policy))
-            .await?;
+        ssa_apply(client, namespace, &params, policy).await?;
     }
-
-    let services = Api::<Service>::namespaced(client.clone(), namespace);
     for service in [
         Some(&set.broker_service),
         Some(&set.discovery_service),
@@ -170,37 +146,16 @@ pub(super) async fn runtime_resources(
     .into_iter()
     .flatten()
     {
-        services
-            .patch(&service.name_any(), &params, &Patch::Apply(service))
-            .await?;
+        ssa_apply(client, namespace, &params, service).await?;
     }
-
-    Api::<Deployment>::namespaced(client.clone(), namespace)
-        .patch(
-            &set.discovery.name_any(),
-            &params,
-            &Patch::Apply(&set.discovery),
-        )
-        .await?;
-    Api::<DaemonSet>::namespaced(client.clone(), namespace)
-        .patch(&set.proxy.name_any(), &params, &Patch::Apply(&set.proxy))
-        .await?;
+    ssa_apply::<Deployment>(client, namespace, &params, &set.discovery).await?;
+    ssa_apply::<DaemonSet>(client, namespace, &params, &set.proxy).await?;
     if let Some(gateway) = &set.kodo_gateway {
-        Api::<StatefulSet>::namespaced(client.clone(), namespace)
-            .patch(&gateway.name_any(), &params, &Patch::Apply(gateway))
-            .await?;
+        ssa_apply(client, namespace, &params, gateway).await?;
     }
-
-    let pdbs = Api::<PodDisruptionBudget>::namespaced(client.clone(), namespace);
-    pdbs.patch(
-        &set.discovery_pdb.name_any(),
-        &params,
-        &Patch::Apply(&set.discovery_pdb),
-    )
-    .await?;
+    ssa_apply::<PodDisruptionBudget>(client, namespace, &params, &set.discovery_pdb).await?;
     if let Some(pdb) = &set.kodo_gateway_pdb {
-        pdbs.patch(&pdb.name_any(), &params, &Patch::Apply(pdb))
-            .await?;
+        ssa_apply(client, namespace, &params, pdb).await?;
     }
     Ok(())
 }

@@ -15,13 +15,24 @@ impl Broker {
             if let Some(reservation) = self.inner.message_index_cache.try_reserve(messages) {
                 return Ok(reservation);
             }
+            let retired: Vec<_> = self.inner.retired_topics.lock().values().cloned().collect();
+            let mut progressed = false;
+            for topic in retired {
+                if topic.state.lock().release_active_metadata() > 0 {
+                    progressed = true;
+                }
+            }
+            if progressed {
+                if let Some(reservation) = self.inner.message_index_cache.try_reserve(messages) {
+                    return Ok(reservation);
+                }
+            }
             let mut topics: Vec<_> = self.inner.topics.read().values().cloned().collect();
             // Publishers can change a tail between comparisons. Snapshot each
             // key once so sorting has a consistent order and takes one lock per Topic.
             topics.sort_by_cached_key(|topic| {
                 std::cmp::Reverse(topic.state.lock().active_metadata_count())
             });
-            let mut progressed = false;
             for topic in topics {
                 let _commit_gate = topic.commit_gate.lock();
                 let (spilled, visibility_advanced) = {

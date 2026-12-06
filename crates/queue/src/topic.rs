@@ -253,17 +253,17 @@ impl Topic {
                 }
             }
             let mut path_messages = Vec::new();
-            for location in log.locations_for_segment(&path)? {
-                let messages =
-                    log.read_location_with(&location, |header, payload_len, reader| match header
-                        .kind
-                    {
+            for batch_messages in
+                log.visit_segment_records(&path, |location, header, payload_len, reader| {
+                    match header.kind {
                         RecordKind::PublishBatch => {
-                            batch::metas_from_reader(header, payload_len, reader, &location)
+                            batch::metas_from_reader(header, payload_len, reader, location)
                         }
                         _ => Ok(Vec::new()),
-                    })?;
-                path_messages.extend(messages);
+                    }
+                })?
+            {
+                path_messages.extend(batch_messages);
             }
             if immutable {
                 log.persist_recovery_index(&path, recovery::encode(path_messages.iter()))?;
@@ -426,9 +426,10 @@ impl Topic {
         let previous_last_position = self.last_position();
         let previous_segment = self.log.current_segment_path().to_path_buf();
         let parts = batch.parts();
+        let payload_crc = batch.payload_crc32c();
         let location = self
             .log
-            .append_parts_at_with_location(record, &parts, durable)?;
+            .append_parts_with_crc(record, &parts, payload_crc, durable)?;
         let metas = batch::metas_after_append(timestamp_ns, available_at_ms, &location, &batch);
         let ids = metas.iter().map(|message| message.id).collect();
         self.messages.append(metas, reservation)?;
@@ -512,6 +513,10 @@ impl Topic {
         Ok(count)
     }
 
+    pub(crate) fn release_active_metadata(&mut self) -> usize {
+        self.messages.clear_active()
+    }
+
     pub(crate) fn active_metadata_count(&self) -> usize {
         self.messages.active_count()
     }
@@ -546,6 +551,9 @@ impl Topic {
     }
     pub fn deliverable_position(&self) -> u64 {
         self.deliverable_position
+    }
+    pub fn durable_position(&self) -> u64 {
+        self.durable_position
     }
 
     fn has_durable_channels(&self) -> bool {
@@ -612,6 +620,10 @@ impl Topic {
             }
         }
         Ok(())
+    }
+
+    pub fn ttl_discarded_messages(&self) -> u64 {
+        self.manifest.ttl_discarded_messages
     }
 
     pub fn policy(&self) -> TopicPolicy {
@@ -853,6 +865,45 @@ impl Topic {
         }
     }
 
+    pub fn prepare_channel_checkpoints<'a>(
+        &self,
+        channels: impl Iterator<Item = &'a Arc<str>>,
+    ) -> Result<Vec<(Arc<str>, PathBuf, crate::channel::ChannelCheckpoint)>, BrokerError> {
+        let mut snapshots = Vec::new();
+        for name in channels {
+            let runtime = self
+                .channels
+                .get(name.as_ref())
+                .ok_or(BrokerError::ChannelNotFound)?;
+            if let Some(store) = runtime.store.as_ref() {
+                if store.needs_checkpoint() {
+                    snapshots.push((
+                        Arc::clone(name),
+                        store.checkpoint_path().to_path_buf(),
+                        runtime.state.checkpoint(),
+                    ));
+                }
+            }
+        }
+        Ok(snapshots)
+    }
+
+    pub fn reset_channel_wals_after_checkpoint<'a>(
+        &mut self,
+        channels: impl Iterator<Item = &'a Arc<str>>,
+    ) -> Result<(), BrokerError> {
+        for name in channels {
+            let runtime = self
+                .channels
+                .get_mut(name.as_ref())
+                .ok_or(BrokerError::ChannelNotFound)?;
+            if let Some(store) = runtime.store.as_mut() {
+                store.reset_wal_after_checkpoint()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn checkpoint_channels_if_needed<'a>(
         &mut self,
         channels: impl Iterator<Item = &'a Arc<str>>,
@@ -870,18 +921,4 @@ impl Topic {
     }
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
-fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(i64::MAX as u128) as i64
-}
+use rustqueue_telemetry::{now_ms, now_ns};

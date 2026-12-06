@@ -54,10 +54,16 @@ impl Broker {
                 let mut topic = handle.state.lock();
                 let retained = broker.inner.payload_reader.retained_paths();
                 let name = topic.name.clone();
-                let ids = outbox_ids.get(&name).cloned().unwrap_or_default();
+                let mut ids = outbox_ids.get(&name).cloned().unwrap_or_default();
+                if let Some(active) = broker.inner.active_outbox.lock().get(&name) {
+                    ids.extend(active.keys().copied());
+                }
                 let deliverable_before = topic.deliverable_position();
                 let compacted =
                     topic.compact(broker.inner.config.bootstrap_retention, &retained, &ids)?;
+                if compacted > 0 {
+                    broker.replace_expiration_schedule_locked(&name, &topic)?;
+                }
                 let visibility_advanced = topic.deliverable_position() > deliverable_before;
                 drop(topic);
                 if visibility_advanced {
@@ -76,30 +82,39 @@ impl Broker {
         let broker = self.clone();
         self.storage_task(move || {
             let topics: Vec<_> = broker.inner.topics.read().values().cloned().collect();
-            let candidate = topics
+            let mut candidates: Vec<_> = topics
                 .into_iter()
                 .filter_map(|topic| {
                     let timestamp = topic.state.lock().oldest_message_timestamp()?;
                     Some((timestamp, topic))
                 })
-                .min_by_key(|(timestamp, _)| *timestamp);
-            let Some((_, topic)) = candidate else {
-                return Ok(None);
-            };
-            let _commit_gate = topic.commit_gate.lock();
-            let _channel_commit_gate = topic.channel_commit_gate.lock();
-            let mut state = topic.state.lock();
-            let retained = broker.inner.payload_reader.retained_paths();
-            let deliverable_before = state.deliverable_position();
-            let result = state
-                .protective_evict_oldest(&broker.inner.config.data_path.join("audit"), &retained)?;
-            let visibility_advanced = state.deliverable_position() > deliverable_before;
-            drop(state);
-            if visibility_advanced {
-                topic.signal();
+                .collect();
+            candidates.sort_by_key(|(timestamp, _)| *timestamp);
+            for (_, topic) in candidates {
+                let _commit_gate = topic.commit_gate.lock();
+                let _channel_commit_gate = topic.channel_commit_gate.lock();
+                let mut state = topic.state.lock();
+                let retained = broker.inner.payload_reader.retained_paths();
+                let deliverable_before = state.deliverable_position();
+                let result = state.protective_evict_oldest(
+                    &broker.inner.config.data_path.join("audit"),
+                    &retained,
+                )?;
+                if result.is_some() {
+                    let name = state.name.clone();
+                    broker.replace_expiration_schedule_locked(&name, &state)?;
+                }
+                let visibility_advanced = state.deliverable_position() > deliverable_before;
+                drop(state);
+                if visibility_advanced {
+                    topic.signal();
+                }
+                if result.is_some() {
+                    broker.inner.payload_reader.prune_deleted_files();
+                    return Ok(result);
+                }
             }
-            broker.inner.payload_reader.prune_deleted_files();
-            Ok(result)
+            Ok(None)
         })
         .await
     }
@@ -153,7 +168,11 @@ impl Broker {
         for topic in topics {
             if topic.state.lock().has_expired_in_flight() {
                 let _gate = topic.channel_commit_gate.lock();
-                total += topic.state.lock().expire_in_flight()?;
+                let expired = topic.state.lock().expire_in_flight()?;
+                if expired > 0 {
+                    topic.signal();
+                    total += expired;
+                }
             }
         }
         Ok(total)
@@ -180,6 +199,9 @@ impl Broker {
             let handle = broker.topic(&topic)?;
             let _channel_commit_gate = handle.channel_commit_gate.lock();
             let result = handle.state.lock().expire_channel_in_flight(&channel);
+            if matches!(result, Ok(count) if count > 0) {
+                handle.signal();
+            }
             result
         })
         .await
@@ -188,7 +210,8 @@ impl Broker {
     pub async fn flush(&self) -> Result<(), BrokerError> {
         let broker = self.clone();
         self.storage_task(move || {
-            for topic in broker.inner.topics.read().values() {
+            let topics: Vec<_> = broker.inner.topics.read().values().cloned().collect();
+            for topic in topics {
                 let _commit_gate = topic.commit_gate.lock();
                 let _channel_commit_gate = topic.channel_commit_gate.lock();
                 topic.state.lock().sync()?;
@@ -203,7 +226,8 @@ impl Broker {
     pub async fn checkpoint(&self) -> Result<(), BrokerError> {
         let broker = self.clone();
         self.storage_task(move || {
-            for topic in broker.inner.topics.read().values() {
+            let topics: Vec<_> = broker.inner.topics.read().values().cloned().collect();
+            for topic in topics {
                 let _channel_commit_gate = topic.channel_commit_gate.lock();
                 topic.state.lock().checkpoint_channels()?;
             }

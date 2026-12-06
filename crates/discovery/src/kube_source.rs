@@ -174,9 +174,15 @@ async fn poll_registries(
     let mut successful = 0;
     while let Some(observation) = polls.next().await {
         if let Some((endpoint, registry)) = observation {
-            successful += 1;
-            if let Some(registry) = registry {
-                directory.observe(endpoint, registry);
+            match registry {
+                Some(registry) if registry.format == 7 => {
+                    successful += 1;
+                    directory.observe(endpoint, registry);
+                }
+                Some(_) => {}
+                None => {
+                    successful += 1;
+                }
             }
         }
     }
@@ -195,23 +201,12 @@ fn load_registry_token(path: Option<&Path>) -> anyhow::Result<Option<String>> {
 }
 
 async fn read_json_bounded<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
     maximum: usize,
 ) -> Option<T> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum as u64)
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len().saturating_add(chunk.len()) > maximum {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).ok()
+    rustqueue_telemetry::read_json_bounded(response, maximum)
+        .await
+        .ok()
 }
 
 #[cfg(test)]

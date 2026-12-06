@@ -39,22 +39,9 @@ pub(super) struct ContextData {
 }
 
 async fn read_broker_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
+    response: reqwest::Response,
 ) -> anyhow::Result<T> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_BROKER_CONTROL_RESPONSE_BYTES as u64)
-    {
-        anyhow::bail!("broker control response exceeds its byte limit");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > MAX_BROKER_CONTROL_RESPONSE_BYTES {
-            anyhow::bail!("broker control response exceeds its byte limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(serde_json::from_slice(&body)?)
+    rustqueue_telemetry::read_json_bounded(response, MAX_BROKER_CONTROL_RESPONSE_BYTES).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -192,14 +179,11 @@ async fn reconcile_inner(
         .get_opt(&format!("{}-discovery", cluster.name_any()))
         .await?;
     if decommission_blocked {
-        let active_image = statefulset_broker_image(current_set.as_ref())
-            .context("current Broker StatefulSet has no broker image")?;
-        recover_runtime_resources(
+        recover_active_runtime(
             &context,
             &cluster,
             &namespace,
             &auth,
-            active_image,
             current_set.as_ref(),
             current_discovery.as_ref(),
             current_discovery_service.as_ref(),
@@ -240,14 +224,11 @@ async fn reconcile_inner(
     let target_preflight =
         preflight::target_image(&context, &cluster, &namespace, &effective_image).await?;
     if !matches!(target_preflight, preflight::Outcome::Ready { .. }) && current > 0 {
-        let active_image = statefulset_broker_image(current_set.as_ref())
-            .context("current Broker StatefulSet has no broker image")?;
-        recover_runtime_resources(
+        recover_active_runtime(
             &context,
             &cluster,
             &namespace,
             &auth,
-            active_image,
             current_set.as_ref(),
             current_discovery.as_ref(),
             current_discovery_service.as_ref(),
@@ -276,18 +257,35 @@ async fn reconcile_inner(
             active_feature_level: active,
         } = &broker_preflight
         {
+            let lifted = *active > active_feature_level;
             active_feature_level = *active;
             cluster = with_storage_feature_floor(cluster, active_feature_level);
             validate(&cluster, active_feature_level)?;
+            if lifted {
+                // Re-verify the target image against the live PVC feature floor
+                // so a stale or reset status cannot bypass the rollback fence.
+                let recheck =
+                    preflight::target_image(&context, &cluster, &namespace, &effective_image)
+                        .await?;
+                if preflight_status(
+                    &context,
+                    &cluster,
+                    desired,
+                    current,
+                    &effective_image,
+                    &recheck,
+                )
+                .await?
+                {
+                    return Ok(Action::requeue(Duration::from_secs(5)));
+                }
+            }
         } else {
-            let active_image = statefulset_broker_image(current_set.as_ref())
-                .context("current Broker StatefulSet has no broker image")?;
-            recover_runtime_resources(
+            recover_active_runtime(
                 &context,
                 &cluster,
                 &namespace,
                 &auth,
-                active_image,
                 current_set.as_ref(),
                 current_discovery.as_ref(),
                 current_discovery_service.as_ref(),
@@ -313,14 +311,11 @@ async fn reconcile_inner(
     let storage = storage::reconcile(&context.client, &cluster, &namespace, desired).await?;
     if storage.state != storage::StorageState::Ready {
         if current > 0 {
-            let active_image = statefulset_broker_image(current_set.as_ref())
-                .context("current Broker StatefulSet has no broker image")?;
-            recover_runtime_resources(
+            recover_active_runtime(
                 &context,
                 &cluster,
                 &namespace,
                 &auth,
-                active_image,
                 current_set.as_ref(),
                 current_discovery.as_ref(),
                 current_discovery_service.as_ref(),
@@ -484,12 +479,6 @@ async fn reconcile_inner(
             || !direct_brokers_advertised
             || (!cluster.spec.kodo_compatibility.decommission_confirmed
                 && !direct_cutover_elapsed));
-    let activate_kodo_cleanup = cluster.spec.kodo_compatibility.enabled
-        && cluster.spec.kodo_compatibility.effective_cleanup_enabled()
-        && target_brokers_ready;
-    let kodo_cleanup_advertised = cluster.spec.kodo_compatibility.enabled
-        && cluster.spec.kodo_compatibility.effective_cleanup_enabled()
-        && deployment_advertises_kodo_cleanup(current_discovery.as_ref(), &staged.revision);
     let set = resources::build(BuildInput {
         cluster: &cluster,
         replicas: applied_replicas,
@@ -500,7 +489,7 @@ async fn reconcile_inner(
         },
         advertise_kodo_gateways,
         discovery_service_kodo,
-        activate_kodo_cleanup,
+        activate_kodo_cleanup: false,
         retain_existing_kodo_resources,
         image: &effective_image,
         claim_template_size: &claim_template_size,
@@ -584,13 +573,6 @@ async fn reconcile_inner(
                    spec.kodoCompatibility.producerRestartNonce"
             .into();
     }
-    let kodo_cleanup_ready = !cluster.spec.kodo_compatibility.enabled
-        || !cluster.spec.kodo_compatibility.effective_cleanup_enabled()
-        || kodo_cleanup_advertised;
-    if phase == "Ready" && !kodo_cleanup_ready {
-        phase = "WaitingForKodoCleanup".into();
-        message = "waiting for Discovery to advertise cleanup-capable Broker endpoints".into();
-    }
     if phase == "Ready" && retain_existing_kodo_resources {
         phase = "DisablingKodo".into();
         message = if !direct_inventory_safe {
@@ -604,13 +586,13 @@ async fn reconcile_inner(
             )
         };
     }
+    let kodo = cluster.spec.kodo_compatibility.enabled;
     let ready_condition = phase == "Ready"
         && ready == desired
         && kodo_gateways_ready
         && kodo_advertisement_ready
         && kodo_cutover_ready
         && kodo_producer_restart_ready
-        && kodo_cleanup_ready
         && !retain_existing_kodo_resources;
     let degraded = matches!(
         phase.as_str(),
@@ -622,6 +604,100 @@ async fn reconcile_inner(
         .maintenance
         .as_ref()
         .is_some_and(|request| request.enabled);
+    let (maint_reason, maint_msg) = if maintenance_enabled {
+        ("Requested", "a Broker is intentionally drained")
+    } else {
+        ("NotRequested", "no Broker maintenance is requested")
+    };
+    let (orphan_reason, orphan_msg) = if storage.orphaned_pvcs.is_empty() {
+        ("None", "no retained orphan PVCs")
+    } else {
+        (
+            "RetainedAfterScaleDown",
+            "retained PVCs require an explicit operator decision",
+        )
+    };
+    let (avail_reason, avail_msg) = if broker_health.unavailable.is_empty() {
+        ("AllReady", "all Broker Pods are Ready".into())
+    } else {
+        ("PodsUnavailable", broker_health.unavailable.join("; "))
+    };
+    let (gw_active_r, gw_active_m) = match (kodo, kodo_gateways_active) {
+        (false, _) => ("Disabled", "Kodo compatibility is disabled"),
+        (true, true) => ("Active", "Kodo publish gateway replicas are activated"),
+        (true, false) => (
+            "WaitingForBrokers",
+            "waiting for two Ready Brokers before starting Kodo Gateways",
+        ),
+    };
+    let (gw_ready_r, gw_ready_m) = match (kodo, kodo_gateways_ready) {
+        (false, _) => ("Disabled", "Kodo compatibility is disabled".into()),
+        (true, true) => (
+            "AllReady",
+            format!("{ready_kodo_gateways} of 3 Kodo publish gateways are Ready"),
+        ),
+        (true, false) => (
+            "PodsUnavailable",
+            format!("{ready_kodo_gateways} of 3 Kodo publish gateways are Ready"),
+        ),
+    };
+    let (gw_adv_r, gw_adv_m) = match (kodo, kodo_gateways_advertised) {
+        (false, _) => ("Disabled", "Kodo compatibility is disabled"),
+        (true, true) => (
+            "Advertised",
+            "Discovery advertises the stable Kodo Gateway addresses",
+        ),
+        (true, false) => (
+            "WaitingForGateways",
+            "Discovery Service has not switched to the stable Kodo Gateway addresses",
+        ),
+    };
+    let (cutover_r, cutover_m) = match (kodo, kodo_cutover_ready) {
+        (false, _) => ("Disabled", "Kodo compatibility is disabled".into()),
+        (true, true) => (
+            "DiscoveryGraceElapsed",
+            "Kodo Gateway Discovery stability grace has elapsed".into(),
+        ),
+        (true, false) => (
+            "WaitingForDiscoveryGrace",
+            format!(
+                "waiting {} seconds after Gateway advertisement",
+                cluster.spec.kodo_compatibility.cutover_grace_seconds
+            ),
+        ),
+    };
+    let (restart_r, restart_m) = match (kodo, producer_restart.confirmed, kodo_gateways_advertised) {
+        (false, _, _) => ("Disabled", "Kodo compatibility is disabled"),
+        (true, true, _) => ("NonceChangedAfterAdvertisement", "Kodo producer restart was explicitly confirmed after Gateway advertisement"),
+        (true, false, true) => ("WaitingForRestart", "restart every Kodo publisher, wait for it to become Ready, then change producerRestartNonce"),
+        (true, false, false) => ("WaitingForAdvertisement", "producer restart confirmation is accepted only after Gateway advertisement"),
+    };
+    let (direct_r, direct_m) = match (kodo, direct_brokers_advertised, direct_inventory_safe) {
+        (true, _, _) => ("GatewayMode", "Discovery advertises Kodo Gateway addresses"),
+        (false, true, _) => ("Advertised", "Discovery advertises direct Broker addresses"),
+        (false, false, false) => (
+            "WaitingForSafeInventory",
+            "fewer than three direct Brokers would be visible to Kodo",
+        ),
+        (false, false, true) => (
+            "WaitingForSafeInventory",
+            "Discovery has not completed its direct Broker cutover",
+        ),
+    };
+    let (cleanup_r, cleanup_m) = if kodo {
+        ("NotRequested", "Kodo automatic cleanup is disabled")
+    } else {
+        ("Disabled", "Kodo compatibility is disabled")
+    };
+    let (decomm_r, decomm_m) = match (kodo, cluster.spec.kodo_compatibility.decommission_confirmed)
+    {
+        (true, _) => ("CompatibilityActive", "Kodo compatibility is active"),
+        (false, true) => (
+            "Confirmed",
+            "all Kodo workloads were explicitly confirmed stopped",
+        ),
+        (false, false) => ("NotRequired", "no Kodo Gateway decommission is in progress"),
+    };
     let mut builder = StatusBuilder::new(&cluster, desired, ready, active_feature_level)
         .summary(&phase, &message)
         .condition("Ready", ready_condition, &phase, &message)
@@ -634,205 +710,61 @@ async fn reconcile_inner(
             "PreflightPassed",
             "binary compatibility checks passed",
         )
-        .condition(
-            "Maintenance",
-            maintenance_enabled,
-            if maintenance_enabled {
-                "Requested"
-            } else {
-                "NotRequested"
-            },
-            if maintenance_enabled {
-                "a Broker is intentionally drained"
-            } else {
-                "no Broker maintenance is requested"
-            },
-        )
+        .condition("Maintenance", maintenance_enabled, maint_reason, maint_msg)
         .condition(
             "OrphanedPVCs",
             !storage.orphaned_pvcs.is_empty(),
-            if storage.orphaned_pvcs.is_empty() {
-                "None"
-            } else {
-                "RetainedAfterScaleDown"
-            },
-            if storage.orphaned_pvcs.is_empty() {
-                "no retained orphan PVCs"
-            } else {
-                "retained PVCs require an explicit operator decision"
-            },
+            orphan_reason,
+            orphan_msg,
         )
         .condition(
             "BrokersAvailable",
             broker_health.unavailable.is_empty(),
-            if broker_health.unavailable.is_empty() {
-                "AllReady"
-            } else {
-                "PodsUnavailable"
-            },
-            if broker_health.unavailable.is_empty() {
-                "all Broker Pods are Ready".into()
-            } else {
-                broker_health.unavailable.join("; ")
-            },
+            avail_reason,
+            avail_msg,
         )
         .condition(
             "KodoGatewaysActive",
             kodo_gateways_active,
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Disabled"
-            } else if kodo_gateways_active {
-                "Active"
-            } else {
-                "WaitingForBrokers"
-            },
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is disabled"
-            } else if kodo_gateways_active {
-                "Kodo publish gateway replicas are activated"
-            } else {
-                "waiting for two Ready Brokers before starting Kodo Gateways"
-            },
+            gw_active_r,
+            gw_active_m,
         )
         .condition(
             "KodoGatewaysReady",
-            cluster.spec.kodo_compatibility.enabled && kodo_gateways_ready,
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Disabled"
-            } else if kodo_gateways_ready {
-                "AllReady"
-            } else {
-                "PodsUnavailable"
-            },
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is disabled".into()
-            } else {
-                format!("{ready_kodo_gateways} of 3 Kodo publish gateways are Ready")
-            },
+            kodo && kodo_gateways_ready,
+            gw_ready_r,
+            gw_ready_m,
         )
         .condition(
             "KodoGatewaysAdvertised",
             kodo_gateways_advertised,
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Disabled"
-            } else if kodo_gateways_advertised {
-                "Advertised"
-            } else {
-                "WaitingForGateways"
-            },
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is disabled"
-            } else if kodo_gateways_advertised {
-                "Discovery advertises the stable Kodo Gateway addresses"
-            } else {
-                "Discovery Service has not switched to the stable Kodo Gateway addresses"
-            },
+            gw_adv_r,
+            gw_adv_m,
         )
         .condition(
             "KodoCutoverReady",
-            cluster.spec.kodo_compatibility.enabled && kodo_cutover_ready,
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Disabled"
-            } else if kodo_cutover_ready {
-                "DiscoveryGraceElapsed"
-            } else {
-                "WaitingForDiscoveryGrace"
-            },
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is disabled".into()
-            } else if kodo_cutover_ready {
-                "Kodo Gateway Discovery stability grace has elapsed".into()
-            } else {
-                format!(
-                    "waiting {} seconds after Gateway advertisement",
-                    cluster.spec.kodo_compatibility.cutover_grace_seconds
-                )
-            },
+            kodo && kodo_cutover_ready,
+            cutover_r,
+            cutover_m,
         )
         .condition(
             "KodoProducerRestartConfirmed",
-            cluster.spec.kodo_compatibility.enabled && producer_restart.confirmed,
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Disabled"
-            } else if producer_restart.confirmed {
-                "NonceChangedAfterAdvertisement"
-            } else if kodo_gateways_advertised {
-                "WaitingForRestart"
-            } else {
-                "WaitingForAdvertisement"
-            },
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is disabled"
-            } else if producer_restart.confirmed {
-                "Kodo producer restart was explicitly confirmed after Gateway advertisement"
-            } else if kodo_gateways_advertised {
-                "restart every Kodo publisher, wait for it to become Ready, then change producerRestartNonce"
-            } else {
-                "producer restart confirmation is accepted only after Gateway advertisement"
-            },
+            kodo && producer_restart.confirmed,
+            restart_r,
+            restart_m,
         )
         .condition(
             "KodoDirectBrokersAdvertised",
             direct_brokers_advertised,
-            if cluster.spec.kodo_compatibility.enabled {
-                "GatewayMode"
-            } else if direct_brokers_advertised {
-                "Advertised"
-            } else {
-                "WaitingForSafeInventory"
-            },
-            if cluster.spec.kodo_compatibility.enabled {
-                "Discovery advertises Kodo Gateway addresses"
-            } else if direct_brokers_advertised {
-                "Discovery advertises direct Broker addresses"
-            } else if !direct_inventory_safe {
-                "fewer than three direct Brokers would be visible to Kodo"
-            } else {
-                "Discovery has not completed its direct Broker cutover"
-            },
+            direct_r,
+            direct_m,
         )
-        .condition(
-            "KodoCleanupActive",
-            cluster.spec.kodo_compatibility.enabled
-                && cluster.spec.kodo_compatibility.effective_cleanup_enabled()
-                && kodo_cleanup_ready,
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Disabled"
-            } else if !cluster.spec.kodo_compatibility.effective_cleanup_enabled() {
-                "NotRequested"
-            } else if kodo_cleanup_ready {
-                "Advertised"
-            } else {
-                "WaitingForBrokers"
-            },
-            if !cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is disabled"
-            } else if !cluster.spec.kodo_compatibility.effective_cleanup_enabled() {
-                "Kodo automatic cleanup is disabled"
-            } else if kodo_cleanup_ready {
-                "Discovery advertises authenticated cleanup-capable Broker endpoints"
-            } else {
-                "cleanup remains inactive until all target Brokers and Discovery are Ready"
-            },
-        )
+        .condition("KodoCleanupActive", false, cleanup_r, cleanup_m)
         .condition(
             "KodoDecommissionConfirmed",
-            !cluster.spec.kodo_compatibility.enabled
-                && cluster.spec.kodo_compatibility.decommission_confirmed,
-            if cluster.spec.kodo_compatibility.enabled {
-                "CompatibilityActive"
-            } else if cluster.spec.kodo_compatibility.decommission_confirmed {
-                "Confirmed"
-            } else {
-                "NotRequired"
-            },
-            if cluster.spec.kodo_compatibility.enabled {
-                "Kodo compatibility is active"
-            } else if cluster.spec.kodo_compatibility.decommission_confirmed {
-                "all Kodo workloads were explicitly confirmed stopped"
-            } else {
-                "no Kodo Gateway decommission is in progress"
-            },
+            !kodo && cluster.spec.kodo_compatibility.decommission_confirmed,
+            decomm_r,
+            decomm_m,
         )
         .orphaned_pvcs(storage.orphaned_pvcs)
         .kodo_producer_restart_baseline_nonce(producer_restart.baseline_nonce);
@@ -1228,6 +1160,7 @@ fn deployment_is_fully_ready(deployment: Option<&Deployment>) -> bool {
         && observed >= generation
 }
 
+#[cfg(test)]
 fn deployment_matches_revision(deployment: &Deployment, target_revision: &str) -> bool {
     deployment
         .spec
@@ -1238,6 +1171,34 @@ fn deployment_matches_revision(deployment: &Deployment, target_revision: &str) -
         .is_some_and(|revision| revision == target_revision)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn recover_active_runtime(
+    context: &ContextData,
+    cluster: &RustQueue,
+    namespace: &str,
+    auth: &auth::AuthSecret,
+    current_set: Option<&StatefulSet>,
+    current_discovery: Option<&Deployment>,
+    current_discovery_service: Option<&Service>,
+    current_gateways_active: bool,
+) -> anyhow::Result<()> {
+    let active_image = statefulset_broker_image(current_set)
+        .context("current Broker StatefulSet has no broker image")?;
+    recover_runtime_resources(
+        context,
+        cluster,
+        namespace,
+        auth,
+        active_image,
+        current_set,
+        current_discovery,
+        current_discovery_service,
+        current_gateways_active,
+    )
+    .await
+}
+
+#[cfg(test)]
 fn deployment_advertises_kodo_cleanup(
     deployment: Option<&Deployment>,
     target_revision: &str,

@@ -23,7 +23,7 @@ pub(super) fn worker(
         loop {
             let job = receiver.lock().recv();
             let Ok(job) = job else { break };
-            let result = read_payloads(&files, &job.payloads).await;
+            let result = read_payloads(&files, job.payloads()).await;
             complete_job(job, result, &storage_healthy);
         }
     });
@@ -32,7 +32,7 @@ pub(super) fn worker(
 async fn read_payloads(
     files: &Mutex<FileCache>,
     payloads: &[PayloadRef],
-) -> io::Result<Vec<Vec<u8>>> {
+) -> io::Result<Vec<Arc<[u8]>>> {
     let mut groups = HashMap::<Arc<PathBuf>, Vec<usize>>::new();
     for (index, payload) in payloads.iter().enumerate() {
         groups
@@ -47,7 +47,7 @@ async fn read_payloads(
             reads.push((Arc::clone(&path), range));
         }
     }
-    let mut output: Vec<Option<Vec<u8>>> = (0..payloads.len()).map(|_| None).collect();
+    let mut output: Vec<Option<Arc<[u8]>>> = vec![None; payloads.len()];
     let mut cursor = 0;
     while cursor < reads.len() {
         let start = cursor;
@@ -74,7 +74,7 @@ async fn read_batch(
     files: &Mutex<FileCache>,
     reads: &[(Arc<PathBuf>, ReadRange)],
     payloads: &[PayloadRef],
-    output: &mut [Option<Vec<u8>>],
+    output: &mut [Option<Arc<[u8]>>],
 ) -> io::Result<()> {
     if let [(path, range)] = reads {
         // A contiguous cached read already costs one syscall. Avoid duplicating

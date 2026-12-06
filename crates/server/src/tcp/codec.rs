@@ -52,6 +52,14 @@ where
         .await
         .map_err(|_| CommandReadError::protocol("E_INVALID", "initial command timed out"))??;
     let command = parse_command(&line)?;
+    if config.security.tls.as_ref().is_some_and(|tls| tls.required)
+        && !matches!(command, Command::Identify)
+    {
+        return Err(CommandReadError::protocol(
+            "E_TLS_REQUIRED",
+            "TLS is required before commands",
+        ));
+    }
     let body_timeout = if matches!(
         command,
         Command::Publish { .. } | Command::MultiPublish { .. } | Command::DeferredPublish { .. }
@@ -86,14 +94,14 @@ pub(super) async fn read_command(
     let first = reader.read_u8().await?;
     tokio::time::timeout(
         Duration::from_millis(config.limits.tcp_command_timeout_ms),
-        read_started_command(reader, first, config, admission, connection_budget),
+        read_started_command_buffered(reader, first, config, admission, connection_budget),
     )
     .await
     .map_err(|_| CommandReadError::protocol("E_INVALID", "command read timed out"))?
 }
 
-async fn read_started_command<R>(
-    reader: &mut R,
+async fn read_started_command_buffered<R>(
+    reader: &mut BufReader<R>,
     first: u8,
     config: &Config,
     admission: &PublishAdmission,
@@ -102,7 +110,7 @@ async fn read_started_command<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let line = read_command_line(reader, first).await?;
+    let line = read_command_line_buffered(reader, first).await?;
     let command = parse_command(&line)?;
     let (body, reservation) =
         read_command_body(reader, &command, config, admission, connection_budget).await?;
@@ -111,6 +119,46 @@ where
         body,
         publish_reservation: reservation,
     })
+}
+
+async fn read_command_line_buffered<R>(
+    reader: &mut BufReader<R>,
+    first: u8,
+) -> Result<Vec<u8>, CommandReadError>
+where
+    R: AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut line = Vec::with_capacity(64);
+    line.push(first);
+    while line.last() != Some(&b'\n') {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading command line",
+            )
+            .into());
+        }
+        let max_take = 1025usize.saturating_sub(line.len());
+        let scan = &buf[..buf.len().min(max_take)];
+        let (take, found) = match scan.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (scan.len(), false),
+        };
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if line.len() > 1024 {
+            return Err(CommandReadError::protocol(
+                "E_INVALID",
+                "command line exceeds limit",
+            ));
+        }
+        if found {
+            break;
+        }
+    }
+    Ok(line)
 }
 
 async fn read_command_line<R>(reader: &mut R, first: u8) -> Result<Vec<u8>, CommandReadError>
@@ -208,11 +256,23 @@ where
         }
         _ => None,
     };
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).await.map_err(|error| {
-        CommandReadError::protocol(code, format!("{name} failed to read body: {error}"))
-    })?;
-    Ok((Some(Bytes::from(body)), reservation))
+    let mut body = bytes::BytesMut::with_capacity(length);
+    while body.len() < length {
+        let before = body.len();
+        let remaining = length - before;
+        let read = tokio::io::AsyncReadExt::read_buf(&mut reader.take(remaining as u64), &mut body)
+            .await
+            .map_err(|error| {
+                CommandReadError::protocol(code, format!("{name} failed to read body: {error}"))
+            })?;
+        if read == 0 {
+            return Err(CommandReadError::protocol(
+                code,
+                format!("{name} failed to read body: unexpected end of file"),
+            ));
+        }
+    }
+    Ok((Some(body.freeze()), reservation))
 }
 
 fn parse_command(line: &[u8]) -> Result<Command, CommandReadError> {
@@ -285,16 +345,20 @@ pub(super) fn identify_output_buffer(
         }
         Some(_) => anyhow::bail!("output buffer timeout is outside configured range"),
     };
-    let size = match request.output_buffer_size {
-        Some(-1) => {
-            timeout = None;
-            1
+    let size = if timeout.is_none() {
+        1
+    } else {
+        match request.output_buffer_size {
+            Some(-1) => {
+                timeout = None;
+                1
+            }
+            Some(0) | None => config.limits.output_buffer_size,
+            Some(value) if value >= 64 && value <= config.limits.max_output_buffer_size as i64 => {
+                value as usize
+            }
+            Some(_) => anyhow::bail!("output buffer size is outside configured range"),
         }
-        Some(0) | None => config.limits.output_buffer_size,
-        Some(value) if value >= 64 && value <= config.limits.max_output_buffer_size as i64 => {
-            value as usize
-        }
-        Some(_) => anyhow::bail!("output buffer size is outside configured range"),
     };
     Ok(OutputBufferSettings { size, timeout })
 }
@@ -572,5 +636,43 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    proptest::proptest! {
+        /// Server Bug #3: No accepted IDENTIFY combination can produce buffered output
+        /// (`size > 1`) with an infinite/disabled flush timeout (`timeout == None`).
+        #[test]
+        fn prop_identify_output_buffer_never_stalls(
+            size in proptest::option::of(proptest::prop_oneof![
+                proptest::prelude::Just(-1i64),
+                proptest::prelude::Just(0i64),
+                1i64..128,
+                128i64..131_072,
+                proptest::prelude::any::<i64>(),
+            ]),
+            timeout in proptest::option::of(proptest::prop_oneof![
+                proptest::prelude::Just(-1i64),
+                proptest::prelude::Just(0i64),
+                1i64..60_000,
+                proptest::prelude::any::<i64>(),
+            ]),
+        ) {
+            let config = Config::default();
+            let request = IdentifyRequest {
+                output_buffer_size: size,
+                output_buffer_timeout: timeout,
+                ..Default::default()
+            };
+            if let Ok(output) = identify_output_buffer(&request, &config) {
+                proptest::prop_assert!(
+                    !(output.timeout.is_none() && output.size > 1),
+                    "buffered stream without flush timeout stalls: size={}, timeout={:?}",
+                    output.size,
+                    output.timeout
+                );
+                proptest::prop_assert!(output.size >= 1);
+                proptest::prop_assert!(output.size <= config.limits.max_output_buffer_size);
+            }
+        }
     }
 }

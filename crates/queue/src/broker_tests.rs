@@ -11,6 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::tempdir;
 
+fn open_broker(path: &std::path::Path) -> Broker {
+    Broker::open(BrokerConfig {
+        data_path: path.into(),
+        ..BrokerConfig::default()
+    })
+    .unwrap()
+}
+
 struct DropProbe(Arc<AtomicBool>);
 
 impl Drop for DropProbe {
@@ -22,11 +30,7 @@ impl Drop for DropProbe {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_publish_keeps_admission_guard_until_commit_finishes() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("events").await.unwrap();
 
     let topic = broker.topic("events").unwrap();
@@ -414,11 +418,7 @@ async fn relaxed_sync_failure_stops_new_writes() {
 #[tokio::test]
 async fn pending_publish_is_not_reservable_before_its_fsync_completes() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
 
     let handle = broker.topic("events").unwrap();
@@ -461,11 +461,7 @@ async fn pending_publish_is_not_reservable_before_its_fsync_completes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_reservation_does_not_wait_for_the_publish_commit_gate() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish(
@@ -503,11 +499,7 @@ async fn delivery_reservation_does_not_wait_for_the_publish_commit_gate() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_reservation_does_not_wait_for_channel_wal_sync() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish(
@@ -700,11 +692,7 @@ async fn startup_does_not_replay_outbox_before_required_fence_sync() {
 #[tokio::test]
 async fn concurrent_dlq_moves_publish_only_one_copy() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     let id = broker
         .publish("events", vec![b"poison".to_vec()], Duration::ZERO)
@@ -752,11 +740,7 @@ async fn concurrent_dlq_moves_publish_only_one_copy() {
 #[tokio::test]
 async fn cancelled_dlq_move_keeps_the_transaction_serialized_until_completion() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     let id = broker
         .publish("events", vec![b"poison".to_vec()], Duration::ZERO)
@@ -930,11 +914,7 @@ async fn dlq_outbox_recovers_when_the_source_was_removed() {
 #[tokio::test]
 async fn stats_settle_expired_in_flight_messages_without_another_fetch() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish("events", vec![b"body".to_vec()], Duration::ZERO)
@@ -957,11 +937,7 @@ async fn stats_settle_expired_in_flight_messages_without_another_fetch() {
 #[tokio::test]
 async fn stale_delivery_token_cannot_mutate_a_redelivery() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish("events", vec![b"body".to_vec()], Duration::ZERO)
@@ -1095,11 +1071,7 @@ async fn channel_recreation_rejects_old_tokens_and_guard_cancellation() {
 #[tokio::test]
 async fn batch_touch_extends_delivery_deadlines_before_redelivery() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish(
@@ -1379,11 +1351,7 @@ async fn kodo_channel_counters_are_monotonic_across_empty_and_restart() {
 #[tokio::test]
 async fn durable_batch_accepts_the_full_protocol_message_count() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let messages = vec![vec![b'x']; rustqueue_protocol::MAX_MPUB_MESSAGES];
     let ids = broker
         .publish("events", messages, Duration::ZERO)
@@ -1866,11 +1834,7 @@ async fn broker_rejects_unbounded_durable_topic_creation() {
 #[tokio::test]
 async fn create_channel_existing_rejects_missing_topic_without_creating_it() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
 
     let error = broker
         .create_channel_existing("events", "workers")
@@ -2081,11 +2045,7 @@ async fn deferred_stats_are_exact_without_a_consumer_and_after_restart() {
 #[tokio::test]
 async fn deferred_stats_integrity_failure_is_reported_and_isolates_storage() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish("events", vec![b"ready".to_vec()], Duration::ZERO)
@@ -2120,11 +2080,7 @@ async fn deferred_stats_integrity_failure_is_reported_and_isolates_storage() {
 #[tokio::test]
 async fn deferred_stats_promote_messages_when_the_deadline_passes() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish(
@@ -2335,11 +2291,7 @@ async fn delivery_budget_bounds_slow_consumers_and_cancellation_releases_reserva
 #[tokio::test]
 async fn dropping_an_unhanded_delivery_batch_does_not_consume_an_attempt() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish("events", vec![b"payload".to_vec()], Duration::ZERO)
@@ -2365,11 +2317,7 @@ async fn dropping_an_unhanded_delivery_batch_does_not_consume_an_attempt() {
 #[tokio::test]
 async fn maintenance_reclaims_retired_topics_after_readers_drain() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("events").await.unwrap();
     let handle = broker.topic("events").unwrap();
     let directory = crate::metadata::topic_directory(root.path(), "events");
@@ -2553,11 +2501,7 @@ async fn concurrent_publishes_wait_for_metadata_spill_instead_of_rejecting() {
 #[tokio::test]
 async fn channel_creation_rechecks_fences_after_waiting_for_management() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("events").await.unwrap();
 
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -2598,11 +2542,7 @@ async fn channel_creation_rechecks_fences_after_waiting_for_management() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_fetch_rechecks_channel_fence_before_reserving() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
 
     let topic = broker.topic("events").unwrap();
@@ -2645,80 +2585,79 @@ async fn waiting_fetch_rechecks_channel_fence_before_reserving() {
 }
 
 #[tokio::test]
-async fn touch_rechecks_channel_fence_after_waiting_for_topic() {
-    let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
-    broker.create_channel("events", "workers").await.unwrap();
-    broker
-        .publish("events", vec![b"body".to_vec()], Duration::ZERO)
-        .await
-        .unwrap();
-    let batch = broker
-        .fetch_batch_retained("events", "workers", 1, 1024, Duration::ZERO, None)
-        .await
-        .unwrap();
-    let (deliveries, mut guard) = batch.into_parts();
-    let id = deliveries[0].id;
-    let token = guard.accept_with_token(id).unwrap();
+async fn touch_and_ephemeral_finish_recheck_channel_fence_after_waiting_for_topic() {
+    for channel in ["workers", "workers#ephemeral"] {
+        let root = tempdir().unwrap();
+        let broker = open_broker(root.path());
+        broker.create_channel("events", channel).await.unwrap();
+        broker
+            .publish("events", vec![b"body".to_vec()], Duration::ZERO)
+            .await
+            .unwrap();
+        let batch = broker
+            .fetch_batch_retained("events", channel, 1, 1024, Duration::ZERO, None)
+            .await
+            .unwrap();
+        let (deliveries, mut guard) = batch.into_parts();
+        let id = deliveries[0].id;
+        let token = guard.accept_with_token(id).unwrap();
 
-    let topic = broker.topic("events").unwrap();
-    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let lock_holder = {
-        let topic = Arc::clone(&topic);
-        std::thread::spawn(move || {
-            let _topic_state = topic.state.lock();
-            locked_tx.send(()).unwrap();
-            let _ = release_rx.recv();
+        let topic = broker.topic("events").unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_holder = {
+            let topic = Arc::clone(&topic);
+            std::thread::spawn(move || {
+                let _topic_state = topic.state.lock();
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            })
+        };
+        locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let baseline_references = Arc::strong_count(&topic);
+        let settlement = {
+            let broker = broker.clone();
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                if channel.ends_with("#ephemeral") {
+                    runtime.block_on(broker.finish_delivery("events", channel, id, token))
+                } else {
+                    broker.touch_delivery(
+                        "events",
+                        channel,
+                        id,
+                        token,
+                        Some(Duration::from_secs(30)),
+                    )
+                }
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(&topic) <= baseline_references {
+                tokio::task::yield_now().await;
+            }
         })
-    };
-    locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-    let baseline_references = Arc::strong_count(&topic);
-    let toucher = {
-        let broker = broker.clone();
-        std::thread::spawn(move || {
-            broker.touch_delivery(
-                "events",
-                "workers",
-                id,
-                token,
-                Some(Duration::from_secs(30)),
-            )
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while Arc::strong_count(&topic) <= baseline_references {
-            tokio::task::yield_now().await;
+        .await
+        .unwrap();
+        {
+            let mut fences = broker.inner.fences.lock();
+            fences.set_channel("events", channel, now_ms() + 60_000);
+            fences.store(&broker.inner.fences_path).unwrap();
         }
-    })
-    .await
-    .unwrap();
-    {
-        let mut fences = broker.inner.fences.lock();
-        fences.set_channel("events", "workers", now_ms() + 60_000);
-        fences.store(&broker.inner.fences_path).unwrap();
-    }
-    release_tx.send(()).unwrap();
-    lock_holder.join().unwrap();
+        release_tx.send(()).unwrap();
+        lock_holder.join().unwrap();
 
-    assert!(matches!(
-        toucher.join().unwrap(),
-        Err(BrokerError::ChannelTombstoned)
-    ));
+        assert!(matches!(
+            settlement.join().unwrap(),
+            Err(BrokerError::ChannelTombstoned)
+        ));
+    }
 }
 
 #[tokio::test]
 async fn fence_sync_waits_for_active_management_mutation() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let deadline = now_ms() + 60_000;
 
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
@@ -2759,11 +2698,7 @@ async fn fence_sync_waits_for_active_management_mutation() {
 #[tokio::test]
 async fn failed_management_preconditions_do_not_leave_durable_blockers() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
 
     assert!(matches!(
         broker
@@ -2838,11 +2773,7 @@ async fn failed_management_preconditions_do_not_leave_durable_blockers() {
 #[tokio::test]
 async fn a_different_management_action_cannot_cross_a_pending_operation() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("events").await.unwrap();
     let fingerprint = serde_json::to_string(&(
         "topic",
@@ -2964,11 +2895,7 @@ async fn management_fences_fail_closed_and_survive_restart() {
 #[tokio::test]
 async fn management_rejects_stale_registry_revisions() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let stale = broker.registry_revision();
     let created = broker
         .manage_topic(
@@ -3006,11 +2933,7 @@ async fn management_rejects_stale_registry_revisions() {
 #[tokio::test]
 async fn delete_if_idle_rejects_backlog_without_leaving_a_management_block() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("events", "workers").await.unwrap();
     broker
         .publish("events", vec![b"one".to_vec()], Duration::ZERO)
@@ -3067,11 +2990,7 @@ async fn delete_if_idle_rejects_backlog_without_leaving_a_management_block() {
 #[tokio::test]
 async fn delete_if_idle_reports_missing_topics_and_channels() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let deadline = now_ms() + 60_000;
 
     let missing_topic = broker
@@ -3184,11 +3103,7 @@ async fn management_operation_results_are_idempotent_across_restart() {
 #[tokio::test]
 async fn management_topic_policy_is_validated_and_bound_to_operation_identity() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let ttl_policy = TopicPolicy {
         delivery_mode: DeliveryMode::TtlDiscard,
         message_ttl_seconds: Some(30),
@@ -3240,11 +3155,7 @@ async fn management_topic_policy_is_validated_and_bound_to_operation_identity() 
 #[tokio::test]
 async fn expired_pending_tombstone_can_finish_and_unblock_the_topic() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("orders").await.unwrap();
     let operation_id = "tombstone-orders-0001";
     let fingerprint = serde_json::to_string(&(
@@ -3419,11 +3330,7 @@ async fn concurrent_registry_updates_persist_the_latest_revision() {
 #[tokio::test]
 async fn panicked_storage_tasks_fail_the_broker_closed() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let error = broker
         .storage_task::<()>(|| panic!("injected storage task panic"))
         .await
@@ -3435,11 +3342,7 @@ async fn panicked_storage_tasks_fail_the_broker_closed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_storage_task_still_records_its_failure() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let task = {
@@ -3473,11 +3376,7 @@ async fn cancelled_storage_task_still_records_its_failure() {
 #[test]
 fn runtime_integrity_errors_isolate_the_broker() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
 
     let error = broker
         .observe_storage_result::<()>(Err(BrokerError::InvalidRecord(
@@ -3496,11 +3395,7 @@ fn runtime_integrity_errors_isolate_the_broker() {
 #[tokio::test]
 async fn earlier_ttl_cutoff_preserves_messages_after_an_expired_prefix() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("events").await.unwrap();
     broker
         .configure_topic_policy(
@@ -3536,11 +3431,7 @@ async fn earlier_ttl_cutoff_preserves_messages_after_an_expired_prefix() {
 #[tokio::test]
 async fn cancelling_a_ttl_sweep_keeps_unprocessed_topics_scheduled() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     for name in ["first", "second"] {
         broker.create_topic(name).await.unwrap();
         broker
@@ -3628,11 +3519,7 @@ async fn ttl_discard_removes_unrouted_backlog_across_restart() {
 #[tokio::test]
 async fn ttl_policy_changes_apply_to_backlog_without_reviving_expired_messages() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_channel("policy", "workers").await.unwrap();
     broker
         .publish("policy", vec![b"old".to_vec()], Duration::ZERO)
@@ -3709,11 +3596,7 @@ async fn ttl_policy_changes_apply_to_backlog_without_reviving_expired_messages()
 #[tokio::test]
 async fn ttl_policy_watch_keeps_reliable_epoch_across_coalesced_changes() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("policy-watch").await.unwrap();
     broker
         .configure_topic_policy(
@@ -3784,11 +3667,7 @@ async fn ttl_policy_watch_keeps_reliable_epoch_across_coalesced_changes() {
 #[tokio::test]
 async fn ttl_discard_evicts_durable_ephemeral_deferred_requeued_and_in_flight_state() {
     let root = tempdir().unwrap();
-    let broker = Broker::open(BrokerConfig {
-        data_path: root.path().into(),
-        ..BrokerConfig::default()
-    })
-    .unwrap();
+    let broker = open_broker(root.path());
     broker.create_topic("ttl-state").await.unwrap();
     broker
         .configure_topic_policy(

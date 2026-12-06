@@ -149,6 +149,18 @@ impl ChannelState {
         if checkpoint.format != 7
             || checkpoint.ack_floor_position < checkpoint.barrier_position
             || message_count_origin_position > checkpoint.barrier_position
+            || checkpoint
+                .acknowledged
+                .iter()
+                .any(|&position| position <= checkpoint.ack_floor_position)
+            || checkpoint.requeued_until.keys().any(|&position| {
+                position <= checkpoint.ack_floor_position
+                    || checkpoint.acknowledged.contains(&position)
+            })
+            || checkpoint
+                .attempts
+                .keys()
+                .any(|&position| position <= checkpoint.ack_floor_position)
         {
             return Err(BrokerError::InvalidRecord(
                 "invalid channel checkpoint".into(),
@@ -160,7 +172,7 @@ impl ChannelState {
             .iter()
             .map(|(&position, &until)| (until, position))
             .collect();
-        Ok(Self {
+        let mut state = Self {
             name: checkpoint.name,
             barrier_position: checkpoint.barrier_position,
             ack_floor_position: checkpoint.ack_floor_position,
@@ -181,7 +193,9 @@ impl ChannelState {
             requeue_count: checkpoint.requeue_count,
             timeout_count: checkpoint.timeout_count,
             absent_ranges: Arc::from(Vec::new()),
-        })
+        };
+        state.advance_ack_floor();
+        Ok(state)
     }
 
     pub(crate) fn compact_recovered_dpubs(
@@ -238,15 +252,27 @@ impl ChannelState {
                 cumulative_count,
                 ..
             } => {
+                if position <= self.ack_floor_position || self.acknowledged.contains(&position) {
+                    if let Some(count) = cumulative_count {
+                        self.requeue_count = self.requeue_count.max(count);
+                    }
+                    return;
+                }
                 let already_applied = self.requeued_until.get(&position) == Some(&available_at_ms)
-                    && self.attempts.get(&position) == Some(&attempts);
+                    && self
+                        .attempts
+                        .get(&position)
+                        .is_some_and(|&existing| existing >= attempts);
                 self.remove_in_flight(position);
                 self.redelivery.remove(&position);
                 if let Some(previous) = self.requeued_until.insert(position, available_at_ms) {
                     self.requeue_deadlines.remove(&(previous, position));
                 }
                 self.requeue_deadlines.insert((available_at_ms, position));
-                self.attempts.insert(position, attempts);
+                self.attempts
+                    .entry(position)
+                    .and_modify(|existing| *existing = (*existing).max(attempts))
+                    .or_insert(attempts);
                 if let Some(count) = cumulative_count {
                     self.requeue_count = self.requeue_count.max(count);
                 } else if !already_applied {
@@ -275,7 +301,13 @@ impl ChannelState {
                 }
                 self.redelivery
                     .retain(|position| *position > through_position);
-                self.next_position = self.next_position.max(through_position.saturating_add(1));
+                if self
+                    .deferred_scan
+                    .is_some_and(|(first, _)| first <= through_position)
+                {
+                    self.deferred_scan = None;
+                }
+                self.advance_ack_floor();
             }
             ChannelCommand::Timeout { cumulative_count } => {
                 self.timeout_count = self.timeout_count.max(cumulative_count);
@@ -315,6 +347,12 @@ impl ChannelState {
             .copied()
         {
             cursor = std::ops::Bound::Excluded(position);
+            if position <= self.ack_floor_position || self.acknowledged.contains(&position) {
+                self.redelivery.remove(&position);
+                self.requeued_until.remove(&position);
+                self.attempts.remove(&position);
+                continue;
+            }
             if self.is_absent(position) {
                 self.redelivery.remove(&position);
                 self.requeued_until.remove(&position);
@@ -347,8 +385,11 @@ impl ChannelState {
         }
         while self.next_position <= last_position {
             if let Some(end) = self.absent_range_end(self.next_position) {
-                self.next_position = end.saturating_add(1);
                 self.advance_ack_floor();
+                let Some(after) = end.checked_add(1) else {
+                    break;
+                };
+                self.next_position = self.next_position.max(after);
                 continue;
             }
             if self.present_distance(self.next_position) > self.max_ack_gap as u64 {
@@ -361,24 +402,36 @@ impl ChannelState {
                 || self.redelivery.contains(&position)
                 || self.requeued_until.contains_key(&position)
             {
-                self.next_position = self.next_position.saturating_add(1);
+                let Some(next) = position.checked_add(1) else {
+                    break;
+                };
+                self.next_position = next;
                 continue;
             }
             let (available, value) = match available_at(position) {
                 MessageAvailability::Ready(available, value) => (available, value),
                 MessageAvailability::Missing(request) => return NextCandidate::Load(request),
                 MessageAvailability::Absent => {
-                    self.next_position = self.next_position.saturating_add(1);
                     self.acknowledge(position);
+                    let Some(next) = position.checked_add(1) else {
+                        break;
+                    };
+                    self.next_position = self.next_position.max(next);
                     continue;
                 }
             };
-            self.next_position = self.next_position.saturating_add(1);
+            let next = position.checked_add(1);
+            if let Some(next) = next {
+                self.next_position = next;
+            }
             if available > now_ms {
                 self.deferred_scan = Some(match self.deferred_scan {
                     Some((first, until)) => (first.min(position), until.min(available)),
                     None => (position, available),
                 });
+                if next.is_none() {
+                    break;
+                }
                 continue;
             }
             return NextCandidate::Ready(value);
@@ -391,7 +444,10 @@ impl ChannelState {
             .windows(2)
             .all(|pair| pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0));
         debug_assert!(ranges.last().is_none_or(|range| range.0 <= range.1));
-        debug_assert!(self.in_flight.is_empty());
+        debug_assert!(self
+            .in_flight
+            .keys()
+            .all(|position| !position_in_ranges(&ranges, *position)));
         self.acknowledged
             .retain(|position| !position_in_ranges(&ranges, *position));
         self.redelivery
@@ -472,6 +528,10 @@ impl ChannelState {
 
     pub fn in_flight_position(&self, id: u64) -> Option<u64> {
         self.in_flight_ids.get(&id).copied()
+    }
+
+    pub fn in_flight_token_at(&self, position: u64) -> Option<u64> {
+        self.in_flight.get(&position).map(|flight| flight.token)
     }
 
     pub fn in_flight_position_with_token(&self, id: u64, token: u64) -> Option<u64> {

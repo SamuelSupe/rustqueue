@@ -23,8 +23,8 @@ impl ExpirationSchedule {
         }
     }
 
-    fn contains(&self, topic: &str) -> bool {
-        self.by_topic.contains_key(topic)
+    fn deadline(&self, topic: &str) -> Option<i64> {
+        self.by_topic.get(topic).copied()
     }
 
     fn is_due(&self, topic: &str, now_ns: i64) -> bool {
@@ -67,12 +67,18 @@ impl Broker {
         topic: &str,
         state: &crate::topic::Topic,
     ) -> Result<(), BrokerError> {
-        if state.policy().ttl_seconds().is_none()
-            || self.inner.expiration_schedule.lock().contains(topic)
-        {
+        if state.policy().ttl_seconds().is_none() {
             return Ok(());
         }
-        self.replace_expiration_schedule_locked(topic, state)
+        let deadline = state.next_expiration_ns()?;
+        let mut schedule = self.inner.expiration_schedule.lock();
+        match (schedule.deadline(topic), deadline) {
+            (Some(current), Some(next)) if current <= next => Ok(()),
+            (_, next) => {
+                schedule.update(topic, next);
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn replace_expiration_schedule_locked(

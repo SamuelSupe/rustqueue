@@ -240,6 +240,9 @@ pub(super) async fn process_command(
             if let Err(error) = result {
                 write_broker_error(writer, "E_FIN_FAILED", error).await?;
             } else {
+                let deadline = delivery
+                    .ttl_deadline
+                    .map_or(deadline, |ttl| deadline.min(ttl));
                 state.record_delivery(
                     id,
                     InFlightDelivery {
@@ -284,6 +287,9 @@ pub(super) async fn process_command(
             if let Err(error) = result {
                 write_broker_error(writer, "E_REQ_FAILED", error).await?;
             } else {
+                let deadline = delivery
+                    .ttl_deadline
+                    .map_or(deadline, |ttl| deadline.min(ttl));
                 state.record_delivery(
                     id,
                     InFlightDelivery {
@@ -313,6 +319,9 @@ pub(super) async fn process_command(
             );
             match touch_result {
                 Ok(deadline) => {
+                    let deadline = delivery
+                        .ttl_deadline
+                        .map_or(deadline, |ttl| deadline.min(ttl));
                     state.record_delivery(
                         id,
                         InFlightDelivery {

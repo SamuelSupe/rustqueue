@@ -235,8 +235,11 @@ struct BrokerInner {
     metadata_spill: Mutex<()>,
     fences_path: PathBuf,
     fences: Mutex<FenceCatalog>,
+    active_fences: Arc<AtomicBool>,
     management_ops_path: PathBuf,
     management_ops: Mutex<OperationCatalog>,
+    pending_management_ops: AtomicUsize,
+    active_outbox: Mutex<HashMap<String, HashMap<u64, usize>>>,
     outbox_moves: tokio::sync::Mutex<()>,
     management_fences_ready: AtomicBool,
     registry_revision: AtomicU64,
@@ -344,6 +347,8 @@ impl Broker {
         let storage_healthy = Arc::new(AtomicBool::new(true));
         let (fences_path, fences) = FenceCatalog::load(&config.data_path)?;
         let (management_ops_path, management_ops) = OperationCatalog::load(&config.data_path)?;
+        let active_fences = fences.active_flag();
+        let pending_management_ops = management_ops.pending_count();
         let require_fence_sync = config.require_management_fence_sync;
         let payload_reader = PayloadReader::new(
             config.entry_cache_bytes,
@@ -384,6 +389,10 @@ impl Broker {
                 &delivery_budget,
             )?;
             let name = handle.state.lock().name.clone();
+            let discarded = handle.state.lock().ttl_discarded_messages();
+            metrics
+                .ttl_discarded_messages
+                .fetch_add(discarded, Ordering::Relaxed);
             if topics.insert(name.clone(), handle).is_some() {
                 return Err(BrokerError::InvalidRecord(format!(
                     "duplicate stored topic identity {name}"
@@ -438,8 +447,11 @@ impl Broker {
                 metadata_spill: Mutex::new(()),
                 fences_path,
                 fences: Mutex::new(fences),
+                active_fences,
                 management_ops_path,
                 management_ops: Mutex::new(management_ops),
+                pending_management_ops: AtomicUsize::new(pending_management_ops),
+                active_outbox: Mutex::new(HashMap::new()),
                 outbox_moves: tokio::sync::Mutex::new(()),
                 management_fences_ready: AtomicBool::new(!require_fence_sync),
                 registry_revision: AtomicU64::new(revision),
@@ -565,6 +577,9 @@ impl Broker {
             let handle = broker.topic(&topic)?;
             let _commit_gate = handle.commit_gate.lock();
             let result = handle.state.lock().set_paused(paused);
+            if result.is_ok() && !paused {
+                handle.signal();
+            }
             result
         })
         .await
@@ -587,6 +602,9 @@ impl Broker {
             let _commit_gate = handle.commit_gate.lock();
             let _channel_commit_gate = handle.channel_commit_gate.lock();
             let result = handle.state.lock().set_channel_paused(&channel, paused);
+            if result.is_ok() && !paused {
+                handle.signal();
+            }
             result
         })
         .await
@@ -717,21 +735,7 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| BrokerError::StorageUnavailable)?
 }
 
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64
-}
-
-fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .min(i64::MAX as u128) as i64
-}
+use rustqueue_telemetry::{now_ms, now_ns};
 
 #[cfg(test)]
 #[path = "broker_tests.rs"]

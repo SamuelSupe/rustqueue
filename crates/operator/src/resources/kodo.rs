@@ -1,4 +1,7 @@
-use super::{labels_for, typed};
+use super::{
+    hardened_container_security_context, hardened_pod_security_context, http_liveness_probe,
+    http_readiness_probe, labels_for, typed,
+};
 use crate::RustQueue;
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::Service;
@@ -20,7 +23,6 @@ pub(super) struct BuildInput<'a> {
     pub cluster: &'a RustQueue,
     pub replicas: i32,
     pub image: &'a str,
-    pub secret_name: &'a str,
     pub revision: &'a str,
     pub name: &'a str,
     pub namespace: &'a str,
@@ -75,11 +77,11 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
             ]
         }
     }))?;
-    let mut env = vec![
+    let env = vec![
         json!({"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}),
         json!({"name": "RUSTQUEUE_DISCOVERY_URLS", "value": format!("http://{}:4161", input.discovery_name)}),
         json!({"name": "RUSTQUEUE_KODO_COMPATIBILITY_ENABLED", "value": "true"}),
-        json!({"name": "RUSTQUEUE_KODO_CLEANUP_ENABLED", "value": input.cluster.spec.kodo_compatibility.effective_cleanup_enabled().to_string()}),
+        json!({"name": "RUSTQUEUE_KODO_CLEANUP_ENABLED", "value": "false"}),
         json!({"name": "RUSTQUEUE_PROXY_MAX_MESSAGE_BYTES", "value": (100 * 1024 * 1024).to_string()}),
         json!({"name": "RUSTQUEUE_PROXY_MAX_BODY_BYTES", "value": (128 * 1024 * 1024).to_string()}),
         json!({"name": "RUSTQUEUE_PROXY_MAX_INFLIGHT_BYTES", "value": (512 * 1024 * 1024).to_string()}),
@@ -87,36 +89,6 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
         json!({"name": "RUSTQUEUE_PROXY_TCP_MAX_CONNECTION_AGE_SECONDS", "value": "0"}),
         json!({"name": "RUSTQUEUE_PROXY_SHUTDOWN_GRACE_SECONDS", "value": "60"}),
     ];
-    let (volume_mounts, volumes) = if input
-        .cluster
-        .spec
-        .kodo_compatibility
-        .effective_cleanup_enabled()
-    {
-        env.extend([
-            json!({"name": "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE", "value": "/run/secrets/rustqueue/kodo-cleanup-token"}),
-            json!({"name": "RUSTQUEUE_REGISTRY_TOKEN_FILE", "value": "/run/secrets/rustqueue/registry-token"}),
-        ]);
-        (
-            vec![json!({
-                "name": "auth",
-                "mountPath": "/run/secrets/rustqueue",
-                "readOnly": true
-            })],
-            vec![json!({
-                "name": "auth",
-                "secret": {
-                    "secretName": input.secret_name,
-                    "items": [
-                        {"key": "kodo-cleanup-token", "path": "kodo-cleanup-token"},
-                        {"key": "registry-token", "path": "registry-token"}
-                    ]
-                }
-            })],
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
     let gateway = typed(json!({
         "apiVersion": "apps/v1", "kind": "StatefulSet",
         "metadata": metadata(&gateway_name),
@@ -138,10 +110,7 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                             "labelSelector": {"matchLabels": gateway_labels},
                             "topologyKey": "kubernetes.io/hostname"
                     }]}},
-                    "securityContext": {
-                        "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
-                        "seccompProfile": {"type": "RuntimeDefault"}
-                    },
+                    "securityContext": hardened_pod_security_context(json!({"type": "RuntimeDefault"}), None),
                     "containers": [{
                         "name": "gateway", "image": input.image,
                         "imagePullPolicy": input.cluster.spec.image_pull_policy,
@@ -154,28 +123,16 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                             {"name": "metrics", "containerPort": 4160}
                         ],
                         "env": env,
-                        "volumeMounts": volume_mounts,
-                        "securityContext": {
-                            "allowPrivilegeEscalation": false,
-                            "readOnlyRootFilesystem": true,
-                            "capabilities": {"drop": ["ALL"]}
-                        },
-                        "readinessProbe": {
-                            "httpGet": {"path": "/v1/health", "port": "http-0"},
-                            "periodSeconds": 2,
-                            "failureThreshold": 2
-                        },
-                        "livenessProbe": {
-                            "httpGet": {"path": "/ping", "port": "http-0"},
-                            "periodSeconds": 10,
-                            "failureThreshold": 3
-                        },
+                        "volumeMounts": [],
+                        "securityContext": hardened_container_security_context(),
+                        "readinessProbe": http_readiness_probe("http-0", Some(2)),
+                        "livenessProbe": http_liveness_probe("http-0"),
                         "resources": {
                             "requests": {"cpu": "1", "memory": "768Mi"},
                             "limits": {"memory": "1Gi"}
                         }
                     }],
-                    "volumes": volumes
+                    "volumes": []
                 }
             }
         }

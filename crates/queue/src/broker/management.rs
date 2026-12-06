@@ -81,17 +81,12 @@ impl Broker {
                 let _lifecycle = broker.inner.topic_lifecycle.lock();
                 let fingerprint = serde_json::to_string(&("topic", &topic, action, policy))
                     .map_err(|error| BrokerError::InvalidRecord(error.to_string()))?;
-                let pending_operation = {
-                    let operations = broker.inner.management_ops.lock();
-                    match operations
-                        .lookup(&operation_id, &fingerprint)
-                        .map_err(operation_catalog_error)?
-                    {
-                        OperationLookup::Completed(result) => return Ok(result),
-                        OperationLookup::Pending => Some(operation_id.clone()),
-                        OperationLookup::New => operations.pending_id(&topic, &fingerprint),
-                    }
-                };
+                let pending_operation =
+                    match broker.lookup_pending_operation(&operation_id, &fingerprint, &topic)? {
+                        PendingLookup::Completed(result) => return Ok(result),
+                        PendingLookup::Pending(id) => Some(id),
+                        PendingLookup::New => None,
+                    };
                 if pending_operation.is_none()
                     && matches!(
                         action,
@@ -111,89 +106,89 @@ impl Broker {
                 {
                     broker.topic(&topic)?;
                 }
-                let (replayed, operation_id) = match pending_operation {
-                    Some(id) => (true, id),
-                    None => match broker.prepare_management_operation(
-                        &operation_id,
-                        &fingerprint,
-                        &topic,
-                        expected_revision,
-                    )? {
-                        PreparedOperation::Completed(result) => return Ok(result),
-                        PreparedOperation::New(id) => (false, id),
-                        PreparedOperation::Pending(id) => (true, id),
-                    },
+                let (replayed, operation_id) = match broker.prepare_or_resume_operation(
+                    pending_operation,
+                    &operation_id,
+                    &fingerprint,
+                    &topic,
+                    expected_revision,
+                )? {
+                    PreparedOperation::Completed(result) => return Ok(result),
+                    PreparedOperation::New(id) => (false, id),
+                    PreparedOperation::Pending(id) => (true, id),
                 };
                 let mut changed = false;
-                match action {
-                    TopicManagementAction::Create => {
-                        let existed = broker.inner.topics.read().contains_key(&topic);
-                        let handle = broker.get_or_create_topic_locked_with_policy(
-                            &topic,
-                            (!existed).then_some(policy.expect("create policy validated")),
-                        )?;
-                        changed = !existed;
-                        let _commit_gate = handle.commit_gate.lock();
-                        let _channel_commit_gate = handle.channel_commit_gate.lock();
-                        let mut state = handle.state.lock();
-                        changed |= handle
-                            .set_policy(&mut state, policy.expect("create policy validated"))?;
-                        broker.replace_expiration_schedule_locked(&topic, &state)?;
-                        drop(state);
-                        let mut fences = broker.inner.fences.lock();
-                        if fences.clear_topic(&topic) {
-                            fences.store(&broker.inner.fences_path)?;
+                let action_result: Result<(), BrokerError> = (|| {
+                    match action {
+                        TopicManagementAction::Create => {
+                            let existed = broker.inner.topics.read().contains_key(&topic);
+                            let handle = broker.get_or_create_topic_locked_with_policy(
+                                &topic,
+                                (!existed).then_some(policy.expect("create policy validated")),
+                            )?;
+                            changed = !existed;
+                            let _commit_gate = handle.commit_gate.lock();
+                            let _channel_commit_gate = handle.channel_commit_gate.lock();
+                            let mut state = handle.state.lock();
+                            changed |= handle
+                                .set_policy(&mut state, policy.expect("create policy validated"))?;
+                            broker.replace_expiration_schedule_locked(&topic, &state)?;
+                            drop(state);
+                            let mut fences = broker.inner.fences.lock();
+                            if fences.clear_topic(&topic) {
+                                fences.store(&broker.inner.fences_path)?;
+                                changed = true;
+                            }
+                        }
+                        TopicManagementAction::Configure => {
+                            let handle = broker.topic(&topic)?;
+                            let _commit_gate = handle.commit_gate.lock();
+                            let _channel_commit_gate = handle.channel_commit_gate.lock();
+                            let mut state = handle.state.lock();
+                            changed = handle.set_policy(
+                                &mut state,
+                                policy.expect("configure policy validated"),
+                            )?;
+                            broker.replace_expiration_schedule_locked(&topic, &state)?;
+                        }
+                        TopicManagementAction::Pause | TopicManagementAction::Unpause => {
+                            let handle = broker.topic(&topic)?;
+                            let _commit_gate = handle.commit_gate.lock();
+                            let paused = action == TopicManagementAction::Pause;
+                            handle.state.lock().set_paused(paused)?;
+                            if !paused {
+                                handle.signal();
+                            }
                             changed = true;
                         }
-                    }
-                    TopicManagementAction::Configure => {
-                        let handle = broker.topic(&topic)?;
-                        let _commit_gate = handle.commit_gate.lock();
-                        let _channel_commit_gate = handle.channel_commit_gate.lock();
-                        let mut state = handle.state.lock();
-                        changed = handle
-                            .set_policy(&mut state, policy.expect("configure policy validated"))?;
-                        broker.replace_expiration_schedule_locked(&topic, &state)?;
-                    }
-                    TopicManagementAction::Pause | TopicManagementAction::Unpause => {
-                        let handle = broker.topic(&topic)?;
-                        let _commit_gate = handle.commit_gate.lock();
-                        handle
-                            .state
-                            .lock()
-                            .set_paused(action == TopicManagementAction::Pause)?;
-                        changed = true;
-                    }
-                    TopicManagementAction::Empty => {
-                        let handle = broker.topic(&topic)?;
-                        let _commit_gate = handle.commit_gate.lock();
-                        let _channel_commit_gate = handle.channel_commit_gate.lock();
-                        handle.state.lock().empty_topic()?;
-                        changed = true;
-                    }
-                    TopicManagementAction::Delete | TopicManagementAction::Tombstone => {
-                        let until = valid_tombstone(tombstone_until_ms, replayed)?;
-                        let mut fences = broker.inner.fences.lock();
-                        if fences.set_topic(&topic, until) {
-                            fences.store(&broker.inner.fences_path)?;
+                        TopicManagementAction::Empty => {
+                            let handle = broker.topic(&topic)?;
+                            let _commit_gate = handle.commit_gate.lock();
+                            let _channel_commit_gate = handle.channel_commit_gate.lock();
+                            handle.state.lock().empty_topic()?;
                             changed = true;
                         }
-                        drop(fences);
-                        if action == TopicManagementAction::Delete {
-                            changed |= broker.delete_topic_locked(&topic)?;
+                        TopicManagementAction::Delete | TopicManagementAction::Tombstone => {
+                            let until = valid_tombstone(tombstone_until_ms, replayed)?;
+                            let mut fences = broker.inner.fences.lock();
+                            if fences.set_topic(&topic, until) {
+                                fences.store(&broker.inner.fences_path)?;
+                                changed = true;
+                            }
+                            drop(fences);
+                            if action == TopicManagementAction::Delete {
+                                changed |= broker.delete_topic_locked(&topic)?;
+                            }
                         }
                     }
-                }
-                if changed || replayed {
-                    broker.bump_registry()?;
-                }
-                let result = ManagementResult {
-                    revision: broker.registry_revision(),
+                    Ok(())
+                })();
+                broker.finalize_management_operation(
+                    &operation_id,
+                    replayed,
                     changed,
-                };
-                rustqueue_storage::crash_failpoint("management_after_action_before_complete");
-                broker.complete_management_operation(&operation_id, result.clone())?;
-                Ok(result)
+                    action_result,
+                )
             })
             .await?;
         if self
@@ -240,17 +235,12 @@ impl Broker {
             let fingerprint =
                 serde_json::to_string(&("channel", &topic, &channel, action, require_idle))
                     .map_err(|error| BrokerError::InvalidRecord(error.to_string()))?;
-            let pending_operation = {
-                let operations = broker.inner.management_ops.lock();
-                match operations
-                    .lookup(&operation_id, &fingerprint)
-                    .map_err(operation_catalog_error)?
-                {
-                    OperationLookup::Completed(result) => return Ok(result),
-                    OperationLookup::Pending => Some(operation_id.clone()),
-                    OperationLookup::New => operations.pending_id(&topic, &fingerprint),
-                }
-            };
+            let pending_operation =
+                match broker.lookup_pending_operation(&operation_id, &fingerprint, &topic)? {
+                    PendingLookup::Completed(result) => return Ok(result),
+                    PendingLookup::Pending(id) => Some(id),
+                    PendingLookup::New => None,
+                };
             if pending_operation.is_none()
                 && matches!(
                     action,
@@ -311,109 +301,97 @@ impl Broker {
                     }
                 }
             }
-            let (replayed, operation_id) = match pending_operation {
-                Some(id) => (true, id),
-                None => match broker.prepare_management_operation(
-                    &operation_id,
-                    &fingerprint,
-                    &topic,
-                    expected_revision,
-                )? {
-                    PreparedOperation::Completed(result) => return Ok(result),
-                    PreparedOperation::New(id) => (false, id),
-                    PreparedOperation::Pending(id) => (true, id),
-                },
+            let (replayed, operation_id) = match broker.prepare_or_resume_operation(
+                pending_operation,
+                &operation_id,
+                &fingerprint,
+                &topic,
+                expected_revision,
+            )? {
+                PreparedOperation::Completed(result) => return Ok(result),
+                PreparedOperation::New(id) => (false, id),
+                PreparedOperation::Pending(id) => (true, id),
             };
+            if !replayed
+                && action == ChannelManagementAction::Create
+                && broker.inner.fences.lock().topic_blocked(&topic, now_ms())
+            {
+                broker.abort_management_operation(&operation_id)?;
+                return Err(BrokerError::TopicTombstoned);
+            }
             let mut changed = false;
-            match action {
-                ChannelManagementAction::Create => {
-                    let handle = broker.get_or_create_topic_locked(&topic)?;
-                    let _commit_gate = handle.commit_gate.lock();
-                    let _channel_commit_gate = handle.channel_commit_gate.lock();
-                    changed = handle
-                        .state
-                        .lock()
-                        .create_channel(&channel, broker.inner.config.bootstrap_retention)?;
-                    let mut fences = broker.inner.fences.lock();
-                    if fences.clear_channel(&topic, &channel) {
-                        fences.store(&broker.inner.fences_path)?;
-                        changed = true;
-                    }
-                    handle.signal();
-                }
-                ChannelManagementAction::Pause | ChannelManagementAction::Unpause => {
-                    let handle = broker.topic(&topic)?;
-                    let _commit_gate = handle.commit_gate.lock();
-                    let _channel_commit_gate = handle.channel_commit_gate.lock();
-                    handle
-                        .state
-                        .lock()
-                        .set_channel_paused(&channel, action == ChannelManagementAction::Pause)?;
-                    changed = true;
-                }
-                ChannelManagementAction::Empty => {
-                    let handle = broker.topic(&topic)?;
-                    let _commit_gate = handle.commit_gate.lock();
-                    let _channel_commit_gate = handle.channel_commit_gate.lock();
-                    handle.state.lock().empty_channel(&channel)?;
-                    changed = true;
-                }
-                ChannelManagementAction::Delete | ChannelManagementAction::Tombstone => {
-                    let until = valid_tombstone(tombstone_until_ms, replayed)?;
-                    if let Some(mut topic_state) = idle_state.take() {
-                        let mut fences = broker.inner.fences.lock();
-                        if set_channel_fence(&mut fences, &topic, &channel, until, require_idle) {
-                            fences.store(&broker.inner.fences_path)?;
-                            changed = true;
-                        }
-                        drop(fences);
-                        if action == ChannelManagementAction::Delete
-                            && topic_state
-                                .channel_names()
-                                .iter()
-                                .any(|name| name == &channel)
-                        {
-                            topic_state.delete_channel(&channel)?;
-                            changed = true;
-                        }
-                    } else if let Ok(handle) = broker.topic(&topic) {
+            let action_result: Result<(), BrokerError> = (|| {
+                match action {
+                    ChannelManagementAction::Create => {
+                        let handle = broker.get_or_create_topic_locked(&topic)?;
                         let _commit_gate = handle.commit_gate.lock();
                         let _channel_commit_gate = handle.channel_commit_gate.lock();
-                        let mut topic_state = handle.state.lock();
+                        changed = handle
+                            .state
+                            .lock()
+                            .create_channel(&channel, broker.inner.config.bootstrap_retention)?;
                         let mut fences = broker.inner.fences.lock();
-                        if set_channel_fence(&mut fences, &topic, &channel, until, require_idle) {
+                        if fences.clear_channel(&topic, &channel) {
                             fences.store(&broker.inner.fences_path)?;
                             changed = true;
                         }
-                        drop(fences);
-                        if action == ChannelManagementAction::Delete
-                            && topic_state
-                                .channel_names()
-                                .iter()
-                                .any(|name| name == &channel)
-                        {
-                            topic_state.delete_channel(&channel)?;
-                            changed = true;
+                        handle.signal();
+                    }
+                    ChannelManagementAction::Pause | ChannelManagementAction::Unpause => {
+                        let handle = broker.topic(&topic)?;
+                        let _commit_gate = handle.commit_gate.lock();
+                        let _channel_commit_gate = handle.channel_commit_gate.lock();
+                        let paused = action == ChannelManagementAction::Pause;
+                        handle.state.lock().set_channel_paused(&channel, paused)?;
+                        if !paused {
+                            handle.signal();
                         }
-                    } else {
-                        let mut fences = broker.inner.fences.lock();
-                        if set_channel_fence(&mut fences, &topic, &channel, until, require_idle) {
-                            fences.store(&broker.inner.fences_path)?;
-                            changed = true;
+                        changed = true;
+                    }
+                    ChannelManagementAction::Empty => {
+                        let handle = broker.topic(&topic)?;
+                        let _commit_gate = handle.commit_gate.lock();
+                        let _channel_commit_gate = handle.channel_commit_gate.lock();
+                        handle.state.lock().empty_channel(&channel)?;
+                        changed = true;
+                    }
+                    ChannelManagementAction::Delete | ChannelManagementAction::Tombstone => {
+                        let until = valid_tombstone(tombstone_until_ms, replayed)?;
+                        let apply_fence = |fences: &mut crate::management::FenceCatalog| -> Result<bool, BrokerError> {
+                            if set_channel_fence(fences, &topic, &channel, until, require_idle) {
+                                fences.store(&broker.inner.fences_path)?;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        };
+                        let delete_from_state = |topic_state: &mut crate::topic::Topic| -> Result<bool, BrokerError> {
+                            if action == ChannelManagementAction::Delete
+                                && topic_state.channel_names().iter().any(|name| name == &channel)
+                            {
+                                topic_state.delete_channel(&channel)?;
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        };
+                        if let Some(mut topic_state) = idle_state.take() {
+                            changed |= apply_fence(&mut broker.inner.fences.lock())?;
+                            changed |= delete_from_state(&mut topic_state)?;
+                        } else if let Ok(handle) = broker.topic(&topic) {
+                            let _commit_gate = handle.commit_gate.lock();
+                            let _channel_commit_gate = handle.channel_commit_gate.lock();
+                            let mut topic_state = handle.state.lock();
+                            changed |= apply_fence(&mut broker.inner.fences.lock())?;
+                            changed |= delete_from_state(&mut topic_state)?;
+                        } else {
+                            changed |= apply_fence(&mut broker.inner.fences.lock())?;
                         }
                     }
                 }
-            }
-            if changed || replayed {
-                broker.bump_registry()?;
-            }
-            let result = ManagementResult {
-                revision: broker.registry_revision(),
-                changed,
-            };
-            rustqueue_storage::crash_failpoint("management_after_action_before_complete");
-            broker.complete_management_operation(&operation_id, result.clone())?;
-            Ok(result)
+                Ok(())
+            })();
+            broker.finalize_management_operation(&operation_id, replayed, changed, action_result)
         })
         .await
     }
@@ -426,17 +404,86 @@ impl Broker {
         if !self.management_fences_ready() {
             return Err(BrokerError::ManagementUnavailable);
         }
-        if self.inner.management_ops.lock().blocks_topic(topic) {
+        if self.inner.pending_management_ops.load(Ordering::Acquire) > 0
+            && self.inner.management_ops.lock().blocks_topic(topic)
+        {
             return Err(BrokerError::ManagementUnavailable);
         }
-        let fences = self.inner.fences.lock();
-        if fences.topic_blocked(topic, now_ms()) {
-            return Err(BrokerError::TopicTombstoned);
-        }
-        if channel.is_some_and(|channel| fences.channel_blocked(topic, channel, now_ms())) {
-            return Err(BrokerError::ChannelTombstoned);
+        if self.inner.active_fences.load(Ordering::Acquire) {
+            let fences = self.inner.fences.lock();
+            let now = now_ms();
+            if fences.topic_blocked(topic, now) {
+                return Err(BrokerError::TopicTombstoned);
+            }
+            if channel.is_some_and(|channel| fences.channel_blocked(topic, channel, now)) {
+                return Err(BrokerError::ChannelTombstoned);
+            }
         }
         Ok(())
+    }
+
+    fn lookup_pending_operation(
+        &self,
+        operation_id: &str,
+        fingerprint: &str,
+        topic: &str,
+    ) -> Result<PendingLookup, BrokerError> {
+        let operations = self.inner.management_ops.lock();
+        match operations
+            .lookup(operation_id, fingerprint)
+            .map_err(operation_catalog_error)?
+        {
+            OperationLookup::Completed(result) => Ok(PendingLookup::Completed(result)),
+            OperationLookup::Pending => Ok(PendingLookup::Pending(operation_id.to_owned())),
+            OperationLookup::New => Ok(match operations.pending_id(topic, fingerprint) {
+                Some(id) => PendingLookup::Pending(id),
+                None => PendingLookup::New,
+            }),
+        }
+    }
+
+    fn prepare_or_resume_operation(
+        &self,
+        pending: Option<String>,
+        operation_id: &str,
+        fingerprint: &str,
+        topic: &str,
+        expected_revision: u64,
+    ) -> Result<PreparedOperation, BrokerError> {
+        match pending {
+            Some(id) => Ok(PreparedOperation::Pending(id)),
+            None => self.prepare_management_operation(
+                operation_id,
+                fingerprint,
+                topic,
+                expected_revision,
+            ),
+        }
+    }
+
+    fn finalize_management_operation(
+        &self,
+        operation_id: &str,
+        replayed: bool,
+        changed: bool,
+        action_result: Result<(), BrokerError>,
+    ) -> Result<ManagementResult, BrokerError> {
+        if let Err(error) = action_result {
+            if !replayed && is_abortable_management_error(&error) {
+                self.abort_management_operation(operation_id)?;
+            }
+            return Err(error);
+        }
+        if changed || replayed {
+            self.bump_registry()?;
+        }
+        let result = ManagementResult {
+            revision: self.registry_revision(),
+            changed,
+        };
+        rustqueue_storage::crash_failpoint("management_after_action_before_complete");
+        self.complete_management_operation(operation_id, result.clone())?;
+        Ok(result)
     }
 
     fn check_revision(&self, expected: u64) -> Result<(), BrokerError> {
@@ -478,6 +525,9 @@ impl Broker {
                         topic.to_owned(),
                     )
                     .map_err(operation_catalog_error)?;
+                self.inner
+                    .pending_management_ops
+                    .store(operations.pending_count(), Ordering::Release);
                 Ok(PreparedOperation::New(operation_id.to_owned()))
             }
         }
@@ -488,13 +538,44 @@ impl Broker {
         operation_id: &str,
         result: ManagementResult,
     ) -> Result<(), BrokerError> {
-        self.inner.management_ops.lock().complete(
-            &self.inner.management_ops_path,
-            operation_id,
-            result,
-        )?;
+        let mut operations = self.inner.management_ops.lock();
+        operations.complete(&self.inner.management_ops_path, operation_id, result)?;
+        self.inner
+            .pending_management_ops
+            .store(operations.pending_count(), Ordering::Release);
         Ok(())
     }
+
+    fn abort_management_operation(&self, operation_id: &str) -> Result<(), BrokerError> {
+        let mut operations = self.inner.management_ops.lock();
+        operations.abort(&self.inner.management_ops_path, operation_id)?;
+        self.inner
+            .pending_management_ops
+            .store(operations.pending_count(), Ordering::Release);
+        Ok(())
+    }
+}
+
+fn is_abortable_management_error(error: &BrokerError) -> bool {
+    matches!(
+        error,
+        BrokerError::TopicLimit
+            | BrokerError::TopicRetiring
+            | BrokerError::ChannelLimit
+            | BrokerError::TopicNotFound
+            | BrokerError::ChannelNotFound
+            | BrokerError::TopicTombstoned
+            | BrokerError::ChannelTombstoned
+            | BrokerError::ChannelNotIdle { .. }
+            | BrokerError::InvalidTopicPolicy(_)
+            | BrokerError::InvalidTombstone
+    )
+}
+
+enum PendingLookup {
+    Completed(ManagementResult),
+    Pending(String),
+    New,
 }
 
 enum PreparedOperation {

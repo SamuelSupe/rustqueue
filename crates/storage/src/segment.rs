@@ -15,6 +15,7 @@ use crate::{crash_failpoint, Record, RecordHeader, BASE_STORAGE_FEATURE_LEVEL, H
 use append::write_parts;
 use files::{
     read_record, scan_segment, segment_base_index, segment_path, segment_paths, visit_record,
+    visit_segment_records,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -175,14 +176,25 @@ impl SegmentLog {
                         });
                     }
                 }
-                let expected_last = first.saturating_add(count as u64).saturating_sub(1);
+                let Some(expected_last) = first.checked_add((count as u64).saturating_sub(1))
+                else {
+                    return Err(StorageError::Corrupt {
+                        path: path.clone(),
+                        offset: 0,
+                        reason: "segment index range overflow".into(),
+                    });
+                };
                 if last != expected_last {
                     return Err(StorageError::NonContiguous {
                         expected: expected_last,
                         actual: last,
                     });
                 }
-                expected = Some(last.saturating_add(1));
+                expected = Some(last.checked_add(1).ok_or_else(|| StorageError::Corrupt {
+                    path: path.clone(),
+                    offset: 0,
+                    reason: "segment index space exhausted".into(),
+                })?);
                 recovery.last_index = last;
             }
             recovery.records = recovery.records.saturating_add(count);
@@ -236,7 +248,7 @@ impl SegmentLog {
 
     pub fn next_index(&self) -> u64 {
         self.last_index()
-            .map_or(self.start_index, |index| index + 1)
+            .map_or(self.start_index, |index| index.saturating_add(1))
     }
 
     /// Returns the current on-disk footprint using the checksums maintained by
@@ -280,6 +292,19 @@ impl SegmentLog {
         payload: &[&[u8]],
         durable: bool,
     ) -> Result<RecordLocation, StorageError> {
+        let payload_crc = payload
+            .iter()
+            .fold(0u32, |crc, part| crc32c::crc32c_append(crc, part));
+        self.append_parts_with_crc(record, payload, payload_crc, durable)
+    }
+
+    pub fn append_parts_with_crc(
+        &mut self,
+        record: RecordHeader,
+        payload: &[&[u8]],
+        payload_crc: u32,
+        durable: bool,
+    ) -> Result<RecordLocation, StorageError> {
         self.ensure_available()?;
         let payload_len = payload
             .iter()
@@ -305,6 +330,12 @@ impl SegmentLog {
         {
             self.start_index = record.index;
         }
+        if self.last_index() == Some(u64::MAX) {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segment log index space exhausted",
+            )));
+        }
         let expected = self.next_index();
         if record.index != expected {
             return Err(StorageError::NonContiguous {
@@ -312,28 +343,36 @@ impl SegmentLog {
                 actual: record.index,
             });
         }
-        let header = record.encode(payload)?;
-        let encoded_len = payload.iter().try_fold(HEADER_LEN as u64, |total, part| {
-            total.checked_add(part.len() as u64)
-        });
-        let Some(encoded_len) = encoded_len else {
+        let header = record.encode_with_payload_crc(payload_len, payload_crc)?;
+        let Some(encoded_len) = (HEADER_LEN as u64).checked_add(payload_len as u64) else {
             return Err(StorageError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "record length overflow",
             )));
         };
-        let result = self.append_parts(&record, &header, payload, encoded_len, durable);
+        let result = self.append_parts(
+            &record,
+            &header,
+            payload,
+            payload_len,
+            payload_crc,
+            encoded_len,
+            durable,
+        );
         if result.is_err() {
             self.isolate();
         }
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn append_parts(
         &mut self,
         record: &RecordHeader,
         header: &[u8; HEADER_LEN],
         payload: &[&[u8]],
+        payload_len: usize,
+        payload_crc: u32,
         encoded_len: u64,
         durable: bool,
     ) -> Result<RecordLocation, StorageError> {
@@ -352,10 +391,11 @@ impl SegmentLog {
             .entry(self.current_path.clone())
             .or_insert((offset, 0));
         checksum.0 = self.current_len;
-        checksum.1 = crc32c::crc32c_append(checksum.1, header);
-        for part in payload {
-            checksum.1 = crc32c::crc32c_append(checksum.1, part);
-        }
+        checksum.1 = crc32c::crc32c_combine(
+            crc32c::crc32c_append(checksum.1, header),
+            payload_crc,
+            payload_len,
+        );
         let location = RecordLocation {
             index: record.index,
             segment: Arc::clone(&self.current_segment),
@@ -410,6 +450,15 @@ impl SegmentLog {
         self.observe_read(visit_record(location, visitor))
     }
 
+    pub fn visit_segment_records<T>(
+        &self,
+        path: &Path,
+        visitor: impl FnMut(&RecordLocation, RecordHeader, usize, &mut dyn io::Read) -> io::Result<T>,
+    ) -> Result<Vec<T>, StorageError> {
+        let locations = self.locations_for_segment(path)?;
+        self.observe_read(visit_segment_records(path, &locations, visitor))
+    }
+
     pub fn read_all(&self) -> Result<Vec<Record>, StorageError> {
         self.all_locations()?
             .iter()
@@ -428,13 +477,11 @@ impl SegmentLog {
     }
 
     pub fn location(&self, index: u64) -> Result<Option<RecordLocation>, StorageError> {
-        if let Some(location) = self
+        if let Ok(pos) = self
             .resident_records
-            .iter()
-            .find(|location| location.index == index)
-            .cloned()
+            .binary_search_by_key(&index, |location| location.index)
         {
-            return Ok(Some(location));
+            return Ok(Some(self.resident_records[pos].clone()));
         }
         let Some((path, summary)) = self
             .sealed_indexes
@@ -514,13 +561,23 @@ impl SegmentLog {
             ))
         })?;
         let locations = self.locations_for_segment(path)?;
-        recovery_index::store(path, segment_len, segment_crc32c, &locations, &metadata)?;
-        let summary = recovery_index::load_summary(path)?.ok_or_else(|| {
-            StorageError::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "persisted recovery index disappeared",
-            ))
-        })?;
+        let result = (|| {
+            recovery_index::store(path, segment_len, segment_crc32c, &locations, &metadata)?;
+            let summary = recovery_index::load_summary(path)?.ok_or_else(|| {
+                StorageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "persisted recovery index disappeared",
+                ))
+            })?;
+            Ok(summary)
+        })();
+        let summary = match result {
+            Ok(summary) => summary,
+            Err(error) => {
+                self.isolate();
+                return Err(error);
+            }
+        };
         self.sealed_indexes.insert(path.to_path_buf(), summary);
         self.resident_records
             .retain(|location| location.segment.as_ref() != path);

@@ -18,13 +18,21 @@ mod uring;
 
 type ReadFailure = (io::ErrorKind, String);
 type ReadResult = Result<Vec<Arc<[u8]>>, ReadFailure>;
-type ReadResponse = (ReadResult, Option<DeliveryHold>);
+type ReadResponse = (ReadResult, Option<DeliveryHold>, PayloadLease);
 
 struct ReadJob {
-    payloads: Vec<PayloadRef>,
-    _lease: PayloadLease,
+    missing_payloads: Option<Vec<PayloadRef>>,
+    lease: PayloadLease,
     hold: Option<DeliveryHold>,
     response: oneshot::Sender<ReadResponse>,
+}
+
+impl ReadJob {
+    fn payloads(&self) -> &[PayloadRef] {
+        self.missing_payloads
+            .as_deref()
+            .unwrap_or(&self.lease.payloads)
+    }
 }
 
 pub(crate) struct PayloadLease {
@@ -137,10 +145,21 @@ impl PayloadReader {
     }
 
     pub fn retain(&self, payloads: Vec<PayloadRef>) -> PayloadLease {
-        {
+        if !payloads.is_empty() {
             let mut active = self.active_paths.lock();
-            for payload in &payloads {
-                *active.entry(payload.path.as_ref().clone()).or_default() += 1;
+            let mut i = 0;
+            while i < payloads.len() {
+                let path = &payloads[i].path;
+                let mut count = 1usize;
+                while i + count < payloads.len() && Arc::ptr_eq(&payloads[i + count].path, path) {
+                    count += 1;
+                }
+                if let Some(entry) = active.get_mut(path.as_ref()) {
+                    *entry += count;
+                } else {
+                    active.insert(path.as_ref().clone(), count);
+                }
+                i += count;
             }
         }
         PayloadLease {
@@ -168,29 +187,42 @@ impl PayloadReader {
         hold: Option<DeliveryHold>,
     ) -> io::Result<(Vec<Arc<[u8]>>, Option<DeliveryHold>)> {
         let _timer = self.latency.timer();
-        let payloads = lease.payloads.clone();
-        let mut output = vec![None; payloads.len()];
-        let mut missing = Vec::new();
-        {
+        let total = lease.payloads.len();
+        let mut output: Vec<Option<Arc<[u8]>>> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
+        let all_missing = {
             let cache = self.cache.lock();
-            for (index, payload) in payloads.iter().enumerate() {
-                if let Some(body) = cache.values.get(payload).cloned() {
-                    output[index] = Some(body);
-                } else {
-                    missing.push(index);
+            if cache.values.is_empty() {
+                true
+            } else {
+                output.resize(total, None);
+                for (index, payload) in lease.payloads.iter().enumerate() {
+                    if let Some(body) = cache.values.get(payload).cloned() {
+                        output[index] = Some(body);
+                    } else {
+                        missing.push(index);
+                    }
                 }
+                missing.len() == total
             }
-        }
-        if missing.is_empty() {
+        };
+        if !all_missing && missing.is_empty() {
             return Ok((output.into_iter().flatten().collect(), hold));
         }
+        let missing_payloads = if all_missing {
+            None
+        } else {
+            Some(
+                missing
+                    .iter()
+                    .map(|index| lease.payloads[*index].clone())
+                    .collect(),
+            )
+        };
         let (sender, receiver) = oneshot::channel();
         let job = ReadJob {
-            payloads: missing
-                .iter()
-                .map(|index| payloads[*index].clone())
-                .collect(),
-            _lease: lease,
+            missing_payloads,
+            lease,
             hold,
             response: sender,
         };
@@ -209,18 +241,28 @@ impl PayloadReader {
                 ));
             }
         }
-        let (bodies, hold) = receiver
+        let (bodies, hold, lease) = receiver
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "payload reader stopped"))?;
         let bodies = bodies.map_err(|(kind, message)| io::Error::new(kind, message))?;
-        let mut cache = self.cache.lock();
-        for ((index, payload), body) in missing
-            .into_iter()
-            .map(|index| (index, &payloads[index]))
-            .zip(bodies)
+        if all_missing {
+            let mut cache = self.cache.lock();
+            if cache.max_bytes > PayloadCache::entry_bytes(0) {
+                for (payload, body) in lease.payloads.iter().zip(&bodies) {
+                    cache.insert(payload, Arc::clone(body));
+                }
+            }
+            return Ok((bodies, hold));
+        }
         {
-            cache.insert(payload, Arc::clone(&body));
-            output[index] = Some(body);
+            let mut cache = self.cache.lock();
+            let cacheable = cache.max_bytes > PayloadCache::entry_bytes(0);
+            for (index, body) in missing.into_iter().zip(bodies) {
+                if cacheable {
+                    cache.insert(&lease.payloads[index], Arc::clone(&body));
+                }
+                output[index] = Some(body);
+            }
         }
         Ok((
             output
@@ -327,43 +369,56 @@ fn worker(
     files: Arc<Mutex<FileCache>>,
     storage_healthy: Arc<AtomicBool>,
 ) {
+    let mut scratch = Vec::new();
     loop {
         let job = receiver.lock().recv();
         let Ok(job) = job else { return };
-        let result = read_payloads(&files, &job.payloads);
+        let result = read_payloads(&files, job.payloads(), &mut scratch);
         complete_job(job, result, &storage_healthy);
     }
 }
 
-fn complete_job(job: ReadJob, result: io::Result<Vec<Vec<u8>>>, storage_healthy: &AtomicBool) {
+fn complete_job(job: ReadJob, result: io::Result<Vec<Arc<[u8]>>>, storage_healthy: &AtomicBool) {
     if result.is_err() {
         storage_healthy.store(false, Ordering::Release);
     }
     if job.response.is_closed() {
         return;
     }
-    // Vec-to-Arc conversion copies the body. Keep it on the read worker,
-    // outside the shared cache lock and the async network executor.
-    let result = result
-        .map(|bodies| bodies.into_iter().map(Arc::from).collect())
-        .map_err(|error| (error.kind(), error.to_string()));
-    drop(job._lease);
-    let _ = job.response.send((result, job.hold));
+    let result = result.map_err(|error| (error.kind(), error.to_string()));
+    let _ = job.response.send((result, job.hold, job.lease));
 }
 
-fn read_payloads(files: &Mutex<FileCache>, payloads: &[PayloadRef]) -> io::Result<Vec<Vec<u8>>> {
-    let mut groups = HashMap::<Arc<PathBuf>, Vec<usize>>::new();
-    for (index, payload) in payloads.iter().enumerate() {
-        groups
-            .entry(Arc::clone(&payload.path))
-            .or_default()
-            .push(index);
+fn read_payloads(
+    files: &Mutex<FileCache>,
+    payloads: &[PayloadRef],
+    scratch: &mut Vec<u8>,
+) -> io::Result<Vec<Arc<[u8]>>> {
+    if payloads.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut output: Vec<Option<Vec<u8>>> = (0..payloads.len()).map(|_| None).collect();
-    for (path, mut indices) in groups {
-        indices.sort_by_key(|index| payloads[*index].offset);
-        let file = cached_file(files, &path)?;
-        read_file_group(&file, payloads, &indices, &mut output)?;
+    let mut output: Vec<Option<Arc<[u8]>>> = vec![None; payloads.len()];
+    let first_path = &payloads[0].path;
+    if payloads.iter().all(|p| Arc::ptr_eq(&p.path, first_path)) {
+        let mut indices: Vec<usize> = (0..payloads.len()).collect();
+        if !payloads.windows(2).all(|w| w[0].offset <= w[1].offset) {
+            indices.sort_by_key(|index| payloads[*index].offset);
+        }
+        let file = cached_file(files, first_path)?;
+        read_file_group(&file, payloads, &indices, &mut output, scratch)?;
+    } else {
+        let mut groups = HashMap::<Arc<PathBuf>, Vec<usize>>::new();
+        for (index, payload) in payloads.iter().enumerate() {
+            groups
+                .entry(Arc::clone(&payload.path))
+                .or_default()
+                .push(index);
+        }
+        for (path, mut indices) in groups {
+            indices.sort_by_key(|index| payloads[*index].offset);
+            let file = cached_file(files, &path)?;
+            read_file_group(&file, payloads, &indices, &mut output, scratch)?;
+        }
     }
     output
         .into_iter()
@@ -376,12 +431,22 @@ fn read_file_group(
     file: &File,
     payloads: &[PayloadRef],
     indices: &[usize],
-    output: &mut [Option<Vec<u8>>],
+    output: &mut [Option<Arc<[u8]>>],
+    scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     for range in read_ranges(payloads, indices)? {
-        let mut bytes = vec![0; range.len];
-        file.read_exact_at(&mut bytes, range.offset)?;
-        collect_payloads(&range, bytes, payloads, output)?;
+        if range.indices.len() > 1 && range.len <= MAX_COALESCED_READ as usize {
+            if scratch.len() < range.len {
+                scratch.resize(range.len, 0);
+            }
+            let buf = &mut scratch[..range.len];
+            file.read_exact_at(buf, range.offset)?;
+            collect_payloads_slice(&range, buf, payloads, output)?;
+        } else {
+            let mut bytes = vec![0; range.len];
+            file.read_exact_at(&mut bytes, range.offset)?;
+            collect_payloads(&range, bytes, payloads, output)?;
+        }
     }
     Ok(())
 }
@@ -423,28 +488,36 @@ fn read_ranges(payloads: &[PayloadRef], indices: &[usize]) -> io::Result<Vec<Rea
 }
 
 #[cfg(unix)]
+fn collect_payloads_slice(
+    range: &ReadRange,
+    bytes: &[u8],
+    payloads: &[PayloadRef],
+    output: &mut [Option<Arc<[u8]>>],
+) -> io::Result<()> {
+    for index in &range.indices {
+        let payload = &payloads[*index];
+        let from = usize::try_from(payload.offset - range.offset).map_err(io::Error::other)?;
+        let slice = &bytes[from..from + payload.len as usize];
+        verify_payload(payload, slice)?;
+        output[*index] = Some(Arc::from(slice));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn collect_payloads(
     range: &ReadRange,
     bytes: Vec<u8>,
     payloads: &[PayloadRef],
-    output: &mut [Option<Vec<u8>>],
+    output: &mut [Option<Arc<[u8]>>],
 ) -> io::Result<()> {
-    if range.len > MAX_COALESCED_READ as usize && range.indices.len() == 1 {
+    if range.indices.len() == 1 {
         let index = range.indices[0];
-        // Oversized bodies cannot share a coalesced range. Transfer their
-        // verified buffer to avoid temporarily doubling a large allocation.
         verify_payload(&payloads[index], &bytes)?;
-        output[index] = Some(bytes);
+        output[index] = Some(Arc::from(bytes));
         return Ok(());
     }
-    for index in &range.indices {
-        let payload = &payloads[*index];
-        let from = usize::try_from(payload.offset - range.offset).map_err(io::Error::other)?;
-        let body = bytes[from..from + payload.len as usize].to_vec();
-        verify_payload(payload, &body)?;
-        output[*index] = Some(body);
-    }
-    Ok(())
+    collect_payloads_slice(range, &bytes, payloads, output)
 }
 
 #[cfg(not(unix))]
@@ -452,10 +525,11 @@ fn read_file_group(
     file: &File,
     payloads: &[PayloadRef],
     indices: &[usize],
-    output: &mut [Option<Vec<u8>>],
+    output: &mut [Option<Arc<[u8]>>],
+    _scratch: &mut Vec<u8>,
 ) -> io::Result<()> {
     for index in indices {
-        output[*index] = Some(payloads[*index].read_verified_from(file)?);
+        output[*index] = Some(Arc::from(payloads[*index].read_verified_from(file)?));
     }
     Ok(())
 }
@@ -498,22 +572,28 @@ fn cached_file(files: &Mutex<FileCache>, path: &Path) -> io::Result<Arc<File>> {
     Ok(opened)
 }
 
-fn release_path(active_paths: &Mutex<HashMap<std::path::PathBuf, usize>>, path: &std::path::Path) {
-    let mut active = active_paths.lock();
-    if let Some(count) = active.get_mut(path) {
-        *count -= 1;
-        if *count == 0 {
-            active.remove(path);
-        }
-    }
-}
-
 fn release_paths(
     active_paths: &Mutex<HashMap<std::path::PathBuf, usize>>,
     payloads: &[PayloadRef],
 ) {
-    for payload in payloads {
-        release_path(active_paths, payload.path.as_ref());
+    if payloads.is_empty() {
+        return;
+    }
+    let mut active = active_paths.lock();
+    let mut i = 0;
+    while i < payloads.len() {
+        let path = &payloads[i].path;
+        let mut count = 1usize;
+        while i + count < payloads.len() && Arc::ptr_eq(&payloads[i + count].path, path) {
+            count += 1;
+        }
+        if let Some(entry) = active.get_mut(path.as_ref()) {
+            *entry = entry.saturating_sub(count);
+            if *entry == 0 {
+                active.remove(path.as_ref());
+            }
+        }
+        i += count;
     }
 }
 

@@ -16,7 +16,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.11.1"
+version = "0.11.2"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.88"
@@ -36,6 +36,7 @@ hex = "0.4.3"
 libc = "0.2.186"
 hdrhistogram = "7.5.4"
 parking_lot = "0.12.3"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rand = "0.8.5"
 regex-automata = "0.4.16"
 reqwest = { version = "0.12.12", default-features = false, features = ["http2", "json", "rustls-tls"] }

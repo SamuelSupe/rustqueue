@@ -238,13 +238,7 @@ impl ClientRuntime {
     }
 }
 
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
-}
+use rustqueue_telemetry::unix_seconds;
 
 #[cfg(test)]
 mod tests {

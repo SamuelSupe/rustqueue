@@ -5,5 +5,13 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+http = ["dep:anyhow", "dep:bytes", "dep:reqwest", "dep:serde_json"]
+
 [dependencies]
+anyhow = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }

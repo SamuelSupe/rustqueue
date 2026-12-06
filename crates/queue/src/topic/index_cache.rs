@@ -38,10 +38,12 @@ impl PageRequest {
     }
 }
 
+type ReadJobResponse = (Result<Vec<MessageMeta>, BrokerError>, Box<dyn Send>);
+
 struct ReadJob {
     request: PageRequest,
-    response: oneshot::Sender<Result<Vec<MessageMeta>, BrokerError>>,
-    _guard: Box<dyn Send>,
+    response: oneshot::Sender<ReadJobResponse>,
+    guard: Box<dyn Send>,
 }
 
 struct CacheState {
@@ -120,7 +122,7 @@ impl MessageIndexCache {
         match self.sender.try_send(ReadJob {
             request: request.clone(),
             response: sender,
-            _guard: Box::new(guard),
+            guard: Box::new(guard),
         }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
@@ -136,12 +138,13 @@ impl MessageIndexCache {
                 )))
             }
         }
-        let page = receiver.await.map_err(|_| {
+        let (page, _guard) = receiver.await.map_err(|_| {
             BrokerError::Io(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "message index reader stopped",
             ))
-        })??;
+        })?;
+        let page = page?;
         Ok(self.insert(request.key, page))
     }
 
@@ -173,12 +176,17 @@ impl MessageIndexCache {
             .filter(|key| key.segment == segment)
             .cloned()
             .collect();
+        let mut freed = false;
         for key in keys {
             if let Some(page) = state.pages.remove(&key) {
                 state.bytes = state.bytes.saturating_sub(page_bytes(&page));
+                freed = true;
             }
         }
         state.order.retain(|key| key.segment != segment);
+        if freed {
+            mark_changed(&mut state, &self.changed);
+        }
     }
 
     pub(crate) fn try_reserve(self: &Arc<Self>, messages: usize) -> Option<MetadataReservation> {
@@ -353,7 +361,7 @@ fn index_worker(receiver: Arc<Mutex<Receiver<ReadJob>>>, storage_healthy: Arc<At
         }) {
             storage_healthy.store(false, Ordering::Release);
         }
-        let _ = job.response.send(result);
+        let _ = job.response.send((result, job.guard));
     }
 }
 

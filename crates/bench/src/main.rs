@@ -94,6 +94,113 @@ struct Report {
     latency_us_max: u64,
 }
 
+struct PhaseRun {
+    channel: Option<String>,
+    published: u64,
+    publish_elapsed: Duration,
+    drain_elapsed: Duration,
+    receive_elapsed: Option<Duration>,
+    delivery: DeliverySnapshot,
+    delivery_complete: bool,
+    histogram: Arc<Mutex<Histogram<u64>>>,
+}
+
+async fn run_phase(
+    args: &Args,
+    topic: &str,
+    label: &str,
+    channel_label: &str,
+    total_messages: Option<u64>,
+    duration: Option<Duration>,
+) -> anyhow::Result<PhaseRun> {
+    let delivery_progress = (args.consumers > 0).then(|| Arc::new(ConsumerProgress::default()));
+    let channel = delivery_progress
+        .as_ref()
+        .map(|_| benchmark_name(channel_label));
+    let mut consumer_group = match (&delivery_progress, &channel) {
+        (Some(progress), Some(channel)) => Some(
+            start_consumers(
+                &args.address,
+                topic,
+                channel,
+                args.consumers,
+                Arc::clone(progress),
+            )
+            .await?,
+        ),
+        _ => None,
+    };
+    let histogram = Arc::new(Mutex::new(Histogram::<u64>::new_with_max(60_000_000, 3)?));
+    let start = Instant::now();
+    let publish_result = if let Some(group) = consumer_group.as_mut() {
+        tokio::select! {
+            result = run_workers(args, topic, total_messages, duration, Arc::clone(&histogram)) => result,
+            failure = group.failure() => Err(anyhow::anyhow!("{label} consumer failed: {failure}")),
+        }
+    } else {
+        run_workers(
+            args,
+            topic,
+            total_messages,
+            duration,
+            Arc::clone(&histogram),
+        )
+        .await
+    };
+    let publish_elapsed = start.elapsed();
+    let published = match publish_result {
+        Ok(messages) => messages,
+        Err(error) => {
+            if let Some(group) = consumer_group.take() {
+                let _ = group.stop().await;
+            }
+            return Err(error);
+        }
+    };
+    if label == "benchmark" && published == 0 {
+        if let Some(group) = consumer_group.take() {
+            let _ = group.stop().await;
+        }
+        anyhow::bail!("benchmark published no messages during the measurement window");
+    }
+    let drain_start = Instant::now();
+    let delivery_result = match (&delivery_progress, consumer_group.as_mut()) {
+        (Some(progress), Some(group)) => tokio::select! {
+            waited = progress.wait_for(published, Duration::from_secs(args.drain_timeout_seconds)) => {
+                Ok((waited.snapshot, waited.complete))
+            }
+            failure = group.failure() => Err(anyhow::anyhow!("{label} consumer failed: {failure}")),
+        },
+        _ => Ok((DeliverySnapshot::default(), false)),
+    };
+    let (delivery, delivery_complete) = match delivery_result {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            if let Some(group) = consumer_group.take() {
+                let _ = group.stop().await;
+            }
+            return Err(error);
+        }
+    };
+    let receive_elapsed = delivery_progress.as_ref().map(|_| start.elapsed());
+    let drain_elapsed = delivery_progress
+        .as_ref()
+        .map_or(Duration::ZERO, |_| drain_start.elapsed());
+    if let Some(group) = consumer_group.take() {
+        group.stop().await?;
+    }
+    Ok(PhaseRun {
+        channel,
+        published,
+        publish_elapsed,
+        drain_elapsed,
+        receive_elapsed,
+        delivery,
+        delivery_complete,
+        histogram,
+    })
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -117,176 +224,49 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.warmup_seconds > 0 {
         let warmup_topic = isolated_topic(&args.topic, "warmup");
-        let warmup_progress = (args.consumers > 0).then(|| Arc::new(ConsumerProgress::default()));
-        let mut warmup_group = match &warmup_progress {
-            None => None,
-            Some(progress) => {
-                let channel = benchmark_name("warmup-channel");
-                Some(
-                    start_consumers(
-                        &args.address,
-                        &warmup_topic,
-                        &channel,
-                        args.consumers,
-                        Arc::clone(progress),
-                    )
-                    .await?,
-                )
-            }
-        };
-        let warmup = Arc::new(Mutex::new(Histogram::<u64>::new_with_max(60_000_000, 3)?));
-        let warmup_result = if let Some(group) = warmup_group.as_mut() {
-            tokio::select! {
-                result = run_workers(
-                    &args,
-                    &warmup_topic,
-                    None,
-                    Some(Duration::from_secs(args.warmup_seconds)),
-                    warmup,
-                ) => result,
-                failure = group.failure() => {
-                    Err(anyhow::anyhow!("warmup consumer failed: {failure}"))
-                }
-            }
-        } else {
-            run_workers(
-                &args,
-                &warmup_topic,
-                None,
-                Some(Duration::from_secs(args.warmup_seconds)),
-                warmup,
-            )
-            .await
-        };
-        if let Some(group) = warmup_group.take() {
-            let published = match warmup_result {
-                Ok(published) => published,
-                Err(error) => {
-                    let _ = group.stop().await;
-                    return Err(error);
-                }
-            };
-            let progress = warmup_progress
-                .as_ref()
-                .expect("warmup consumers have delivery progress");
-            let delivery = progress
-                .wait_for(published, Duration::from_secs(args.drain_timeout_seconds))
-                .await;
-            let stop_result = group.stop().await;
-            require_complete_delivery(
-                true,
-                delivery.complete,
-                delivery.snapshot.unique,
-                delivery.snapshot.duplicates(),
-                published,
-            )?;
-            stop_result?;
-        } else {
-            warmup_result?;
-        }
+        let warmup = run_phase(
+            &args,
+            &warmup_topic,
+            "warmup",
+            "warmup-channel",
+            None,
+            Some(Duration::from_secs(args.warmup_seconds)),
+        )
+        .await?;
+        require_complete_delivery(
+            warmup.channel.is_some(),
+            warmup.delivery_complete,
+            warmup.delivery.unique,
+            warmup.delivery.duplicates(),
+            warmup.published,
+        )?;
     }
 
-    let delivery_progress = (args.consumers > 0).then(|| Arc::new(ConsumerProgress::default()));
     let measured_topic = if args.reuse_topic {
         args.topic.clone()
     } else {
         isolated_topic(&args.topic, "run")
     };
-    let channel = delivery_progress
-        .as_ref()
-        .map(|_| benchmark_name("measured"));
-    let mut consumer_group = match (&delivery_progress, &channel) {
-        (Some(progress), Some(channel)) => Some(
-            start_consumers(
-                &args.address,
-                &measured_topic,
-                channel,
-                args.consumers,
-                Arc::clone(progress),
-            )
-            .await?,
-        ),
-        _ => None,
-    };
-    let histogram = Arc::new(Mutex::new(Histogram::<u64>::new_with_max(60_000_000, 3)?));
-    let start = Instant::now();
-    let measured_result = if let Some(group) = consumer_group.as_mut() {
-        tokio::select! {
-            result = run_workers(
-                &args,
-                &measured_topic,
-                args.duration_seconds.is_none().then_some(args.messages),
-                args.duration_seconds.map(Duration::from_secs),
-                Arc::clone(&histogram),
-            ) => result,
-            failure = group.failure() => {
-                Err(anyhow::anyhow!("benchmark consumer failed: {failure}"))
-            }
-        }
-    } else {
-        run_workers(
-            &args,
-            &measured_topic,
-            args.duration_seconds.is_none().then_some(args.messages),
-            args.duration_seconds.map(Duration::from_secs),
-            Arc::clone(&histogram),
-        )
-        .await
-    };
-    let publish_elapsed = start.elapsed();
-    let measured_messages = match measured_result {
-        Ok(messages) => messages,
-        Err(error) => {
-            if let Some(group) = consumer_group.take() {
-                let _ = group.stop().await;
-            }
-            return Err(error);
-        }
-    };
-    if measured_messages == 0 {
-        if let Some(group) = consumer_group.take() {
-            let _ = group.stop().await;
-        }
-        anyhow::bail!("benchmark published no messages during the measurement window");
-    }
-
-    let drain_start = Instant::now();
-    let delivery_result = match (&delivery_progress, consumer_group.as_mut()) {
-        (Some(progress), Some(group)) => {
-            tokio::select! {
-                waited = progress.wait_for(
-                    measured_messages,
-                    Duration::from_secs(args.drain_timeout_seconds),
-                ) => Ok((waited.snapshot, waited.complete)),
-                failure = group.failure() => {
-                    Err(anyhow::anyhow!("benchmark consumer failed: {failure}"))
-                }
-            }
-        }
-        _ => Ok((DeliverySnapshot::default(), false)),
-    };
-    let (delivery, delivery_complete) = match delivery_result {
-        Ok(delivery) => delivery,
-        Err(error) => {
-            if let Some(group) = consumer_group.take() {
-                let _ = group.stop().await;
-            }
-            return Err(error);
-        }
-    };
-    let receive_elapsed = delivery_progress.as_ref().map(|_| start.elapsed());
-    let drain_elapsed = delivery_progress
-        .as_ref()
-        .map_or(Duration::ZERO, |_| drain_start.elapsed());
-    if let Some(group) = consumer_group.take() {
-        group.stop().await?;
-    }
-
-    let histogram = histogram.lock().await;
-    let publish_seconds = publish_elapsed.as_secs_f64();
+    let run = run_phase(
+        &args,
+        &measured_topic,
+        "benchmark",
+        "measured",
+        args.duration_seconds.is_none().then_some(args.messages),
+        args.duration_seconds.map(Duration::from_secs),
+    )
+    .await?;
+    let histogram = run.histogram.lock().await;
+    let measured_messages = run.published;
+    let delivery = run.delivery;
+    let delivery_complete = run.delivery_complete;
+    let channel = run.channel;
+    let delivery_verified = channel.is_some();
+    let publish_seconds = run.publish_elapsed.as_secs_f64();
+    let drain_elapsed = run.drain_elapsed;
     let received_unique = delivery.unique;
     let missing_messages = measured_messages.saturating_sub(received_unique);
-    let receive_seconds = receive_elapsed.map(|elapsed| elapsed.as_secs_f64());
+    let receive_seconds = run.receive_elapsed.map(|elapsed| elapsed.as_secs_f64());
     let report = Report {
         address: args.address,
         requested_topic: args.topic,
@@ -297,9 +277,9 @@ async fn main() -> anyhow::Result<()> {
         received_total_messages: delivery.total,
         duplicate_messages: delivery.duplicates(),
         missing_messages,
-        delivery_verified: delivery_progress.is_some(),
+        delivery_verified,
         delivery_complete,
-        drain_timed_out: delivery_progress.is_some() && !delivery_complete,
+        drain_timed_out: delivery_verified && !delivery_complete,
         message_bytes: args.message_bytes,
         producers: args.producers,
         consumers: args.consumers,

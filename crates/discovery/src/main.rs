@@ -62,20 +62,7 @@ async fn main() -> anyhow::Result<()> {
     if cli.endpoint_slice_timeout_ms == 0 {
         anyhow::bail!("EndpointSlice timeout must be greater than zero");
     }
-    if cli.websocket_allowed_origins.iter().any(|origin| {
-        let authority = origin
-            .strip_prefix("http://")
-            .or_else(|| origin.strip_prefix("https://"));
-        origin == "*"
-            || authority.is_none_or(|authority| {
-                authority.is_empty()
-                    || authority.contains('/')
-                    || authority.contains('?')
-                    || authority.contains('#')
-                    || authority.contains(',')
-                    || authority.trim() != authority
-            })
-    }) {
+    if rustqueue_telemetry::has_invalid_allowed_origin(&cli.websocket_allowed_origins) {
         anyhow::bail!(
             "WebSocket allowed origins must be exact HTTP origins without paths or wildcards"
         );

@@ -27,6 +27,8 @@ pub(super) async fn deliver_one(
         anyhow::bail!("Topic stopped using TTL_DISCARD");
     };
     if remaining_until(expiration_ns).is_zero() {
+        let _ = state.broker.expire_topic_if_due(topic).await;
+        guard.accept(delivery.id);
         return Ok(false);
     }
     let frame_bytes = FRAME_HEADER_BYTES.saturating_add(delivery.body.len());
@@ -53,6 +55,9 @@ pub(super) async fn deliver_one(
     let send = socket.send(Message::Binary(frame));
     tokio::pin!(send);
     let mut shutdown = state.shutdown.clone();
+    if *shutdown.borrow() {
+        anyhow::bail!("Broker shut down during WebSocket frame write");
+    }
     loop {
         let expiration_ns = state
             .broker

@@ -86,6 +86,24 @@ impl TokenSource {
             state: Arc::new(RwLock::new(TokenState::Ready(Arc::from(token)))),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn unconfigured(scope: &'static str) -> Self {
+        Self {
+            scope,
+            path: None,
+            state: Arc::new(RwLock::new(TokenState::Unconfigured)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unavailable(scope: &'static str) -> Self {
+        Self {
+            scope,
+            path: None,
+            state: Arc::new(RwLock::new(TokenState::Unavailable)),
+        }
+    }
 }
 
 impl TokenSet {

@@ -17,8 +17,8 @@ const COALESCE_DELAY: Duration = Duration::from_millis(1);
 type PublishResult = Result<Vec<u64>, BrokerError>;
 type PublishGuard = Box<dyn Send + 'static>;
 
-pub(super) struct PublishGroups {
-    senders: Mutex<HashMap<String, WorkerEntry>>,
+pub(super) struct TopicWorkerPool<R> {
+    senders: Mutex<HashMap<String, WorkerEntry<R>>>,
     max_workers: usize,
     idle_timeout: Duration,
     next_worker_id: AtomicU64,
@@ -29,10 +29,112 @@ pub(super) struct PublishGroups {
     rejected_workers: AtomicU64,
 }
 
-struct WorkerEntry {
+struct WorkerEntry<R> {
     id: u64,
-    sender: mpsc::Sender<PublishRequest>,
+    sender: mpsc::Sender<R>,
 }
+
+pub(super) struct WorkerPoolSnapshot {
+    pub(super) commits: u64,
+    pub(super) requests: u64,
+    pub(super) max_batch_requests: u64,
+    pub(super) active_workers: u64,
+    pub(super) retired_workers: u64,
+    pub(super) rejected_workers: u64,
+}
+
+impl<R: Send + 'static> TopicWorkerPool<R> {
+    pub(super) fn new(max_workers: usize, idle_timeout: Duration) -> Self {
+        Self {
+            senders: Mutex::new(HashMap::new()),
+            max_workers,
+            idle_timeout,
+            next_worker_id: AtomicU64::new(1),
+            commits: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            max_batch_requests: AtomicU64::new(0),
+            retired_workers: AtomicU64::new(0),
+            rejected_workers: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn sender<F, Fut>(
+        &self,
+        broker: &Broker,
+        topic: &str,
+        capacity: usize,
+        limit_error: BrokerError,
+        spawn: F,
+    ) -> Result<mpsc::Sender<R>, BrokerError>
+    where
+        F: FnOnce(Weak<BrokerInner>, String, u64, Duration, mpsc::Receiver<R>) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut senders = self.senders.lock();
+        if let Some(entry) = senders.get(topic).filter(|entry| !entry.sender.is_closed()) {
+            return Ok(entry.sender.clone());
+        }
+        senders.retain(|_, entry| !entry.sender.is_closed());
+        if senders.len() >= self.max_workers {
+            self.rejected_workers.fetch_add(1, Ordering::Relaxed);
+            return Err(limit_error);
+        }
+        let (sender, receiver) = mpsc::channel(capacity);
+        let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
+        senders.insert(
+            topic.to_owned(),
+            WorkerEntry {
+                id: worker_id,
+                sender: sender.clone(),
+            },
+        );
+        tokio::spawn(spawn(
+            Arc::downgrade(&broker.inner),
+            topic.to_owned(),
+            worker_id,
+            self.idle_timeout,
+            receiver,
+        ));
+        Ok(sender)
+    }
+
+    pub(super) fn retire_idle(&self, topic: &str, worker_id: u64) -> bool {
+        let mut senders = self.senders.lock();
+        let removable = senders
+            .get(topic)
+            .is_some_and(|entry| entry.id == worker_id && entry.sender.strong_count() == 1);
+        if removable {
+            senders.remove(topic);
+            self.retired_workers.fetch_add(1, Ordering::Relaxed);
+        }
+        removable
+    }
+
+    pub(super) fn record(&self, requests: usize) {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        self.requests.fetch_add(requests as u64, Ordering::Relaxed);
+        self.max_batch_requests
+            .fetch_max(requests as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn snapshot(&self) -> WorkerPoolSnapshot {
+        let active_workers = {
+            let mut senders = self.senders.lock();
+            senders.retain(|_, entry| !entry.sender.is_closed());
+            senders.len() as u64
+        };
+        WorkerPoolSnapshot {
+            commits: self.commits.load(Ordering::Relaxed),
+            requests: self.requests.load(Ordering::Relaxed),
+            max_batch_requests: self.max_batch_requests.load(Ordering::Relaxed),
+            active_workers,
+            retired_workers: self.retired_workers.load(Ordering::Relaxed),
+            rejected_workers: self.rejected_workers.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub(super) struct PublishGroups(TopicWorkerPool<PublishRequest>);
 
 struct PublishRequest {
     bodies: Vec<Bytes>,
@@ -51,17 +153,7 @@ struct PendingPublish {
 
 impl PublishGroups {
     pub(super) fn new(max_workers: usize, idle_timeout: Duration) -> Self {
-        Self {
-            senders: Mutex::new(HashMap::new()),
-            max_workers,
-            idle_timeout,
-            next_worker_id: AtomicU64::new(1),
-            commits: AtomicU64::new(0),
-            requests: AtomicU64::new(0),
-            max_batch_requests: AtomicU64::new(0),
-            retired_workers: AtomicU64::new(0),
-            rejected_workers: AtomicU64::new(0),
-        }
+        Self(TopicWorkerPool::new(max_workers, idle_timeout))
     }
 
     fn sender(
@@ -69,66 +161,32 @@ impl PublishGroups {
         broker: &Broker,
         topic: &str,
     ) -> Result<mpsc::Sender<PublishRequest>, BrokerError> {
-        let mut senders = self.senders.lock();
-        if let Some(entry) = senders.get(topic).filter(|entry| !entry.sender.is_closed()) {
-            return Ok(entry.sender.clone());
-        }
-        senders.retain(|_, entry| !entry.sender.is_closed());
-        if senders.len() >= self.max_workers {
-            self.rejected_workers.fetch_add(1, Ordering::Relaxed);
-            return Err(BrokerError::PublishWorkerLimit);
-        }
-        let (sender, receiver) = mpsc::channel(QUEUE_CAPACITY);
-        let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        senders.insert(
-            topic.to_owned(),
-            WorkerEntry {
-                id: worker_id,
-                sender: sender.clone(),
-            },
-        );
-        tokio::spawn(run_worker(
-            Arc::downgrade(&broker.inner),
-            topic.to_owned(),
-            worker_id,
-            self.idle_timeout,
-            receiver,
-        ));
-        Ok(sender)
+        self.0.sender(
+            broker,
+            topic,
+            QUEUE_CAPACITY,
+            BrokerError::PublishWorkerLimit,
+            run_worker,
+        )
     }
 
     fn retire_idle(&self, topic: &str, worker_id: u64) -> bool {
-        let mut senders = self.senders.lock();
-        let removable = senders
-            .get(topic)
-            .is_some_and(|entry| entry.id == worker_id && entry.sender.strong_count() == 1);
-        if removable {
-            senders.remove(topic);
-            self.retired_workers.fetch_add(1, Ordering::Relaxed);
-        }
-        removable
+        self.0.retire_idle(topic, worker_id)
     }
 
     fn record(&self, requests: usize) {
-        self.commits.fetch_add(1, Ordering::Relaxed);
-        self.requests.fetch_add(requests as u64, Ordering::Relaxed);
-        self.max_batch_requests
-            .fetch_max(requests as u64, Ordering::Relaxed);
+        self.0.record(requests);
     }
 
     pub(super) fn stats(&self) -> PublishGroupCommitStats {
-        let active_workers = {
-            let mut senders = self.senders.lock();
-            senders.retain(|_, entry| !entry.sender.is_closed());
-            senders.len() as u64
-        };
+        let s = self.0.snapshot();
         PublishGroupCommitStats {
-            commits: self.commits.load(Ordering::Relaxed),
-            requests: self.requests.load(Ordering::Relaxed),
-            max_batch_requests: self.max_batch_requests.load(Ordering::Relaxed),
-            active_workers,
-            retired_workers: self.retired_workers.load(Ordering::Relaxed),
-            rejected_workers: self.rejected_workers.load(Ordering::Relaxed),
+            commits: s.commits,
+            requests: s.requests,
+            max_batch_requests: s.max_batch_requests,
+            active_workers: s.active_workers,
+            retired_workers: s.retired_workers,
+            rejected_workers: s.rejected_workers,
         }
     }
 }
@@ -300,48 +358,58 @@ impl Broker {
         let visibility_advanced;
         if ack_mode == PublishAckMode::Durable {
             let durable_through = topic_state.last_position();
-            let sync_file = match topic_state.clone_log_for_sync() {
-                Ok(file) => file,
-                Err(error) => {
+            if topic_state.durable_position() >= durable_through {
+                visibility_advanced = topic_state.deliverable_position() > deliverable_before;
+                if let Err(error) = self.refresh_expiration_schedule_locked(topic, &topic_state) {
                     fail_pending(pending);
                     return self.worker_result(error);
                 }
-            };
-            drop(topic_state);
-            drop(topic_lock_hold);
-            rustqueue_storage::crash_failpoint("publish_after_append_before_fsync");
-            let sync_result = {
-                let _timer = self.inner.metrics.fsync.timer();
-                sync_file.sync_data().map_err(BrokerError::from)
-            };
-            if let Err(error) = sync_result {
+                drop(topic_state);
+                drop(topic_lock_hold);
+            } else {
+                let sync_file = match topic_state.clone_log_for_sync() {
+                    Ok(file) => file,
+                    Err(error) => {
+                        fail_pending(pending);
+                        return self.worker_result(error);
+                    }
+                };
+                drop(topic_state);
+                drop(topic_lock_hold);
+                rustqueue_storage::crash_failpoint("publish_after_append_before_fsync");
+                let sync_result = {
+                    let _timer = self.inner.metrics.fsync.timer();
+                    sync_file.sync_data().map_err(BrokerError::from)
+                };
+                if let Err(error) = sync_result {
+                    let topic_lock_started = Instant::now();
+                    let topic_state = handle.state.lock();
+                    self.inner
+                        .metrics
+                        .publish_topic_lock_wait
+                        .observe(topic_lock_started.elapsed());
+                    let _topic_lock_hold = self.inner.metrics.publish_topic_lock_hold.timer();
+                    topic_state.mark_log_sync_failed();
+                    fail_pending(pending);
+                    return self.worker_result(error);
+                }
                 let topic_lock_started = Instant::now();
-                let topic_state = handle.state.lock();
+                let mut topic_state = handle.state.lock();
                 self.inner
                     .metrics
                     .publish_topic_lock_wait
                     .observe(topic_lock_started.elapsed());
-                let _topic_lock_hold = self.inner.metrics.publish_topic_lock_hold.timer();
-                topic_state.mark_log_sync_failed();
-                fail_pending(pending);
-                return self.worker_result(error);
+                let topic_lock_hold = self.inner.metrics.publish_topic_lock_hold.timer();
+                topic_state.mark_durable_through(durable_through);
+                visibility_advanced = topic_state.deliverable_position() > deliverable_before;
+                if let Err(error) = self.refresh_expiration_schedule_locked(topic, &topic_state) {
+                    fail_pending(pending);
+                    return self.worker_result(error);
+                }
+                drop(topic_state);
+                drop(topic_lock_hold);
+                rustqueue_storage::crash_failpoint("publish_after_fsync_before_reply");
             }
-            let topic_lock_started = Instant::now();
-            let mut topic_state = handle.state.lock();
-            self.inner
-                .metrics
-                .publish_topic_lock_wait
-                .observe(topic_lock_started.elapsed());
-            let topic_lock_hold = self.inner.metrics.publish_topic_lock_hold.timer();
-            topic_state.mark_durable_through(durable_through);
-            visibility_advanced = topic_state.deliverable_position() > deliverable_before;
-            if let Err(error) = self.refresh_expiration_schedule_locked(topic, &topic_state) {
-                fail_pending(pending);
-                return self.worker_result(error);
-            }
-            drop(topic_state);
-            drop(topic_lock_hold);
-            rustqueue_storage::crash_failpoint("publish_after_fsync_before_reply");
         } else {
             if ack_mode.exposes_unsynced() {
                 let deliverable_through = topic_state.last_position();
@@ -498,7 +566,7 @@ async fn run_worker(
                 },
             },
         };
-        let (requests, next) = collect_group(first, &mut receiver).await;
+        let (requests, next) = collect_group(first, &mut receiver, !relaxed_ack_mode).await;
         carry = next;
         let Some(inner) = broker.upgrade() else {
             return;
@@ -567,6 +635,7 @@ fn sync_is_due(
 async fn collect_group(
     first: PublishRequest,
     receiver: &mut mpsc::Receiver<PublishRequest>,
+    coalesce: bool,
 ) -> (Vec<PublishRequest>, Option<PublishRequest>) {
     let mut bytes = first.encoded_bytes;
     let mut requests = vec![first];
@@ -577,7 +646,7 @@ async fn collect_group(
         let next = match receiver.try_recv() {
             Ok(request) => Some(request),
             Err(mpsc::error::TryRecvError::Disconnected) => None,
-            Err(mpsc::error::TryRecvError::Empty) if requests.len() == 1 => {
+            Err(mpsc::error::TryRecvError::Empty) if coalesce && requests.len() == 1 => {
                 tokio::time::timeout(COALESCE_DELAY, receiver.recv())
                     .await
                     .ok()
@@ -685,7 +754,7 @@ mod tests {
             sender.send(request(1)).await.unwrap();
         }
         let first = receiver.recv().await.unwrap();
-        let (group, carry) = collect_group(first, &mut receiver).await;
+        let (group, carry) = collect_group(first, &mut receiver, true).await;
         assert_eq!(group.len(), MAX_GROUP_REQUESTS);
         assert!(carry.is_none());
         assert!(receiver.try_recv().is_ok());
@@ -695,7 +764,7 @@ mod tests {
     async fn group_byte_limit_carries_the_request_without_dropping_it() {
         let (sender, mut receiver) = mpsc::channel(2);
         sender.send(request(3 * 1024 * 1024)).await.unwrap();
-        let (group, carry) = collect_group(request(6 * 1024 * 1024), &mut receiver).await;
+        let (group, carry) = collect_group(request(6 * 1024 * 1024), &mut receiver, true).await;
         assert_eq!(group.len(), 1);
         assert_eq!(carry.unwrap().encoded_bytes, 3 * 1024 * 1024);
     }

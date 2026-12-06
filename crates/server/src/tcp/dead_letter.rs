@@ -70,14 +70,16 @@ fn dead_letter_topic(topic: &str, channel: &str, suffix: &str) -> Result<String,
     {
         return Err("dead-letter suffix is invalid".into());
     }
-    let candidate = format!("{topic}.{channel}{suffix}");
+    let base_topic = topic.strip_suffix("#ephemeral").unwrap_or(topic);
+    let base_channel = channel.strip_suffix("#ephemeral").unwrap_or(channel);
+    let candidate = format!("{base_topic}.{base_channel}{suffix}");
     if rustqueue_protocol::validate_name(&candidate).is_ok() {
         return Ok(candidate);
     }
     let hash = crc32c::crc32c(format!("{topic}\0{channel}").as_bytes());
     let tail = format!(".{hash:08x}{suffix}");
-    let keep = 64usize.saturating_sub(tail.len()).min(topic.len());
-    let candidate = format!("{}{}", &topic[..keep], tail);
+    let keep = 64usize.saturating_sub(tail.len()).min(base_topic.len());
+    let candidate = format!("{}{}", &base_topic[..keep], tail);
     rustqueue_protocol::validate_name(&candidate)
         .map_err(|_| "cannot derive a valid dead-letter topic name".to_owned())?;
     Ok(candidate)
@@ -190,5 +192,43 @@ mod tests {
             .unwrap();
         assert_eq!(dlq.message_count, 1);
         assert_eq!(metrics.dead_letter_messages.load(Ordering::Relaxed), 1);
+    }
+
+    proptest::proptest! {
+        /// Server Bug #5: For any valid NSQ topic/channel (including #ephemeral and 64-byte names)
+        /// and any valid DLQ suffix, dead_letter_topic always yields a valid <=64-byte NSQ name
+        /// with no embedded #ephemeral marker.
+        #[test]
+        fn prop_dead_letter_topic_always_valid_nsq_name(
+            topic_base in "[a-zA-Z0-9_][a-zA-Z0-9._-]{0,53}",
+            topic_ephemeral in proptest::prelude::any::<bool>(),
+            chan_base in "[a-zA-Z0-9_][a-zA-Z0-9._-]{0,53}",
+            chan_ephemeral in proptest::prelude::any::<bool>(),
+            suffix in "[._-][a-zA-Z0-9._-]{0,15}",
+        ) {
+            let topic = if topic_ephemeral {
+                format!("{topic_base}#ephemeral")
+            } else {
+                topic_base
+            };
+            let channel = if chan_ephemeral {
+                format!("{chan_base}#ephemeral")
+            } else {
+                chan_base
+            };
+            if rustqueue_protocol::validate_name(&topic).is_ok()
+                && rustqueue_protocol::validate_name(&channel).is_ok()
+            {
+                let dlq = dead_letter_topic(&topic, &channel, &suffix).unwrap();
+                proptest::prop_assert!(rustqueue_protocol::validate_name(&dlq).is_ok());
+                proptest::prop_assert!(dlq.len() <= 64);
+                proptest::prop_assert!(!dlq.contains("#ephemeral"));
+                proptest::prop_assert!(dlq.ends_with(&suffix));
+                proptest::prop_assert_eq!(
+                    dead_letter_topic(&topic, &channel, &suffix).unwrap(),
+                    dlq
+                );
+            }
+        }
     }
 }

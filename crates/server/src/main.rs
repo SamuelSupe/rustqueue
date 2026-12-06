@@ -149,19 +149,9 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&accepting),
         Arc::clone(&delivering),
         Arc::clone(&publish_admission),
-        subscriptions.clone(),
+        subscriptions,
         authenticator,
         ephemeral_consumers,
-        shutdown_rx.clone(),
-    ));
-    let mut kodo_http_task = tokio::spawn(http::serve_kodo_compat(
-        Arc::clone(&config),
-        Arc::clone(&broker),
-        Arc::clone(&metrics),
-        Arc::clone(&accepting),
-        Arc::clone(&delivering),
-        Arc::clone(&publish_admission),
-        subscriptions,
         shutdown_rx,
     ));
     let mut scrub_task = tokio::spawn(run_scrubber(
@@ -180,34 +170,12 @@ async fn main() -> anyhow::Result<()> {
     let mut ttl_expiration_task = tokio::spawn(run_ttl_expiration(Arc::clone(&broker)));
 
     let (completed_task, terminal_result) = tokio::select! {
-        result = &mut tcp_task => (
-            Some(RuntimeTask::Tcp),
-            unexpected_task_exit("TCP", result),
-        ),
-        result = &mut http_task => (
-            Some(RuntimeTask::Http),
-            unexpected_task_exit("HTTP", result),
-        ),
-        result = &mut kodo_http_task => (
-            Some(RuntimeTask::KodoHttp),
-            unexpected_task_exit("Kodo HTTP", result),
-        ),
-        result = &mut scrub_task => (
-            Some(RuntimeTask::Scrub),
-            unexpected_task_exit("storage scrub", result),
-        ),
-        result = &mut disk_task => (
-            Some(RuntimeTask::DiskGuard),
-            unexpected_task_exit("disk guard", result),
-        ),
-        result = &mut storage_health_task => (
-            Some(RuntimeTask::StorageHealth),
-            unexpected_task_exit("storage health", result),
-        ),
-        result = &mut ttl_expiration_task => (
-            Some(RuntimeTask::TtlExpiration),
-            unexpected_task_exit("TTL expiration", result),
-        ),
+        result = &mut tcp_task => (Some(RuntimeTask::Tcp), unexpected_task_exit("TCP", result)),
+        result = &mut http_task => (Some(RuntimeTask::Http), unexpected_task_exit("HTTP", result)),
+        result = &mut scrub_task => (Some(RuntimeTask::Scrub), unexpected_task_exit("storage scrub", result)),
+        result = &mut disk_task => (Some(RuntimeTask::DiskGuard), unexpected_task_exit("disk guard", result)),
+        result = &mut storage_health_task => (Some(RuntimeTask::StorageHealth), unexpected_task_exit("storage health", result)),
+        result = &mut ttl_expiration_task => (Some(RuntimeTask::TtlExpiration), unexpected_task_exit("TTL expiration", result)),
         _ = shutdown_signal() => {
             info!("shutdown signal received");
             (None, Ok(()))
@@ -218,17 +186,12 @@ async fn main() -> anyhow::Result<()> {
     let _ = shutdown_tx.send(true);
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(config.shutdown.grace_seconds);
-    while shutdown_work_in_progress(
-        &metrics,
-        tcp_task.is_finished() && http_task.is_finished() && kodo_http_task.is_finished(),
-    ) && tokio::time::Instant::now() < deadline
+    while shutdown_work_in_progress(&metrics, tcp_task.is_finished() && http_task.is_finished())
+        && tokio::time::Instant::now() < deadline
     {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    if shutdown_work_in_progress(
-        &metrics,
-        tcp_task.is_finished() && http_task.is_finished() && kodo_http_task.is_finished(),
-    ) {
+    if shutdown_work_in_progress(&metrics, tcp_task.is_finished() && http_task.is_finished()) {
         warn!(
             tcp_connections = metrics.tcp_connections.load(Ordering::Acquire),
             publish_inflight_bytes = metrics.publish_inflight_bytes.load(Ordering::Acquire),
@@ -236,47 +199,31 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let mut cleanup_error = None;
-    if completed_task != Some(RuntimeTask::Tcp) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_service_task(&mut tcp_task, "TCP").await,
-        );
+    for (kind, name, task) in [
+        (RuntimeTask::Tcp, "TCP", &mut tcp_task),
+        (RuntimeTask::Http, "HTTP", &mut http_task),
+    ] {
+        if completed_task != Some(kind) {
+            record_cleanup_error(&mut cleanup_error, stop_service_task(task, name).await);
+        }
     }
-    if completed_task != Some(RuntimeTask::Http) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_service_task(&mut http_task, "HTTP").await,
-        );
-    }
-    if completed_task != Some(RuntimeTask::KodoHttp) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_service_task(&mut kodo_http_task, "Kodo HTTP").await,
-        );
-    }
-    if completed_task != Some(RuntimeTask::Scrub) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_background_task(&mut scrub_task, "storage scrub").await,
-        );
-    }
-    if completed_task != Some(RuntimeTask::DiskGuard) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_background_task(&mut disk_task, "disk guard").await,
-        );
-    }
-    if completed_task != Some(RuntimeTask::StorageHealth) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_background_task(&mut storage_health_task, "storage health").await,
-        );
-    }
-    if completed_task != Some(RuntimeTask::TtlExpiration) {
-        record_cleanup_error(
-            &mut cleanup_error,
-            stop_background_task(&mut ttl_expiration_task, "TTL expiration").await,
-        );
+    for (kind, name, task) in [
+        (RuntimeTask::Scrub, "storage scrub", &mut scrub_task),
+        (RuntimeTask::DiskGuard, "disk guard", &mut disk_task),
+        (
+            RuntimeTask::StorageHealth,
+            "storage health",
+            &mut storage_health_task,
+        ),
+        (
+            RuntimeTask::TtlExpiration,
+            "TTL expiration",
+            &mut ttl_expiration_task,
+        ),
+    ] {
+        if completed_task != Some(kind) {
+            record_cleanup_error(&mut cleanup_error, stop_background_task(task, name).await);
+        }
     }
     let released = broker.release_all_in_flight();
     record_cleanup_error(
@@ -295,7 +242,6 @@ fn shutdown_work_in_progress(metrics: &Metrics, services_finished: bool) -> bool
 enum RuntimeTask {
     Tcp,
     Http,
-    KodoHttp,
     Scrub,
     DiskGuard,
     StorageHealth,

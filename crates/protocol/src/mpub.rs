@@ -37,6 +37,10 @@ pub fn parse_mpub_bytes(body: Bytes, max_message_bytes: usize) -> Result<Vec<Byt
     if count == 0 || count > MAX_MPUB_MESSAGES {
         return Err(MpubError::BadBody("invalid batch count"));
     }
+    // Each message requires at least a 4-byte length prefix plus 1 payload byte.
+    if count > (body.len() - 4) / 5 {
+        return Err(MpubError::BadMessage("truncated message length"));
+    }
     let mut offset = 4usize;
     let mut messages = Vec::with_capacity(count);
     for _ in 0..count {

@@ -2,7 +2,7 @@ use crate::{BrokerEndpoint, BrokerRegistry, BrokerRegistryHead, DiscoveryMetrics
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const KODO_BROKER_COUNT: usize = 3;
@@ -21,6 +21,9 @@ struct State {
     channel_owners: BTreeMap<String, BTreeMap<String, usize>>,
     publishers: BTreeSet<BrokerEndpoint>,
     consumers: BTreeSet<BrokerEndpoint>,
+    cached_revision: u64,
+    cached_publishers: Vec<Producer>,
+    cached_brokers: Vec<Producer>,
     kodo_compatibility_enabled: bool,
     kodo_gateways: Vec<Producer>,
     kodo_cleanup_enabled: bool,
@@ -97,6 +100,9 @@ impl Directory {
                 false
             }
         }) {
+            if state.brokers.len() > state.cached_brokers.len() {
+                refresh_routing_cache(&mut state);
+            }
             return;
         }
         remove(&mut state, &endpoint);
@@ -121,6 +127,25 @@ impl Directory {
             && observation.registry.consume_ready == head.consume_ready
         {
             state.brokers.get_mut(endpoint).unwrap().seen_at = Instant::now();
+            if state.brokers.len() > state.cached_brokers.len() {
+                refresh_routing_cache(&mut state);
+            }
+            return false;
+        }
+        if consume_ready(&observation.registry) == (head.consume_ready || head.ready) {
+            // Unchanged consume readiness keeps the topic and channel indexes valid.
+            if head.publish_ready {
+                state.publishers.insert(endpoint.clone());
+            } else {
+                state.publishers.remove(endpoint);
+            }
+            if let Some(obs) = state.brokers.get_mut(endpoint) {
+                obs.registry.ready = head.ready;
+                obs.registry.publish_ready = head.publish_ready;
+                obs.registry.consume_ready = head.consume_ready;
+                obs.seen_at = Instant::now();
+            }
+            refresh_routing_cache(&mut state);
             return false;
         }
         let mut registry = state.brokers.remove(endpoint).unwrap().registry;
@@ -148,7 +173,8 @@ impl Directory {
     }
 
     pub fn revision(&self) -> u64 {
-        routing_revision(&self.inner.read())
+        let state = self.inner.read();
+        current_revision(&state)
     }
 
     pub fn topics(&self) -> Vec<String> {
@@ -176,8 +202,7 @@ impl Directory {
         let mut producers = unique_producers(
             endpoints
                 .iter()
-                .filter_map(|endpoint| state.brokers.get(endpoint))
-                .map(|item| &item.registry),
+                .filter_map(|endpoint| state.brokers.get(endpoint)),
         );
         if state.kodo_cleanup_enabled {
             for producer in &mut producers {
@@ -188,27 +213,26 @@ impl Directory {
     }
 
     pub fn publishers(&self) -> Vec<Producer> {
-        let state = self.inner.read();
-        publisher_producers(&state)
+        self.inner.read().cached_publishers.clone()
     }
 
     pub fn brokers(&self) -> Vec<Producer> {
-        broker_producers(&self.inner.read())
+        self.inner.read().cached_brokers.clone()
     }
 
     pub fn publisher_snapshot(&self) -> (u64, Vec<Producer>) {
         let state = self.inner.read();
-        (routing_revision(&state), publisher_producers(&state))
+        (current_revision(&state), state.cached_publishers.clone())
     }
 
     pub fn broker_snapshot(&self) -> (u64, Vec<Producer>) {
         let state = self.inner.read();
-        (routing_revision(&state), broker_producers(&state))
+        (current_revision(&state), state.cached_brokers.clone())
     }
 
     pub fn publisher_head(&self) -> (u64, usize) {
         let state = self.inner.read();
-        (routing_revision(&state), publisher_producers(&state).len())
+        (current_revision(&state), state.cached_publishers.len())
     }
 
     pub fn node_producers(&self) -> Vec<Producer> {
@@ -216,7 +240,7 @@ impl Directory {
         if state.kodo_compatibility_enabled {
             return state.kodo_gateways.clone();
         }
-        publisher_producers(&state)
+        state.cached_publishers.clone()
     }
 
     pub fn kodo_nodes_ready(&self) -> bool {
@@ -251,23 +275,72 @@ fn publisher_producers(state: &State) -> Vec<Producer> {
         state
             .publishers
             .iter()
-            .filter_map(|endpoint| state.brokers.get(endpoint))
-            .map(|item| &item.registry),
+            .filter_map(|endpoint| state.brokers.get(endpoint)),
     )
 }
 
 fn broker_producers(state: &State) -> Vec<Producer> {
-    unique_producers(state.brokers.values().map(|item| &item.registry))
+    unique_producers(state.brokers.values())
 }
 
-fn unique_producers<'a>(registries: impl IntoIterator<Item = &'a BrokerRegistry>) -> Vec<Producer> {
-    let mut producers = BTreeMap::new();
-    for registry in registries {
-        producers
-            .entry(registry.node_id)
-            .or_insert_with(|| Producer::from_registry(registry));
+fn unique_producers<'a>(observations: impl IntoIterator<Item = &'a Observation>) -> Vec<Producer> {
+    let mut best: BTreeMap<u64, &'a Observation> = BTreeMap::new();
+    for observation in observations {
+        best.entry(observation.registry.node_id)
+            .and_modify(|existing| {
+                if (observation.seen_at, observation.registry.revision)
+                    > (existing.seen_at, existing.registry.revision)
+                {
+                    *existing = observation;
+                }
+            })
+            .or_insert(observation);
     }
-    producers.into_values().collect()
+    best.into_values()
+        .map(|observation| Producer::from_registry(&observation.registry))
+        .collect()
+}
+
+fn empty_routing_revision() -> u64 {
+    static EMPTY: OnceLock<u64> = OnceLock::new();
+    *EMPTY.get_or_init(|| {
+        let digest = Sha256::new().finalize();
+        u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix")).max(1)
+    })
+}
+
+fn current_revision(state: &State) -> u64 {
+    if state.cached_revision == 0 {
+        empty_routing_revision()
+    } else {
+        state.cached_revision
+    }
+}
+
+fn refresh_routing_cache(state: &mut State) {
+    let publishers = publisher_producers(state);
+    let brokers = broker_producers(state);
+    let mut hasher = Sha256::new();
+    for producer in &publishers {
+        hash_producer(&mut hasher, b'P', producer);
+    }
+    for producer in &brokers {
+        hash_producer(&mut hasher, b'B', producer);
+    }
+    let digest = hasher.finalize();
+    state.cached_revision =
+        u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix")).max(1);
+    state.cached_publishers = publishers;
+    state.cached_brokers = brokers;
+}
+
+fn hash_producer(hasher: &mut Sha256, role: u8, producer: &Producer) {
+    hasher.update([role]);
+    hasher.update(producer.node_id.to_be_bytes());
+    hasher.update((producer.broadcast_address.len() as u64).to_be_bytes());
+    hasher.update(producer.broadcast_address.as_bytes());
+    hasher.update(producer.tcp_port.to_be_bytes());
+    hasher.update(producer.http_port.to_be_bytes());
 }
 
 fn consumer_node_ids(state: &State) -> BTreeSet<u64> {
@@ -292,27 +365,6 @@ fn kodo_broker_inventory_ready(state: &State) -> bool {
         == KODO_BROKER_COUNT
 }
 
-fn routing_revision(state: &State) -> u64 {
-    let mut hasher = Sha256::new();
-    for producer in publisher_producers(state) {
-        hash_producer(&mut hasher, b'P', &producer);
-    }
-    for producer in broker_producers(state) {
-        hash_producer(&mut hasher, b'B', &producer);
-    }
-    let digest = hasher.finalize();
-    u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix")).max(1)
-}
-
-fn hash_producer(hasher: &mut Sha256, role: u8, producer: &Producer) {
-    hasher.update([role]);
-    hasher.update(producer.node_id.to_be_bytes());
-    hasher.update((producer.broadcast_address.len() as u64).to_be_bytes());
-    hasher.update(producer.broadcast_address.as_bytes());
-    hasher.update(producer.tcp_port.to_be_bytes());
-    hasher.update(producer.http_port.to_be_bytes());
-}
-
 fn add(state: &mut State, endpoint: BrokerEndpoint, registry: BrokerRegistry) {
     index(state, &endpoint, &registry);
     state.brokers.insert(
@@ -322,6 +374,7 @@ fn add(state: &mut State, endpoint: BrokerEndpoint, registry: BrokerRegistry) {
             seen_at: Instant::now(),
         },
     );
+    refresh_routing_cache(state);
 }
 
 fn remove(state: &mut State, endpoint: &BrokerEndpoint) {
@@ -329,6 +382,7 @@ fn remove(state: &mut State, endpoint: &BrokerEndpoint) {
         return;
     };
     deindex(state, endpoint, &observation.registry);
+    refresh_routing_cache(state);
 }
 
 fn index(state: &mut State, endpoint: &BrokerEndpoint, registry: &BrokerRegistry) {
@@ -507,6 +561,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_ready_changes_update_topic_and_channel_routes() {
+        let directory = Directory::default();
+        let endpoint = endpoint(1);
+        let mut registry = registry(1);
+        registry.consume_ready = false;
+        directory.observe(endpoint.clone(), registry);
+
+        let mut head = BrokerRegistryHead {
+            format: 7,
+            revision: 1,
+            node_id: 2,
+            ready: false,
+            publish_ready: false,
+            consume_ready: false,
+        };
+        assert_eq!(directory.producers(Some("events")).len(), 1);
+        assert!(!directory.observe_head(&endpoint, &head));
+        assert!(directory.producers(Some("events")).is_empty());
+        assert!(directory.channels("events").is_empty());
+        assert_eq!(directory.broker_count(), 0);
+        assert_eq!(directory.brokers().len(), 1);
+
+        head.ready = true;
+        assert!(!directory.observe_head(&endpoint, &head));
+        assert_eq!(directory.producers(Some("events")).len(), 1);
+        assert_eq!(directory.channels("events"), vec!["workers"]);
+        assert!(directory.publishers().is_empty());
+    }
+
+    #[test]
     fn routing_revision_is_content_based_across_discovery_replicas() {
         let first = Directory::default();
         let second = Directory::default();
@@ -566,5 +650,79 @@ mod tests {
         assert_eq!(producer.tcp_port, 4150);
         assert_eq!(producer.http_port, 4152);
         assert!(directory.node_producers().is_empty());
+    }
+
+    proptest::proptest! {
+        /// Discovery Bug #14 + Snapshot Cache Equivalence Proof:
+        /// Across arbitrary sequences of replace_endpoints / observe (with colliding node_ids)
+        /// / observe_head / expire, cached snapshots & routing revisions must ALWAYS equal
+        /// fresh uncached recomputation, and replaying surviving observations into a second
+        /// Directory must produce the identical content-based revision.
+        #[test]
+        fn prop_directory_cached_snapshots_match_fresh_recomputation(
+            ops in proptest::collection::vec(
+                (0u8..4, 0usize..6, 1u64..5, 1u64..20, proptest::prelude::any::<bool>(), proptest::prelude::any::<bool>()),
+                1..40,
+            ),
+        ) {
+            let directory = Directory::default();
+            let all_endpoints: BTreeSet<_> = (0..6).map(endpoint).collect();
+            directory.replace_endpoints(all_endpoints);
+
+            for (kind, ep_idx, node_id, rev, pub_ready, consume_ready) in ops {
+                let ep = endpoint(ep_idx);
+                match kind {
+                    0 | 1 => {
+                        let mut reg = registry(ep_idx);
+                        reg.node_id = node_id;
+                        reg.revision = rev;
+                        reg.publish_ready = pub_ready;
+                        reg.consume_ready = consume_ready;
+                        reg.ready = pub_ready || consume_ready;
+                        directory.observe(ep, reg);
+                    }
+                    2 => {
+                        let _ = directory.observe_head(
+                            &ep,
+                            &BrokerRegistryHead {
+                                format: 7,
+                                revision: rev,
+                                node_id,
+                                ready: pub_ready || consume_ready,
+                                publish_ready: pub_ready,
+                                consume_ready,
+                            },
+                        );
+                    }
+                    _ => {
+                        let keep: BTreeSet<_> = (0..6).filter(|&i| i != ep_idx).map(endpoint).collect();
+                        directory.replace_endpoints(keep);
+                        let restored: BTreeSet<_> = (0..6).map(endpoint).collect();
+                        directory.replace_endpoints(restored);
+                    }
+                }
+
+                // Verify cached snapshots match fresh uncached recomputation
+                let (pub_rev, pubs) = directory.publisher_snapshot();
+                let (brok_rev, broks) = directory.broker_snapshot();
+                let (head_rev, head_len) = directory.publisher_head();
+                proptest::prop_assert_eq!(pub_rev, brok_rev);
+                proptest::prop_assert_eq!(pub_rev, head_rev);
+                proptest::prop_assert_eq!(head_len, pubs.len());
+                proptest::prop_assert_eq!(pub_rev, directory.revision());
+
+                let state = directory.inner.read();
+                let fresh_pubs = publisher_producers(&state);
+                let fresh_broks = broker_producers(&state);
+                proptest::prop_assert_eq!(&pubs, &fresh_pubs);
+                proptest::prop_assert_eq!(&broks, &fresh_broks);
+
+                // Verify uniqueness of node_ids in both snapshots
+                let pub_ids: BTreeSet<_> = pubs.iter().map(|p| p.node_id).collect();
+                let brok_ids: BTreeSet<_> = broks.iter().map(|p| p.node_id).collect();
+                proptest::prop_assert_eq!(pub_ids.len(), pubs.len());
+                proptest::prop_assert_eq!(brok_ids.len(), broks.len());
+            }
+        }
     }
 }

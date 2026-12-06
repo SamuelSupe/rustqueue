@@ -263,16 +263,38 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
         }
     };
     let declared = metadata.declared_bytes;
-    let reserved = declared.unwrap_or(state.max_body_bytes).max(1);
+    let has_transfer_encoding = parts.headers.contains_key(header::TRANSFER_ENCODING);
+    let bodyless_method = matches!(
+        parts.method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let size_hint = axum::body::HttpBody::size_hint(&body);
+    let reserved = match (declared, size_hint.exact()) {
+        (Some(bytes), _) => bytes.max(1),
+        (None, Some(exact)) => (exact as usize).min(state.max_body_bytes).max(1),
+        (None, None) if bodyless_method && !has_transfer_encoding => {
+            4096.min(state.max_body_bytes).max(1)
+        }
+        (None, None) => state.max_body_bytes.max(1),
+    };
     let Ok(reserved) = u32::try_from(reserved) else {
         return throttled();
     };
-    let Ok(_permit) = Arc::clone(&state.inflight_bytes).try_acquire_many_owned(reserved) else {
+    let Ok(mut _permit) = Arc::clone(&state.inflight_bytes).try_acquire_many_owned(reserved) else {
         return throttled();
+    };
+    let body_limit = if declared.is_none()
+        && size_hint.exact().is_none()
+        && bodyless_method
+        && !has_transfer_encoding
+    {
+        reserved as usize
+    } else {
+        state.max_body_bytes
     };
     let body = match tokio::time::timeout(
         state.body_timeout,
-        axum::body::to_bytes(body, state.max_body_bytes),
+        axum::body::to_bytes(body, body_limit),
     )
     .await
     {
@@ -280,6 +302,10 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
         Ok(Err(_)) => return body_too_large(),
         Err(_) => return body_timeout(),
     };
+    let actual_bytes = u32::try_from(body.len().max(1)).unwrap_or(reserved);
+    if actual_bytes < reserved {
+        let _ = _permit.split((reserved - actual_bytes) as usize);
+    }
     let path = metadata.path_and_query;
     let retry_safe = retry_safe_method(&parts.method);
     let backends = state.pool.shuffled(if retry_safe { 2 } else { 1 });
@@ -295,7 +321,10 @@ async fn forward(State(state): State<ProxyState>, request: Request<Body>) -> Res
             .request(parts.method.clone(), url)
             .body(body.clone());
         for (name, value) in &parts.headers {
-            if *name != header::HOST && *name != header::CONTENT_LENGTH {
+            if *name != header::HOST
+                && *name != header::CONTENT_LENGTH
+                && *name != header::TRANSFER_ENCODING
+            {
                 outgoing = outgoing.header(name, value);
             }
         }
@@ -354,21 +383,10 @@ async fn backend_response(
         .unwrap_or_else(|_| unavailable())
 }
 
-async fn read_body_bounded(mut response: reqwest::Response, maximum: usize) -> Option<Bytes> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum as u64)
-    {
-        return None;
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if body.len().saturating_add(chunk.len()) > maximum {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Some(Bytes::from(body))
+async fn read_body_bounded(response: reqwest::Response, maximum: usize) -> Option<Bytes> {
+    rustqueue_telemetry::read_body_bounded(response, maximum)
+        .await
+        .ok()
 }
 
 fn unavailable() -> Response {

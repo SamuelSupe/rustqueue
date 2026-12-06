@@ -16,17 +16,24 @@ use std::net::SocketAddr;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct ApplyRequest {
-    pub(super) kind: String,
-    pub(super) action: String,
-    pub(super) topic: String,
-    pub(super) channel: Option<String>,
-    #[serde(default, alias = "deliveryMode")]
-    pub(super) delivery_mode: Option<String>,
-    #[serde(default, alias = "messageTtlSeconds")]
-    pub(super) message_ttl_seconds: Option<u64>,
+    #[serde(flatten)]
+    pub(super) target: PreviewRequest,
     pub(super) action_token: String,
     #[serde(default)]
     pub(super) confirmation: String,
+}
+
+impl std::ops::Deref for ApplyRequest {
+    type Target = PreviewRequest;
+    fn deref(&self) -> &Self::Target {
+        &self.target
+    }
+}
+
+impl std::ops::DerefMut for ApplyRequest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.target
+    }
 }
 
 pub async fn apply(
@@ -37,15 +44,7 @@ pub async fn apply(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ManagementError> {
     ensure_enabled(&state)?;
     let (session_id, _) = authorize_mutation(&state, &headers)?;
-    let preview_request = PreviewRequest {
-        kind: request.kind.clone(),
-        action: request.action.clone(),
-        topic: request.topic.clone(),
-        channel: request.channel.clone(),
-        delivery_mode: request.delivery_mode.clone(),
-        message_ttl_seconds: request.message_ttl_seconds,
-    };
-    validate_request(&preview_request)?;
+    validate_request(&request)?;
     let challenge = state
         .sessions
         .take_challenge(&session_id, &request.action_token)
@@ -216,8 +215,8 @@ fn verify_current_owners(
             "resource ownership changed after preview",
         ));
     }
-    let topic_policy_operation =
-        request.kind == "topic" && matches!(request.action.as_str(), "create" | "configure");
+    let topic_policy_operation = request.kind == "topic"
+        && matches!(request.action.as_str(), "create" | "configure" | "retry");
     if (is_destructive(&request.action) || topic_policy_operation) && current.len() > 1 {
         return Err(ManagementError::conflict(
             "E_MIGRATION_IN_PROGRESS",
@@ -240,12 +239,14 @@ mod tests {
             ..Default::default()
         });
         let mut request = ApplyRequest {
-            kind: "channel".into(),
-            action: "create".into(),
-            topic: "events".into(),
-            channel: Some("workers".into()),
-            delivery_mode: None,
-            message_ttl_seconds: None,
+            target: PreviewRequest {
+                kind: "channel".into(),
+                action: "create".into(),
+                topic: "events".into(),
+                channel: Some("workers".into()),
+                delivery_mode: None,
+                message_ttl_seconds: None,
+            },
             action_token: "token".into(),
             confirmation: String::new(),
         };

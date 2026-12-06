@@ -81,8 +81,9 @@ pub(super) async fn run(
     if &magic != MAGIC_V2 {
         return Ok(());
     }
-    let (mut reader, mut writer) = client.into_split();
-    let (commands, mut incoming) = tokio::sync::mpsc::channel(1);
+    let (reader, mut writer) = client.into_split();
+    let mut reader = tokio::io::BufReader::new(reader);
+    let (commands, mut incoming) = tokio::sync::mpsc::channel(16);
     let reader_task = tokio::spawn(async move {
         loop {
             let command = read_command(
@@ -165,32 +166,37 @@ pub(super) async fn run(
                             }
                             None => Some(DEFAULT_HEARTBEAT),
                         };
-                        let msg_timeout = request.msg_timeout.unwrap_or(60_000).max(1_000);
+                        let msg_timeout = request.msg_timeout.unwrap_or(60_000).clamp(1_000, 900_000);
+                        let feature_negotiation = request.feature_negotiation;
                         backend_identify = backend_identify_body(request)?;
                         identified = true;
                         _identify_permit = command.permit.take();
                         reset_heartbeat(&mut heartbeat, heartbeat_interval);
-                        let response = IdentifyResponse {
-                            max_rdy_count: 2_500,
-                            version: env!("CARGO_PKG_VERSION").into(),
-                            max_msg_timeout: 900_000,
-                            msg_timeout,
-                            tls_v1: false,
-                            deflate: false,
-                            deflate_level: 0,
-                            max_deflate_level: 0,
-                            snappy: false,
-                            sample_rate: 0,
-                            auth_required: false,
-                            output_buffer_size: 16_384,
-                            output_buffer_timeout: 250,
-                        };
-                        write_frame(
-                            &mut writer,
-                            FrameType::Response,
-                            &serde_json::to_vec(&response)?,
-                        )
-                        .await?;
+                        if feature_negotiation {
+                            let response = IdentifyResponse {
+                                max_rdy_count: 2_500,
+                                version: env!("CARGO_PKG_VERSION").into(),
+                                max_msg_timeout: 900_000,
+                                msg_timeout,
+                                tls_v1: false,
+                                deflate: false,
+                                deflate_level: 0,
+                                max_deflate_level: 0,
+                                snappy: false,
+                                sample_rate: 0,
+                                auth_required: false,
+                                output_buffer_size: 16_384,
+                                output_buffer_timeout: 250,
+                            };
+                            write_frame(
+                                &mut writer,
+                                FrameType::Response,
+                                &serde_json::to_vec(&response)?,
+                            )
+                            .await?;
+                        } else {
+                            write_frame(&mut writer, FrameType::Response, b"OK").await?;
+                        }
                     }
                     Command::Identify => {
                         write_error(&mut writer, "E_INVALID", "IDENTIFY may only be sent once").await?;
@@ -264,26 +270,11 @@ async fn publish(
         .as_ref()
         .is_some_and(|session| available.contains(&session.backend))
     {
-        let mut session = current.take().expect("checked current session");
+        let session = current.take().expect("checked current session");
         attempted.insert(session.backend.node_id);
-        match attempt(&mut session.stream, command).await {
-            Attempt::Success => {
-                *current = Some(session);
-                return Ok(());
-            }
-            Attempt::Retry(error) => {
-                metrics.producer_retries.fetch_add(1, Ordering::Relaxed);
-                last_retry = Some(error);
-            }
-            Attempt::Final(error) => return Err(PublishFailure::Final(error)),
-            Attempt::Ambiguous(detail) => {
-                metrics
-                    .producer_ambiguous_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(PublishFailure::Ambiguous(
-                    format!("E_AMBIGUOUS {detail}").into_bytes(),
-                ));
-            }
+        if let Some(result) = run_attempt(session, command, current, metrics, &mut last_retry).await
+        {
+            return result;
         }
     } else {
         *current = None;
@@ -298,31 +289,16 @@ async fn publish(
         if !attempted.insert(backend.node_id) {
             continue;
         }
-        let mut session = match connect_backend(backend, identify, metrics).await {
+        let session = match connect_backend(backend, identify, metrics).await {
             Ok(session) => session,
             Err(error) => {
                 tracing::debug!(%error, "publish Gateway backend handshake failed");
                 continue;
             }
         };
-        match attempt(&mut session.stream, command).await {
-            Attempt::Success => {
-                *current = Some(session);
-                return Ok(());
-            }
-            Attempt::Retry(error) => {
-                metrics.producer_retries.fetch_add(1, Ordering::Relaxed);
-                last_retry = Some(error);
-            }
-            Attempt::Final(error) => return Err(PublishFailure::Final(error)),
-            Attempt::Ambiguous(detail) => {
-                metrics
-                    .producer_ambiguous_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(PublishFailure::Ambiguous(
-                    format!("E_AMBIGUOUS {detail}").into_bytes(),
-                ));
-            }
+        if let Some(result) = run_attempt(session, command, current, metrics, &mut last_retry).await
+        {
+            return result;
         }
     }
     if let Some(error) = last_retry {
@@ -334,6 +310,35 @@ async fn publish(
         tracing::debug!("publish Gateway has no publish-ready Broker");
     }
     Err(PublishFailure::RetryByReconnect)
+}
+
+async fn run_attempt(
+    mut session: BrokerSession,
+    command: &ClientCommand,
+    current: &mut Option<BrokerSession>,
+    metrics: &ProxyMetrics,
+    last_retry: &mut Option<Vec<u8>>,
+) -> Option<Result<(), PublishFailure>> {
+    match attempt(&mut session.stream, command).await {
+        Attempt::Success => {
+            *current = Some(session);
+            Some(Ok(()))
+        }
+        Attempt::Retry(error) => {
+            metrics.producer_retries.fetch_add(1, Ordering::Relaxed);
+            *last_retry = Some(error);
+            None
+        }
+        Attempt::Final(error) => Some(Err(PublishFailure::Final(error))),
+        Attempt::Ambiguous(detail) => {
+            metrics
+                .producer_ambiguous_failures
+                .fetch_add(1, Ordering::Relaxed);
+            Some(Err(PublishFailure::Ambiguous(
+                format!("E_AMBIGUOUS {detail}").into_bytes(),
+            )))
+        }
+    }
 }
 
 async fn connect_backend(
@@ -462,7 +467,7 @@ async fn read_command<R>(
     inflight_bytes: &Arc<Semaphore>,
 ) -> Result<ClientCommand, ReadError>
 where
-    R: AsyncRead + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
 {
     tokio::time::timeout(command_timeout, async {
         let first = reader.read_u8().await?;
@@ -487,20 +492,36 @@ async fn read_started_command<R>(
     inflight_bytes: &Arc<Semaphore>,
 ) -> Result<ClientCommand, ReadError>
 where
-    R: AsyncRead + Unpin,
+    R: tokio::io::AsyncBufRead + Unpin,
 {
+    use tokio::io::AsyncBufReadExt;
     let mut line = Vec::with_capacity(64);
     line.push(first);
-    loop {
-        if line.last() == Some(&b'\n') {
-            break;
+    while line.last() != Some(&b'\n') {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading command line",
+            )
+            .into());
         }
-        line.push(reader.read_u8().await?);
+        let max_take = (MAX_COMMAND_LINE_BYTES + 1).saturating_sub(line.len());
+        let scan = &buf[..buf.len().min(max_take)];
+        let (take, found) = match scan.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (scan.len(), false),
+        };
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
         if line.len() > MAX_COMMAND_LINE_BYTES {
             return Err(ReadError::Protocol(
                 "E_INVALID",
                 "command line exceeds limit".into(),
             ));
+        }
+        if found {
+            break;
         }
     }
     let command = Command::parse(&line)
@@ -787,7 +808,8 @@ mod tests {
 
     #[tokio::test]
     async fn idle_client_command_is_bounded_before_the_first_byte() {
-        let (_client, mut gateway) = tokio::io::duplex(1024);
+        let (_client, gateway) = tokio::io::duplex(1024);
+        let mut gateway = tokio::io::BufReader::new(gateway);
         let budget = Arc::new(Semaphore::new(4));
         let error = match read_command(&mut gateway, 1024, 1024, Duration::from_millis(10), &budget)
             .await
@@ -801,7 +823,8 @@ mod tests {
 
     #[tokio::test]
     async fn partial_client_body_releases_its_budget_after_timeout() {
-        let (mut client, mut gateway) = tokio::io::duplex(1024);
+        let (mut client, gateway) = tokio::io::duplex(1024);
+        let mut gateway = tokio::io::BufReader::new(gateway);
         client.write_all(b"PUB events\n\0\0\0\x04x").await.unwrap();
         let budget = Arc::new(Semaphore::new(4));
         let error = match read_command(&mut gateway, 1024, 1024, Duration::from_millis(10), &budget)
@@ -896,7 +919,8 @@ mod tests {
 
     #[tokio::test]
     async fn single_message_limit_is_independent_from_the_batch_body_limit() {
-        let (mut client, mut gateway) = tokio::io::duplex(1024);
+        let (mut client, gateway) = tokio::io::duplex(1024);
+        let mut gateway = tokio::io::BufReader::new(gateway);
         client
             .write_all(b"PUB events\n\0\0\0\x05hello")
             .await
@@ -915,7 +939,8 @@ mod tests {
         let mut body = 1u32.to_be_bytes().to_vec();
         body.extend_from_slice(&5u32.to_be_bytes());
         body.extend_from_slice(b"hello");
-        let (mut client, mut gateway) = tokio::io::duplex(1024);
+        let (mut client, gateway) = tokio::io::duplex(1024);
+        let mut gateway = tokio::io::BufReader::new(gateway);
         client.write_all(b"MPUB events\n").await.unwrap();
         client.write_u32(body.len() as u32).await.unwrap();
         client.write_all(&body).await.unwrap();
@@ -941,7 +966,8 @@ mod tests {
             topic: "events".into(),
         };
         let working_set = super::super::command_working_set(&command, body.len());
-        let (mut client, mut gateway) = tokio::io::duplex(1024);
+        let (mut client, gateway) = tokio::io::duplex(1024);
+        let mut gateway = tokio::io::BufReader::new(gateway);
         client.write_all(b"MPUB events\n").await.unwrap();
         client.write_u32(body.len() as u32).await.unwrap();
         client.write_all(&body).await.unwrap();

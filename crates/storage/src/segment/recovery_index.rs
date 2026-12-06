@@ -48,7 +48,7 @@ pub(super) fn load_summary(segment: &Path) -> Result<Option<RecoveryIndexSummary
     let last_index = u64::from_be_bytes(header[40..48].try_into().unwrap());
     let expected_body_len = u64::from_be_bytes(header[48..56].try_into().unwrap());
     let expected_header_crc = u32::from_be_bytes(header[56..60].try_into().unwrap());
-    if crc32c::crc32c(&header[..56]) != expected_header_crc {
+    if crc32c::crc32c(&header[..56]) != expected_header_crc || header[60..64] != [0; 4] {
         return Err(invalid("recovery index header checksum mismatch").into());
     }
     let locations_len = location_count
@@ -65,7 +65,7 @@ pub(super) fn load_summary(segment: &Path) -> Result<Option<RecoveryIndexSummary
     }
     if expected_body_len != file_len - HEADER_LEN
         || (location_count == 0 && (first_index != 0 || last_index != 0))
-        || (location_count > 0 && last_index != first_index.saturating_add(location_count - 1))
+        || (location_count > 0 && first_index.checked_add(location_count - 1) != Some(last_index))
     {
         return Err(invalid("recovery index range is invalid").into());
     }
@@ -91,14 +91,17 @@ pub(super) fn load_locations(
     let segment = Arc::new(segment.to_path_buf());
     let capacity = usize::try_from(summary.location_count)
         .map_err(|_| invalid("recovery index location count exceeds address space"))?;
+    let byte_len = capacity
+        .checked_mul(LOCATION_LEN as usize)
+        .ok_or_else(|| invalid("recovery index location byte length overflow"))?;
+    let mut raw = vec![0u8; byte_len];
+    file.read_exact(&mut raw)?;
     let mut locations = Vec::with_capacity(capacity);
-    let mut bytes = [0u8; LOCATION_LEN as usize];
-    for _ in 0..summary.location_count {
-        file.read_exact(&mut bytes)?;
-        let index = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
-        let offset = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
-        let encoded_len = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
-        let expected = summary.first_index + locations.len() as u64;
+    for (ordinal, chunk) in raw.chunks_exact(LOCATION_LEN as usize).enumerate() {
+        let index = u64::from_be_bytes(chunk[0..8].try_into().unwrap());
+        let offset = u64::from_be_bytes(chunk[8..16].try_into().unwrap());
+        let encoded_len = u64::from_be_bytes(chunk[16..24].try_into().unwrap());
+        let expected = summary.first_index + ordinal as u64;
         if index != expected
             || encoded_len == 0
             || offset
@@ -181,6 +184,12 @@ pub(super) fn store(
         .checked_mul(LOCATION_LEN as usize)
         .and_then(|len| len.checked_add(metadata.len()))
         .ok_or_else(|| invalid("recovery index length overflow"))?;
+    if HEADER_LEN
+        .checked_add(body_len as u64)
+        .is_none_or(|total| total > MAX_INDEX_BYTES)
+    {
+        return Err(invalid("recovery index exceeds maximum supported size").into());
+    }
     let mut body_crc32c = 0u32;
     for location in locations {
         body_crc32c = crc32c::crc32c_append(body_crc32c, &location.index.to_be_bytes());

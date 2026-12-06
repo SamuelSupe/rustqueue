@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 const FENCE_FORMAT: u8 = 1;
 
@@ -74,6 +76,8 @@ pub(crate) struct FenceCatalog {
     channels: BTreeMap<String, i64>,
     #[serde(default)]
     local_channels: BTreeMap<String, i64>,
+    #[serde(skip)]
+    active: Arc<AtomicBool>,
 }
 
 impl Default for FenceCatalog {
@@ -84,6 +88,7 @@ impl Default for FenceCatalog {
             topics: BTreeMap::new(),
             channels: BTreeMap::new(),
             local_channels: BTreeMap::new(),
+            active: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -98,11 +103,24 @@ impl FenceCatalog {
                 "unsupported management fence format",
             ));
         }
+        catalog.sync_active_flag();
         Ok((path, catalog))
+    }
+
+    pub(crate) fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active)
+    }
+
+    fn sync_active_flag(&self) {
+        self.active.store(!self.is_empty(), Ordering::Release);
     }
 
     pub(crate) fn store(&self, path: &Path) -> io::Result<()> {
         store_atomic(path, self)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.topics.is_empty() && self.channels.is_empty() && self.local_channels.is_empty()
     }
 
     pub(crate) fn topic_blocked(&self, topic: &str, now_ms: i64) -> bool {
@@ -119,27 +137,37 @@ impl FenceCatalog {
     }
 
     pub(crate) fn set_topic(&mut self, topic: &str, until_ms: i64) -> bool {
-        self.topics.insert(topic.into(), until_ms) != Some(until_ms)
+        let changed = self.topics.insert(topic.into(), until_ms) != Some(until_ms);
+        self.sync_active_flag();
+        changed
     }
 
     pub(crate) fn clear_topic(&mut self, topic: &str) -> bool {
-        self.topics.remove(topic).is_some()
+        let changed = self.topics.remove(topic).is_some();
+        self.sync_active_flag();
+        changed
     }
 
     pub(crate) fn set_channel(&mut self, topic: &str, channel: &str, until_ms: i64) -> bool {
-        self.channels.insert(channel_key(topic, channel), until_ms) != Some(until_ms)
+        let changed = self.channels.insert(channel_key(topic, channel), until_ms) != Some(until_ms);
+        self.sync_active_flag();
+        changed
     }
 
     pub(crate) fn set_local_channel(&mut self, topic: &str, channel: &str, until_ms: i64) -> bool {
-        self.local_channels
+        let changed = self
+            .local_channels
             .insert(channel_key(topic, channel), until_ms)
-            != Some(until_ms)
+            != Some(until_ms);
+        self.sync_active_flag();
+        changed
     }
 
     pub(crate) fn clear_channel(&mut self, topic: &str, channel: &str) -> bool {
         let key = channel_key(topic, channel);
         let removed_global = self.channels.remove(&key).is_some();
         let removed_local = self.local_channels.remove(&key).is_some();
+        self.sync_active_flag();
         removed_global || removed_local
     }
 
@@ -153,6 +181,7 @@ impl FenceCatalog {
             .into_iter()
             .map(|fence| (channel_key(&fence.topic, &fence.channel), fence.until_ms))
             .collect();
+        self.sync_active_flag();
     }
 }
 

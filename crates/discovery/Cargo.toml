@@ -18,7 +18,7 @@ kube.workspace = true
 parking_lot.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-rustqueue-telemetry.workspace = true
+rustqueue-telemetry = { workspace = true, features = ["http"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -28,4 +28,5 @@ tracing-subscriber.workspace = true
 tower-http.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tower.workspace = true

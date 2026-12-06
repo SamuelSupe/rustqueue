@@ -203,25 +203,7 @@ fn coherent_revision(
         .then_some(revision)
 }
 
-async fn read_json_bounded<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
-    maximum: usize,
-) -> anyhow::Result<T> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum as u64)
-    {
-        anyhow::bail!("response body exceeds {maximum} bytes");
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > maximum {
-            anyhow::bail!("response body exceeds {maximum} bytes");
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(serde_json::from_slice(&bytes)?)
-}
+use rustqueue_telemetry::read_json_bounded;
 
 #[cfg(test)]
 mod tests {

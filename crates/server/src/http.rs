@@ -1,6 +1,5 @@
 mod compat;
 mod helpers;
-mod kodo_compat;
 mod manage;
 mod native;
 mod nsq_stats;
@@ -36,8 +35,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tower_http::timeout::RequestBodyTimeoutLayer;
 use tracing::info;
-
-pub(crate) use kodo_compat::serve_kodo_compat;
 
 #[derive(Clone)]
 struct AppState {
@@ -182,11 +179,6 @@ pub async fn serve(
             .route("/v1/manage/topics/{action}", post(manage_topic))
             .route("/v1/manage/channels/{action}", post(manage_channel))
             .route("/v1/manage/fences/sync", post(sync_fences));
-    } else if state.config.security.kodo_cleanup_enabled {
-        router = router.route(
-            "/v1/manage/channels/delete-if-idle",
-            post(delete_idle_channel),
-        );
     }
     let timeout = state.config.limits.http_body_timeout_ms;
     let address = state.config.network.http_address;
@@ -250,13 +242,7 @@ fn app_state(
     })
 }
 
-fn unix_seconds() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .min(i64::MAX as u64) as i64
-}
+use rustqueue_telemetry::unix_seconds;
 
 async fn nsq_content_negotiation(request: Request<Body>, next: Next) -> Response {
     let v1 = request

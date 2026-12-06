@@ -187,27 +187,22 @@ fn classify_backend_error(
     }
 }
 
-async fn read_error_bounded(mut response: reqwest::Response, maximum: usize) -> BackendError {
-    let mut bytes = Vec::new();
-    loop {
-        let chunk = match response.chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(_) => {
-                return BackendError {
-                    code: None,
-                    detail: "response body read failed".into(),
-                }
-            }
-        };
-        if bytes.len().saturating_add(chunk.len()) > maximum {
+async fn read_error_bounded(response: reqwest::Response, maximum: usize) -> BackendError {
+    let bytes = match rustqueue_telemetry::read_body_bounded(response, maximum).await {
+        Ok(bytes) => bytes,
+        Err(rustqueue_telemetry::BoundedBodyError::TooLarge) => {
             return BackendError {
                 code: None,
                 detail: "response body exceeded its limit".into(),
-            };
+            }
         }
-        bytes.extend_from_slice(&chunk);
-    }
+        Err(rustqueue_telemetry::BoundedBodyError::Transport(_)) => {
+            return BackendError {
+                code: None,
+                detail: "response body read failed".into(),
+            }
+        }
+    };
     if let Ok(parsed) = serde_json::from_slice::<BackendErrorBody>(&bytes) {
         return BackendError {
             code: parsed.message,

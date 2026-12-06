@@ -161,6 +161,7 @@ impl Default for KodoCompatibility {
 }
 
 impl KodoCompatibility {
+    #[cfg(test)]
     pub(crate) fn effective_cleanup_enabled(&self) -> bool {
         false
     }
@@ -322,113 +323,49 @@ pub struct OperationStatus {
     pub current_broker: Option<String>,
 }
 
-fn default_min_brokers() -> i32 {
-    1
+macro_rules! default_fns {
+    ($($name:ident -> $ty:ty = $val:expr;)*) => {
+        $(fn $name() -> $ty { $val })*
+    };
 }
-fn default_max_brokers() -> i32 {
-    500
-}
-fn default_image_pull_policy() -> String {
-    "IfNotPresent".into()
-}
-fn default_eligible_selector() -> String {
-    "rustqueue.io/eligible=true".into()
-}
-fn default_storage_class() -> String {
-    "local-path".into()
-}
-fn default_storage_size() -> String {
-    "100Gi".into()
-}
-fn default_storage_feature_level() -> u32 {
-    1
-}
-fn default_min_free_bytes() -> u64 {
-    10 * 1024 * 1024 * 1024
-}
-fn default_disk_high_watermark() -> u8 {
-    85
-}
-fn default_disk_low_watermark() -> u8 {
-    75
-}
-fn enabled() -> bool {
-    true
-}
-fn default_disk_pressure_grace() -> u64 {
-    60
-}
-fn default_bootstrap_retention() -> u64 {
-    90
-}
-fn default_proxy_tcp_connection_age() -> u64 {
-    300
-}
-fn default_kodo_cutover_grace() -> u64 {
-    630
-}
-fn default_max_message_bytes() -> usize {
-    20 * 1024 * 1024
-}
-fn default_message_index_cache_bytes() -> usize {
-    64 * 1024 * 1024
-}
-fn default_maintenance_startup_delay() -> u64 {
-    30
-}
-fn default_node_delivery_inflight_bytes() -> usize {
-    512 * 1024 * 1024
-}
-fn default_connection_delivery_inflight_bytes() -> usize {
-    32 * 1024 * 1024
-}
-fn default_max_topics() -> usize {
-    10_000
-}
-fn default_max_publish_workers() -> usize {
-    1_024
-}
-fn default_publish_worker_idle_seconds() -> u64 {
-    60
-}
-fn default_publish_ack_mode() -> String {
-    "durable".into()
-}
-fn default_relaxed_sync_messages() -> usize {
-    2_500
-}
-fn default_relaxed_sync_bytes() -> usize {
-    8 * 1024 * 1024
-}
-fn default_relaxed_sync_interval_ms() -> u64 {
-    10
-}
-fn default_max_detailed_metric_series() -> usize {
-    1_000
-}
-fn default_discovery_replicas() -> i32 {
-    2
-}
-fn default_websocket_max_connections() -> usize {
-    1_024
-}
-fn default_websocket_max_connections_per_topic() -> usize {
-    256
-}
-fn default_websocket_frame_inflight_bytes() -> usize {
-    128 * 1024 * 1024
-}
-fn default_rollout_timeout() -> u64 {
-    600
-}
-fn default_topology_key() -> String {
-    "kubernetes.io/hostname".into()
-}
-fn default_broker_cpu_request() -> String {
-    "100m".into()
-}
-fn default_broker_memory_request() -> String {
-    "256Mi".into()
+
+default_fns! {
+    default_min_brokers -> i32 = 1;
+    default_max_brokers -> i32 = 500;
+    default_image_pull_policy -> String = "IfNotPresent".into();
+    default_eligible_selector -> String = "rustqueue.io/eligible=true".into();
+    default_storage_class -> String = "local-path".into();
+    default_storage_size -> String = "100Gi".into();
+    default_storage_feature_level -> u32 = 1;
+    default_min_free_bytes -> u64 = 10 * 1024 * 1024 * 1024;
+    default_disk_high_watermark -> u8 = 85;
+    default_disk_low_watermark -> u8 = 75;
+    enabled -> bool = true;
+    default_disk_pressure_grace -> u64 = 60;
+    default_bootstrap_retention -> u64 = 90;
+    default_proxy_tcp_connection_age -> u64 = 300;
+    default_kodo_cutover_grace -> u64 = 630;
+    default_max_message_bytes -> usize = 20 * 1024 * 1024;
+    default_message_index_cache_bytes -> usize = 64 * 1024 * 1024;
+    default_maintenance_startup_delay -> u64 = 30;
+    default_node_delivery_inflight_bytes -> usize = 512 * 1024 * 1024;
+    default_connection_delivery_inflight_bytes -> usize = 32 * 1024 * 1024;
+    default_max_topics -> usize = 10_000;
+    default_max_publish_workers -> usize = 1_024;
+    default_publish_worker_idle_seconds -> u64 = 60;
+    default_publish_ack_mode -> String = "durable".into();
+    default_relaxed_sync_messages -> usize = 2_500;
+    default_relaxed_sync_bytes -> usize = 8 * 1024 * 1024;
+    default_relaxed_sync_interval_ms -> u64 = 10;
+    default_max_detailed_metric_series -> usize = 1_000;
+    default_discovery_replicas -> i32 = 2;
+    default_websocket_max_connections -> usize = 1_024;
+    default_websocket_max_connections_per_topic -> usize = 256;
+    default_websocket_frame_inflight_bytes -> usize = 128 * 1024 * 1024;
+    default_rollout_timeout -> u64 = 600;
+    default_topology_key -> String = "kubernetes.io/hostname".into();
+    default_broker_cpu_request -> String = "100m".into();
+    default_broker_memory_request -> String = "256Mi".into();
 }
 
 #[cfg(test)]

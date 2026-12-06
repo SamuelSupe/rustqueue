@@ -33,21 +33,9 @@ pub(super) async fn ensure(
                 .controller_owner_ref(&())
                 .context("auth Secret owner")?;
             let mut string_data = BTreeMap::new();
-            string_data.insert(
-                "admin-token".into(),
-                Alphanumeric.sample_string(&mut rand::thread_rng(), 48),
-            );
-            string_data.insert(
-                "registry-token".into(),
-                Alphanumeric.sample_string(&mut rand::thread_rng(), 48),
-            );
-            string_data.insert(
-                "console-token".into(),
-                Alphanumeric.sample_string(&mut rand::thread_rng(), 48),
-            );
-            if cluster.spec.kodo_compatibility.effective_cleanup_enabled() {
+            for key in ["admin-token", "registry-token", "console-token"] {
                 string_data.insert(
-                    "kodo-cleanup-token".into(),
+                    key.into(),
                     Alphanumeric.sample_string(&mut rand::thread_rng(), 48),
                 );
             }
@@ -77,23 +65,11 @@ pub(super) async fn ensure(
         .data
         .as_ref()
         .is_some_and(|data| data.contains_key("observer-token"));
-    let missing_cleanup = secret
-        .data
-        .as_ref()
-        .is_none_or(|data| !data.contains_key("kodo-cleanup-token"));
-    let needs_cleanup =
-        cluster.spec.kodo_compatibility.effective_cleanup_enabled() && missing_cleanup;
-    if generated && (missing_console || needs_cleanup || has_observer) {
+    if generated && (missing_console || has_observer) {
         let mut additions = BTreeMap::new();
         if missing_console {
             additions.insert(
                 "console-token",
-                Alphanumeric.sample_string(&mut rand::thread_rng(), 48),
-            );
-        }
-        if needs_cleanup {
-            additions.insert(
-                "kodo-cleanup-token",
                 Alphanumeric.sample_string(&mut rand::thread_rng(), 48),
             );
         }
@@ -120,20 +96,11 @@ pub(super) async fn ensure(
     let admin_token = read("admin-token")?;
     let registry_token = read("registry-token")?;
     let console_token = read("console-token")?;
-    let mut tokens = vec![
+    validate_distinct_tokens(&[
         ("admin-token", admin_token.as_str()),
         ("registry-token", registry_token.as_str()),
         ("console-token", console_token.as_str()),
-    ];
-    let cleanup_token = if cluster.spec.kodo_compatibility.effective_cleanup_enabled() {
-        Some(read("kodo-cleanup-token")?)
-    } else {
-        None
-    };
-    if let Some(cleanup_token) = cleanup_token.as_deref() {
-        tokens.push(("kodo-cleanup-token", cleanup_token));
-    }
-    validate_distinct_tokens(&tokens)?;
+    ])?;
     Ok(AuthSecret {
         name,
         admin_token,

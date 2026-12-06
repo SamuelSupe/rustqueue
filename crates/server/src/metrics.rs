@@ -2,78 +2,76 @@ use crate::config::MetricsConfig;
 use rustqueue_queue::BrokerStats;
 use rustqueue_telemetry::render_prometheus;
 use serde::Serialize;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-#[derive(Default)]
-pub struct Metrics {
-    pub tcp_connections: AtomicI64,
-    pub websocket_connections: AtomicI64,
-    pub websocket_messages: AtomicU64,
-    pub websocket_bytes: AtomicU64,
-    pub websocket_auth_failures: AtomicU64,
-    pub websocket_capacity_rejections: AtomicU64,
-    pub websocket_slow_disconnects: AtomicU64,
-    pub websocket_non_ttl_rejections: AtomicU64,
-    pub publish_messages: AtomicU64,
-    pub publish_bytes: AtomicU64,
-    pub publish_inflight_bytes: AtomicI64,
-    pub publish_throttled_requests: AtomicU64,
-    pub publish_throttled_bytes: AtomicU64,
-    pub delivered_messages: AtomicU64,
-    pub fetch_requests: AtomicU64,
-    pub fetch_empty: AtomicU64,
-    pub fetch_batches: AtomicU64,
-    pub fetch_messages: AtomicU64,
-    pub fetch_bytes: AtomicU64,
-    pub finished_messages: AtomicU64,
-    pub requeued_messages: AtomicU64,
-    pub dead_letter_messages: AtomicU64,
-    pub retention_expired_messages: AtomicU64,
-    pub protocol_errors: AtomicU64,
-    pub auth_failures: AtomicU64,
-    pub storage_errors: AtomicU64,
-    pub disk_total_bytes: AtomicU64,
-    pub disk_available_bytes: AtomicU64,
-    pub disk_used_percent: AtomicU64,
-    pub disk_pressure: AtomicI64,
-    pub protective_evictions: AtomicU64,
-    pub protective_evicted_messages: AtomicU64,
+macro_rules! define_metrics {
+    ($(($field:ident, $atomic:ty, $prim:ty, $prom:literal, $kind:literal)),* $(,)?) => {
+        #[derive(Default)]
+        pub struct Metrics {
+            $(pub $field: $atomic,)*
+        }
+
+        #[derive(Clone, Debug, Serialize)]
+        pub struct RuntimeMetricsSnapshot {
+            $(pub $field: $prim,)*
+        }
+
+        impl Metrics {
+            pub fn snapshot(&self) -> RuntimeMetricsSnapshot {
+                RuntimeMetricsSnapshot {
+                    $($field: self.$field.load(Ordering::Relaxed),)*
+                }
+            }
+
+            pub fn render(&self) -> String {
+                let mut out = String::with_capacity(2048);
+                $(
+                    let _ = writeln!(
+                        out,
+                        concat!("# TYPE ", $prom, " ", $kind, "\n", $prom, " {}"),
+                        self.$field.load(Ordering::Relaxed),
+                    );
+                )*
+                out
+            }
+        }
+    };
 }
 
-#[derive(Clone, Debug, Serialize)]
-pub struct RuntimeMetricsSnapshot {
-    pub tcp_connections: i64,
-    pub websocket_connections: i64,
-    pub websocket_messages: u64,
-    pub websocket_bytes: u64,
-    pub websocket_auth_failures: u64,
-    pub websocket_capacity_rejections: u64,
-    pub websocket_slow_disconnects: u64,
-    pub websocket_non_ttl_rejections: u64,
-    pub publish_messages: u64,
-    pub publish_bytes: u64,
-    pub publish_inflight_bytes: i64,
-    pub publish_throttled_requests: u64,
-    pub publish_throttled_bytes: u64,
-    pub delivered_messages: u64,
-    pub fetch_requests: u64,
-    pub fetch_empty: u64,
-    pub fetch_batches: u64,
-    pub fetch_messages: u64,
-    pub fetch_bytes: u64,
-    pub finished_messages: u64,
-    pub requeued_messages: u64,
-    pub dead_letter_messages: u64,
-    pub retention_expired_messages: u64,
-    pub protocol_errors: u64,
-    pub auth_failures: u64,
-    pub storage_errors: u64,
-    pub disk_total_bytes: u64,
-    pub disk_available_bytes: u64,
-    pub disk_used_percent: u64,
-    pub disk_pressure: i64,
-    pub protective_evictions: u64,
-    pub protective_evicted_messages: u64,
+define_metrics! {
+    (tcp_connections, AtomicI64, i64, "rustqueue_tcp_connections", "gauge"),
+    (websocket_connections, AtomicI64, i64, "rustqueue_websocket_connections", "gauge"),
+    (websocket_messages, AtomicU64, u64, "rustqueue_websocket_messages_total", "counter"),
+    (websocket_bytes, AtomicU64, u64, "rustqueue_websocket_bytes_total", "counter"),
+    (websocket_auth_failures, AtomicU64, u64, "rustqueue_websocket_auth_failures_total", "counter"),
+    (websocket_capacity_rejections, AtomicU64, u64, "rustqueue_websocket_capacity_rejections_total", "counter"),
+    (websocket_slow_disconnects, AtomicU64, u64, "rustqueue_websocket_slow_disconnects_total", "counter"),
+    (websocket_non_ttl_rejections, AtomicU64, u64, "rustqueue_websocket_non_ttl_rejections_total", "counter"),
+    (publish_messages, AtomicU64, u64, "rustqueue_publish_messages_total", "counter"),
+    (publish_bytes, AtomicU64, u64, "rustqueue_publish_bytes_total", "counter"),
+    (publish_inflight_bytes, AtomicI64, i64, "rustqueue_publish_inflight_bytes", "gauge"),
+    (publish_throttled_requests, AtomicU64, u64, "rustqueue_publish_throttled_requests_total", "counter"),
+    (publish_throttled_bytes, AtomicU64, u64, "rustqueue_publish_throttled_bytes_total", "counter"),
+    (delivered_messages, AtomicU64, u64, "rustqueue_delivered_messages_total", "counter"),
+    (fetch_requests, AtomicU64, u64, "rustqueue_consumer_fetch_requests_total", "counter"),
+    (fetch_empty, AtomicU64, u64, "rustqueue_consumer_fetch_empty_total", "counter"),
+    (fetch_batches, AtomicU64, u64, "rustqueue_consumer_fetch_batches_total", "counter"),
+    (fetch_messages, AtomicU64, u64, "rustqueue_consumer_fetch_messages_total", "counter"),
+    (fetch_bytes, AtomicU64, u64, "rustqueue_consumer_fetch_bytes_total", "counter"),
+    (finished_messages, AtomicU64, u64, "rustqueue_finished_messages_total", "counter"),
+    (requeued_messages, AtomicU64, u64, "rustqueue_requeued_messages_total", "counter"),
+    (dead_letter_messages, AtomicU64, u64, "rustqueue_dead_letter_messages_total", "counter"),
+    (retention_expired_messages, AtomicU64, u64, "rustqueue_retention_expired_messages_total", "counter"),
+    (protocol_errors, AtomicU64, u64, "rustqueue_protocol_errors_total", "counter"),
+    (auth_failures, AtomicU64, u64, "rustqueue_auth_failures_total", "counter"),
+    (storage_errors, AtomicU64, u64, "rustqueue_storage_errors_total", "counter"),
+    (disk_total_bytes, AtomicU64, u64, "rustqueue_disk_total_bytes", "gauge"),
+    (disk_available_bytes, AtomicU64, u64, "rustqueue_disk_available_bytes", "gauge"),
+    (disk_used_percent, AtomicU64, u64, "rustqueue_disk_used_percent", "gauge"),
+    (disk_pressure, AtomicI64, i64, "rustqueue_disk_pressure", "gauge"),
+    (protective_evictions, AtomicU64, u64, "rustqueue_protective_evictions_total", "counter"),
+    (protective_evicted_messages, AtomicU64, u64, "rustqueue_protective_evicted_messages_total", "counter"),
 }
 
 pub fn render_broker(stats: &BrokerStats, config: &MetricsConfig) -> String {
@@ -314,150 +312,6 @@ fn escape_label(value: &str) -> String {
         .replace('\\', "\\\\")
         .replace('\n', "\\n")
         .replace('"', "\\\"")
-}
-
-impl Metrics {
-    pub fn snapshot(&self) -> RuntimeMetricsSnapshot {
-        RuntimeMetricsSnapshot {
-            tcp_connections: self.tcp_connections.load(Ordering::Relaxed),
-            websocket_connections: self.websocket_connections.load(Ordering::Relaxed),
-            websocket_messages: self.websocket_messages.load(Ordering::Relaxed),
-            websocket_bytes: self.websocket_bytes.load(Ordering::Relaxed),
-            websocket_auth_failures: self.websocket_auth_failures.load(Ordering::Relaxed),
-            websocket_capacity_rejections: self
-                .websocket_capacity_rejections
-                .load(Ordering::Relaxed),
-            websocket_slow_disconnects: self.websocket_slow_disconnects.load(Ordering::Relaxed),
-            websocket_non_ttl_rejections: self.websocket_non_ttl_rejections.load(Ordering::Relaxed),
-            publish_messages: self.publish_messages.load(Ordering::Relaxed),
-            publish_bytes: self.publish_bytes.load(Ordering::Relaxed),
-            publish_inflight_bytes: self.publish_inflight_bytes.load(Ordering::Relaxed),
-            publish_throttled_requests: self.publish_throttled_requests.load(Ordering::Relaxed),
-            publish_throttled_bytes: self.publish_throttled_bytes.load(Ordering::Relaxed),
-            delivered_messages: self.delivered_messages.load(Ordering::Relaxed),
-            fetch_requests: self.fetch_requests.load(Ordering::Relaxed),
-            fetch_empty: self.fetch_empty.load(Ordering::Relaxed),
-            fetch_batches: self.fetch_batches.load(Ordering::Relaxed),
-            fetch_messages: self.fetch_messages.load(Ordering::Relaxed),
-            fetch_bytes: self.fetch_bytes.load(Ordering::Relaxed),
-            finished_messages: self.finished_messages.load(Ordering::Relaxed),
-            requeued_messages: self.requeued_messages.load(Ordering::Relaxed),
-            dead_letter_messages: self.dead_letter_messages.load(Ordering::Relaxed),
-            retention_expired_messages: self.retention_expired_messages.load(Ordering::Relaxed),
-            protocol_errors: self.protocol_errors.load(Ordering::Relaxed),
-            auth_failures: self.auth_failures.load(Ordering::Relaxed),
-            storage_errors: self.storage_errors.load(Ordering::Relaxed),
-            disk_total_bytes: self.disk_total_bytes.load(Ordering::Relaxed),
-            disk_available_bytes: self.disk_available_bytes.load(Ordering::Relaxed),
-            disk_used_percent: self.disk_used_percent.load(Ordering::Relaxed),
-            disk_pressure: self.disk_pressure.load(Ordering::Relaxed),
-            protective_evictions: self.protective_evictions.load(Ordering::Relaxed),
-            protective_evicted_messages: self.protective_evicted_messages.load(Ordering::Relaxed),
-        }
-    }
-
-    pub fn render(&self) -> String {
-        format!(
-            concat!(
-                "# TYPE rustqueue_tcp_connections gauge\n",
-                "rustqueue_tcp_connections {}\n",
-                "# TYPE rustqueue_websocket_connections gauge\n",
-                "rustqueue_websocket_connections {}\n",
-                "# TYPE rustqueue_websocket_messages_total counter\n",
-                "rustqueue_websocket_messages_total {}\n",
-                "# TYPE rustqueue_websocket_bytes_total counter\n",
-                "rustqueue_websocket_bytes_total {}\n",
-                "# TYPE rustqueue_websocket_auth_failures_total counter\n",
-                "rustqueue_websocket_auth_failures_total {}\n",
-                "# TYPE rustqueue_websocket_capacity_rejections_total counter\n",
-                "rustqueue_websocket_capacity_rejections_total {}\n",
-                "# TYPE rustqueue_websocket_slow_disconnects_total counter\n",
-                "rustqueue_websocket_slow_disconnects_total {}\n",
-                "# TYPE rustqueue_websocket_non_ttl_rejections_total counter\n",
-                "rustqueue_websocket_non_ttl_rejections_total {}\n",
-                "# TYPE rustqueue_publish_messages_total counter\n",
-                "rustqueue_publish_messages_total {}\n",
-                "# TYPE rustqueue_publish_bytes_total counter\n",
-                "rustqueue_publish_bytes_total {}\n",
-                "# TYPE rustqueue_publish_inflight_bytes gauge\n",
-                "rustqueue_publish_inflight_bytes {}\n",
-                "# TYPE rustqueue_publish_throttled_requests_total counter\n",
-                "rustqueue_publish_throttled_requests_total {}\n",
-                "# TYPE rustqueue_publish_throttled_bytes_total counter\n",
-                "rustqueue_publish_throttled_bytes_total {}\n",
-                "# TYPE rustqueue_delivered_messages_total counter\n",
-                "rustqueue_delivered_messages_total {}\n",
-                "# TYPE rustqueue_consumer_fetch_requests_total counter\n",
-                "rustqueue_consumer_fetch_requests_total {}\n",
-                "# TYPE rustqueue_consumer_fetch_empty_total counter\n",
-                "rustqueue_consumer_fetch_empty_total {}\n",
-                "# TYPE rustqueue_consumer_fetch_batches_total counter\n",
-                "rustqueue_consumer_fetch_batches_total {}\n",
-                "# TYPE rustqueue_consumer_fetch_messages_total counter\n",
-                "rustqueue_consumer_fetch_messages_total {}\n",
-                "# TYPE rustqueue_consumer_fetch_bytes_total counter\n",
-                "rustqueue_consumer_fetch_bytes_total {}\n",
-                "# TYPE rustqueue_finished_messages_total counter\n",
-                "rustqueue_finished_messages_total {}\n",
-                "# TYPE rustqueue_requeued_messages_total counter\n",
-                "rustqueue_requeued_messages_total {}\n",
-                "# TYPE rustqueue_dead_letter_messages_total counter\n",
-                "rustqueue_dead_letter_messages_total {}\n",
-                "# TYPE rustqueue_retention_expired_messages_total counter\n",
-                "rustqueue_retention_expired_messages_total {}\n",
-                "# TYPE rustqueue_protocol_errors_total counter\n",
-                "rustqueue_protocol_errors_total {}\n",
-                "# TYPE rustqueue_auth_failures_total counter\n",
-                "rustqueue_auth_failures_total {}\n",
-                "# TYPE rustqueue_storage_errors_total counter\n",
-                "rustqueue_storage_errors_total {}\n",
-                "# TYPE rustqueue_disk_total_bytes gauge\n",
-                "rustqueue_disk_total_bytes {}\n",
-                "# TYPE rustqueue_disk_available_bytes gauge\n",
-                "rustqueue_disk_available_bytes {}\n",
-                "# TYPE rustqueue_disk_used_percent gauge\n",
-                "rustqueue_disk_used_percent {}\n",
-                "# TYPE rustqueue_disk_pressure gauge\n",
-                "rustqueue_disk_pressure {}\n",
-                "# TYPE rustqueue_protective_evictions_total counter\n",
-                "rustqueue_protective_evictions_total {}\n",
-                "# TYPE rustqueue_protective_evicted_messages_total counter\n",
-                "rustqueue_protective_evicted_messages_total {}\n"
-            ),
-            self.tcp_connections.load(Ordering::Relaxed),
-            self.websocket_connections.load(Ordering::Relaxed),
-            self.websocket_messages.load(Ordering::Relaxed),
-            self.websocket_bytes.load(Ordering::Relaxed),
-            self.websocket_auth_failures.load(Ordering::Relaxed),
-            self.websocket_capacity_rejections.load(Ordering::Relaxed),
-            self.websocket_slow_disconnects.load(Ordering::Relaxed),
-            self.websocket_non_ttl_rejections.load(Ordering::Relaxed),
-            self.publish_messages.load(Ordering::Relaxed),
-            self.publish_bytes.load(Ordering::Relaxed),
-            self.publish_inflight_bytes.load(Ordering::Relaxed),
-            self.publish_throttled_requests.load(Ordering::Relaxed),
-            self.publish_throttled_bytes.load(Ordering::Relaxed),
-            self.delivered_messages.load(Ordering::Relaxed),
-            self.fetch_requests.load(Ordering::Relaxed),
-            self.fetch_empty.load(Ordering::Relaxed),
-            self.fetch_batches.load(Ordering::Relaxed),
-            self.fetch_messages.load(Ordering::Relaxed),
-            self.fetch_bytes.load(Ordering::Relaxed),
-            self.finished_messages.load(Ordering::Relaxed),
-            self.requeued_messages.load(Ordering::Relaxed),
-            self.dead_letter_messages.load(Ordering::Relaxed),
-            self.retention_expired_messages.load(Ordering::Relaxed),
-            self.protocol_errors.load(Ordering::Relaxed),
-            self.auth_failures.load(Ordering::Relaxed),
-            self.storage_errors.load(Ordering::Relaxed),
-            self.disk_total_bytes.load(Ordering::Relaxed),
-            self.disk_available_bytes.load(Ordering::Relaxed),
-            self.disk_used_percent.load(Ordering::Relaxed),
-            self.disk_pressure.load(Ordering::Relaxed),
-            self.protective_evictions.load(Ordering::Relaxed),
-            self.protective_evicted_messages.load(Ordering::Relaxed),
-        )
-    }
 }
 
 #[cfg(test)]

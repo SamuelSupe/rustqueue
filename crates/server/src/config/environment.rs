@@ -1,6 +1,18 @@
 use super::Config;
-use anyhow::{bail, Context};
-use std::{env, fs, path::Path};
+use anyhow::Context;
+use std::env;
+
+macro_rules! parse_envs {
+    ($($name:literal => $target:expr),* $(,)?) => {
+        $(set_from_env($name, &mut $target)?;)*
+    };
+}
+
+macro_rules! string_envs {
+    ($($name:literal => $target:expr),* $(,)?) => {
+        $(if let Ok(value) = env::var($name) { $target = value; })*
+    };
+}
 
 impl Config {
     pub(super) fn apply_environment(&mut self) -> anyhow::Result<()> {
@@ -13,33 +25,11 @@ impl Config {
                 .with_context(|| "POD_NAME must end in a StatefulSet ordinal")?;
             self.node.id = ordinal.saturating_add(1);
         }
-        set_string_env(
-            "RUSTQUEUE_BROADCAST_ADDRESS",
-            &mut self.node.broadcast_address,
-        );
-        set_from_env(
-            "RUSTQUEUE_DETAILED_QUEUE_METRICS",
-            &mut self.metrics.detailed_queue_metrics,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_MAX_DETAILED_METRIC_SERIES",
-            &mut self.metrics.max_detailed_series,
-        )?;
-        set_from_env("RUSTQUEUE_TCP_ADDRESS", &mut self.network.tcp_address)?;
-        set_from_env("RUSTQUEUE_HTTP_ADDRESS", &mut self.network.http_address)?;
-        set_from_env("RUSTQUEUE_WEBSOCKET_ENABLED", &mut self.websocket.enabled)?;
-        set_from_env(
-            "RUSTQUEUE_WEBSOCKET_MAX_CONNECTIONS",
-            &mut self.websocket.max_connections,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_WEBSOCKET_MAX_CONNECTIONS_PER_TOPIC",
-            &mut self.websocket.max_connections_per_topic,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_WEBSOCKET_FRAME_INFLIGHT_BYTES",
-            &mut self.websocket.frame_inflight_bytes,
-        )?;
+        string_envs! {
+            "RUSTQUEUE_BROADCAST_ADDRESS" => self.node.broadcast_address,
+            "RUSTQUEUE_DEAD_LETTER_SUFFIX" => self.queue.dead_letter_suffix,
+            "RUSTQUEUE_LOG_FORMAT" => self.log_format,
+        }
         if let Ok(value) = env::var("RUSTQUEUE_WEBSOCKET_ALLOWED_ORIGINS") {
             self.websocket.allowed_origins = value
                 .split(',')
@@ -58,120 +48,44 @@ impl Config {
         if let Ok(value) = env::var("RUSTQUEUE_DATA_PATH") {
             self.storage.data_path = value.into();
         }
-        set_from_env(
-            "RUSTQUEUE_STORAGE_FEATURE_LEVEL",
-            &mut self.storage.feature_level,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_IO_URING_ENABLED",
-            &mut self.storage.io_uring_enabled,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_SCRUB_BYTES_PER_SECOND",
-            &mut self.storage.scrub_bytes_per_second,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES",
-            &mut self.storage.message_index_cache_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_MAINTENANCE_STARTUP_DELAY_SECONDS",
-            &mut self.storage.maintenance_startup_delay_seconds,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_MAX_MESSAGE_BYTES",
-            &mut self.queue.max_message_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_BOOTSTRAP_RETENTION_SECONDS",
-            &mut self.queue.bootstrap_retention_seconds,
-        )?;
-        set_from_env("RUSTQUEUE_MAX_TOPICS", &mut self.queue.max_topics)?;
-        set_from_env(
-            "RUSTQUEUE_MAX_PUBLISH_WORKERS",
-            &mut self.queue.max_publish_workers,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_PUBLISH_WORKER_IDLE_SECONDS",
-            &mut self.queue.publish_worker_idle_seconds,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_PUBLISH_ACK_MODE",
-            &mut self.queue.publish_ack_mode,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_RELAXED_SYNC_MESSAGES",
-            &mut self.queue.relaxed_sync_messages,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_RELAXED_SYNC_BYTES",
-            &mut self.queue.relaxed_sync_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_RELAXED_SYNC_INTERVAL_MS",
-            &mut self.queue.relaxed_sync_interval_ms,
-        )?;
-        set_from_env("RUSTQUEUE_MAX_BODY_BYTES", &mut self.limits.max_body_bytes)?;
-        set_from_env(
-            "RUSTQUEUE_HTTP_BODY_TIMEOUT_MS",
-            &mut self.limits.http_body_timeout_ms,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_DISCONNECT_ON_RETRIABLE_PUBLISH_ERROR",
-            &mut self.limits.disconnect_on_retriable_publish_error,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_TCP_COMMAND_TIMEOUT_MS",
-            &mut self.limits.tcp_command_timeout_ms,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_NODE_PUBLISH_INFLIGHT_BYTES",
-            &mut self.limits.node_publish_inflight_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_CONNECTION_PUBLISH_INFLIGHT_BYTES",
-            &mut self.limits.connection_publish_inflight_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_NODE_DELIVERY_INFLIGHT_BYTES",
-            &mut self.limits.node_delivery_inflight_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_NODE_DELIVERY_INFLIGHT_MESSAGES",
-            &mut self.limits.node_delivery_inflight_messages,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_CONNECTION_DELIVERY_INFLIGHT_BYTES",
-            &mut self.limits.connection_delivery_inflight_bytes,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_PROTECTIVE_EVICTION_ENABLED",
-            &mut self.storage.protective_eviction_enabled,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_DISK_PRESSURE_GRACE_SECONDS",
-            &mut self.storage.disk_pressure_grace_seconds,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_MESSAGE_RETENTION_SECONDS",
-            &mut self.queue.message_retention_seconds,
-        )?;
-        set_from_env(
-            "RUSTQUEUE_MAX_DELIVERY_ATTEMPTS",
-            &mut self.queue.max_delivery_attempts,
-        )?;
-        set_string_env(
-            "RUSTQUEUE_DEAD_LETTER_SUFFIX",
-            &mut self.queue.dead_letter_suffix,
-        );
-        set_string_env("RUSTQUEUE_LOG_FORMAT", &mut self.log_format);
+        parse_envs! {
+            "RUSTQUEUE_DETAILED_QUEUE_METRICS" => self.metrics.detailed_queue_metrics,
+            "RUSTQUEUE_MAX_DETAILED_METRIC_SERIES" => self.metrics.max_detailed_series,
+            "RUSTQUEUE_TCP_ADDRESS" => self.network.tcp_address,
+            "RUSTQUEUE_HTTP_ADDRESS" => self.network.http_address,
+            "RUSTQUEUE_WEBSOCKET_ENABLED" => self.websocket.enabled,
+            "RUSTQUEUE_WEBSOCKET_MAX_CONNECTIONS" => self.websocket.max_connections,
+            "RUSTQUEUE_WEBSOCKET_MAX_CONNECTIONS_PER_TOPIC" => self.websocket.max_connections_per_topic,
+            "RUSTQUEUE_WEBSOCKET_FRAME_INFLIGHT_BYTES" => self.websocket.frame_inflight_bytes,
+            "RUSTQUEUE_STORAGE_FEATURE_LEVEL" => self.storage.feature_level,
+            "RUSTQUEUE_IO_URING_ENABLED" => self.storage.io_uring_enabled,
+            "RUSTQUEUE_SCRUB_BYTES_PER_SECOND" => self.storage.scrub_bytes_per_second,
+            "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES" => self.storage.message_index_cache_bytes,
+            "RUSTQUEUE_MAINTENANCE_STARTUP_DELAY_SECONDS" => self.storage.maintenance_startup_delay_seconds,
+            "RUSTQUEUE_PROTECTIVE_EVICTION_ENABLED" => self.storage.protective_eviction_enabled,
+            "RUSTQUEUE_DISK_PRESSURE_GRACE_SECONDS" => self.storage.disk_pressure_grace_seconds,
+            "RUSTQUEUE_MAX_MESSAGE_BYTES" => self.queue.max_message_bytes,
+            "RUSTQUEUE_BOOTSTRAP_RETENTION_SECONDS" => self.queue.bootstrap_retention_seconds,
+            "RUSTQUEUE_MAX_TOPICS" => self.queue.max_topics,
+            "RUSTQUEUE_MAX_PUBLISH_WORKERS" => self.queue.max_publish_workers,
+            "RUSTQUEUE_PUBLISH_WORKER_IDLE_SECONDS" => self.queue.publish_worker_idle_seconds,
+            "RUSTQUEUE_PUBLISH_ACK_MODE" => self.queue.publish_ack_mode,
+            "RUSTQUEUE_RELAXED_SYNC_MESSAGES" => self.queue.relaxed_sync_messages,
+            "RUSTQUEUE_RELAXED_SYNC_BYTES" => self.queue.relaxed_sync_bytes,
+            "RUSTQUEUE_RELAXED_SYNC_INTERVAL_MS" => self.queue.relaxed_sync_interval_ms,
+            "RUSTQUEUE_MESSAGE_RETENTION_SECONDS" => self.queue.message_retention_seconds,
+            "RUSTQUEUE_MAX_DELIVERY_ATTEMPTS" => self.queue.max_delivery_attempts,
+            "RUSTQUEUE_MAX_BODY_BYTES" => self.limits.max_body_bytes,
+            "RUSTQUEUE_HTTP_BODY_TIMEOUT_MS" => self.limits.http_body_timeout_ms,
+            "RUSTQUEUE_DISCONNECT_ON_RETRIABLE_PUBLISH_ERROR" => self.limits.disconnect_on_retriable_publish_error,
+            "RUSTQUEUE_TCP_COMMAND_TIMEOUT_MS" => self.limits.tcp_command_timeout_ms,
+            "RUSTQUEUE_NODE_PUBLISH_INFLIGHT_BYTES" => self.limits.node_publish_inflight_bytes,
+            "RUSTQUEUE_CONNECTION_PUBLISH_INFLIGHT_BYTES" => self.limits.connection_publish_inflight_bytes,
+            "RUSTQUEUE_NODE_DELIVERY_INFLIGHT_BYTES" => self.limits.node_delivery_inflight_bytes,
+            "RUSTQUEUE_NODE_DELIVERY_INFLIGHT_MESSAGES" => self.limits.node_delivery_inflight_messages,
+            "RUSTQUEUE_CONNECTION_DELIVERY_INFLIGHT_BYTES" => self.limits.connection_delivery_inflight_bytes,
+        }
         Ok(())
-    }
-}
-
-fn set_string_env(name: &str, target: &mut String) {
-    if let Ok(value) = env::var(name) {
-        *target = value;
     }
 }
 
@@ -186,17 +100,4 @@ where
             .with_context(|| format!("parse environment variable {name}"))?;
     }
     Ok(())
-}
-
-pub(super) fn read_optional_secret(path: Option<&Path>) -> anyhow::Result<Option<String>> {
-    path.map(|path| {
-        let value = fs::read_to_string(path)
-            .with_context(|| format!("read secret file {}", path.display()))?;
-        let value = value.trim().to_owned();
-        if value.is_empty() {
-            bail!("secret file {} is empty", path.display());
-        }
-        Ok(value)
-    })
-    .transpose()
 }

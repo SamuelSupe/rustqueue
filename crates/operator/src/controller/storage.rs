@@ -47,7 +47,8 @@ pub(super) async fn reconcile(
         if claim_ordinal(&name, &cluster.name_any())
             .is_some_and(|ordinal| ordinal >= desired_replicas.max(0) as u32)
         {
-            orphaned.push(name.clone());
+            orphaned.push(name);
+            continue;
         }
         let actual_class = claim
             .spec
@@ -171,8 +172,16 @@ fn claim_ordinal(name: &str, cluster: &str) -> Option<u32> {
 
 pub(super) fn parse_quantity(value: &str) -> anyhow::Result<u128> {
     let split = value
-        .find(|character: char| !character.is_ascii_digit() && character != '.')
+        .find(|character: char| {
+            !character.is_ascii_digit() && !matches!(character, '.' | 'e' | 'E' | '+' | '-')
+        })
         .unwrap_or(value.len());
+    // Handle trailing "E" (Exabytes) vs scientific exponent like "1e9" / "1E6".
+    let split = if split == value.len() && value.ends_with('E') {
+        value.len() - 1
+    } else {
+        split
+    };
     let (number, suffix) = value.split_at(split);
     anyhow::ensure!(!number.is_empty(), "invalid resource quantity {value}");
     let number: f64 = number.parse()?;
@@ -182,7 +191,7 @@ pub(super) fn parse_quantity(value: &str) -> anyhow::Result<u128> {
     );
     let multiplier = match suffix {
         "" => 1_u128,
-        "K" => 1_000,
+        "k" | "K" => 1_000,
         "M" => 1_000_000,
         "G" => 1_000_000_000,
         "T" => 1_000_000_000_000,
@@ -214,5 +223,50 @@ mod tests {
     fn identifies_only_this_statefulsets_retained_claims() {
         assert_eq!(claim_ordinal("data-queue-12", "queue"), Some(12));
         assert_eq!(claim_ordinal("data-other-12", "queue"), None);
+    }
+
+    proptest::proptest! {
+        /// Operator Bug #22: parse_quantity handles Kubernetes SI (`k`/`K`, `M`, `G`, `E`),
+        /// binary (`Ki`, `Mi`, `Gi`), and scientific notation (`NeM`) consistently and monotonically.
+        #[test]
+        fn prop_parse_quantity_equivalence_and_monotonicity(
+            a in 1u64..100_000,
+            delta in 1u64..100_000,
+        ) {
+            let b = a + delta;
+            // Equivalence across k, K, and e3
+            let k_lower = parse_quantity(&format!("{a}k")).unwrap();
+            let k_upper = parse_quantity(&format!("{a}K")).unwrap();
+            let e3 = parse_quantity(&format!("{a}e3")).unwrap();
+            proptest::prop_assert_eq!(k_lower, (a as u128) * 1_000);
+            proptest::prop_assert_eq!(k_lower, k_upper);
+            proptest::prop_assert_eq!(k_lower, e3);
+
+            // Equivalence across M/e6 and G/e9
+            proptest::prop_assert_eq!(
+                parse_quantity(&format!("{a}M")).unwrap(),
+                parse_quantity(&format!("{a}e6")).unwrap()
+            );
+            proptest::prop_assert_eq!(
+                parse_quantity(&format!("{a}G")).unwrap(),
+                parse_quantity(&format!("{a}E9")).unwrap()
+            );
+
+            // Trailing Exabyte 'E' distinct from scientific 'E'
+            proptest::prop_assert_eq!(
+                parse_quantity("1E").unwrap(),
+                1_000_000_000_000_000_000u128
+            );
+
+            // Monotonicity across units & values
+            let ki = parse_quantity(&format!("{a}Ki")).unwrap();
+            let mi = parse_quantity(&format!("{a}Mi")).unwrap();
+            let gi = parse_quantity(&format!("{a}Gi")).unwrap();
+            proptest::prop_assert!(ki < mi && mi < gi);
+            let ki_b = parse_quantity(&format!("{b}Ki")).unwrap();
+            let gi_b = parse_quantity(&format!("{b}Gi")).unwrap();
+            proptest::prop_assert!(ki < ki_b);
+            proptest::prop_assert!(gi < gi_b);
+        }
     }
 }
