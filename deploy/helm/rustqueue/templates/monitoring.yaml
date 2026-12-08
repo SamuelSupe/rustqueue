@@ -157,4 +157,34 @@ spec:
           labels: {severity: warning}
           annotations:
             summary: RustQueue local durable fsync p99 exceeds one second
+        - alert: RustQueueRelaxedSyncLagHigh
+          expr: max(rustqueue_publish_sync_lag_seconds{namespace="{{ .Release.Namespace }}",service="{{ .Values.queue.name }}-brokers"}) > 5
+          for: 1m
+          labels: {severity: warning}
+          annotations:
+            summary: RustQueue relaxed-mode background fsync lag exceeds five seconds
+        - alert: RustQueueDiscoveryEndpointSliceTimeouts
+          expr: increase(rustqueue_discovery_endpoint_slice_timeouts_total{namespace="{{ .Release.Namespace }}",service="{{ .Values.queue.name }}-discovery"}[5m]) > 3
+          labels: {severity: warning}
+          annotations:
+            summary: RustQueue Discovery experienced repeated Kubernetes EndpointSlice timeouts
+        - alert: RustQueueDeliveryBudgetSaturated
+          expr: sum(rustqueue_delivery_budget_waiters{namespace="{{ .Release.Namespace }}",service="{{ .Values.queue.name }}-brokers"}) > 0
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: RustQueue delivery memory or in-flight slot budget has sustained waiters
+        {{- if .Values.queue.websocket.enabled }}
+        - alert: RustQueueWebSocketCapacityRejected
+          expr: increase(rustqueue_websocket_capacity_rejections_total{namespace="{{ .Release.Namespace }}",service="{{ .Values.queue.name }}-brokers"}[5m]) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: RustQueue rejected WebSocket live subscriptions due to connection or frame-memory limits
+        - alert: RustQueueWebSocketSlowDisconnects
+          expr: rate(rustqueue_websocket_slow_disconnects_total{namespace="{{ .Release.Namespace }}",service="{{ .Values.queue.name }}-brokers"}[5m]) > 1
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: RustQueue is repeatedly disconnecting slow WebSocket consumers
+        {{- end }}
 {{- end }}

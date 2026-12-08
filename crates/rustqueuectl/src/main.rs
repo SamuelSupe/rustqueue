@@ -1,11 +1,14 @@
 use anyhow::{bail, Context};
 use clap::{Parser, Subcommand, ValueEnum};
 use futures::{stream, StreamExt};
-use k8s_openapi::api::core::v1::{Pod, Secret};
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod, Secret};
+use k8s_openapi::api::storage::v1::StorageClass;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::{Client, ResourceExt};
 use rustqueue_operator::RustQueue;
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Parser)]
@@ -28,6 +31,10 @@ struct Cli {
 enum Command {
     Status,
     Brokers,
+    Doctor {
+        #[arg(long)]
+        json: bool,
+    },
     Stats,
     Scrub,
     Maintenance {
@@ -72,6 +79,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", serde_json::to_string_pretty(&cluster)?);
         }
         Command::Brokers => brokers(&client, &cli.namespace, &cli.name).await?,
+        Command::Doctor { json } => doctor(&client, &cli.namespace, &cli.name, json).await?,
         Command::Stats => fanout(&client, &cli.namespace, &cli.name, Fanout::Stats).await?,
         Command::Scrub => fanout(&client, &cli.namespace, &cli.name, Fanout::Scrub).await?,
         Command::Maintenance { broker, action } => {
@@ -293,4 +301,449 @@ fn unix_nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum CheckSeverity {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DoctorCheck {
+    name: &'static str,
+    status: CheckSeverity,
+    detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct DoctorReport {
+    namespace: String,
+    name: String,
+    healthy: bool,
+    checks: Vec<DoctorCheck>,
+}
+
+async fn doctor(client: &Client, namespace: &str, name: &str, as_json: bool) -> anyhow::Result<()> {
+    let cluster = Api::<RustQueue>::namespaced(client.clone(), namespace)
+        .get(name)
+        .await
+        .with_context(|| format!("fetch RustQueue {namespace}/{name}"))?;
+    let pods = broker_pods(client, namespace, name).await?;
+    let pvc_selector =
+        format!("app.kubernetes.io/instance={name},app.kubernetes.io/component=broker");
+    let pvcs = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace)
+        .list(&ListParams::default().labels(&pvc_selector))
+        .await?
+        .items;
+    let storage_class = Api::<StorageClass>::all(client.clone())
+        .get(&cluster.spec.storage_class_name)
+        .await
+        .ok();
+    let report = evaluate_doctor(
+        namespace,
+        name,
+        &cluster,
+        &pods,
+        &pvcs,
+        storage_class.as_ref(),
+    );
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("CHECK\tSTATUS\tDETAIL");
+        for check in &report.checks {
+            let status = match check.status {
+                CheckSeverity::Ok => "OK",
+                CheckSeverity::Warn => "WARN",
+                CheckSeverity::Fail => "FAIL",
+            };
+            println!("{}\t{}\t{}", check.name, status, check.detail);
+        }
+    }
+    if !report.healthy {
+        bail!("cluster doctor found one or more failing checks");
+    }
+    Ok(())
+}
+
+fn evaluate_doctor(
+    namespace: &str,
+    name: &str,
+    cluster: &RustQueue,
+    pods: &[Pod],
+    pvcs: &[PersistentVolumeClaim],
+    storage_class: Option<&StorageClass>,
+) -> DoctorReport {
+    let mut checks = Vec::new();
+    let status = cluster.status.as_ref();
+
+    let (ready_status, ready_detail) = match status {
+        Some(status) => {
+            let ready_condition = status
+                .conditions
+                .iter()
+                .find(|condition| condition.type_ == "Ready");
+            let is_ready = status.phase == "Ready"
+                && status.ready_brokers >= status.desired_brokers
+                && status.desired_brokers > 0
+                && ready_condition.is_none_or(|condition| condition.status == "True");
+            let severity = if is_ready {
+                CheckSeverity::Ok
+            } else {
+                CheckSeverity::Fail
+            };
+            (
+                severity,
+                format!(
+                    "phase={} ready={}/{} message={}",
+                    status.phase, status.ready_brokers, status.desired_brokers, status.message
+                ),
+            )
+        }
+        None => (
+            CheckSeverity::Fail,
+            "RustQueue status has not been reported by the Operator yet".into(),
+        ),
+    };
+    checks.push(DoctorCheck {
+        name: "cluster_ready",
+        status: ready_status,
+        detail: ready_detail,
+    });
+
+    let ready_pods = pods.iter().filter(|pod| is_ready(pod)).count();
+    let revisions: BTreeSet<&str> = pods
+        .iter()
+        .filter_map(|pod| {
+            pod.metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get("rustqueue.io/revision"))
+                .map(String::as_str)
+        })
+        .collect();
+    let (pod_status, pod_detail) = if pods.is_empty() {
+        (CheckSeverity::Fail, "no broker Pods found".into())
+    } else if ready_pods < pods.len() {
+        (
+            CheckSeverity::Fail,
+            format!("{ready_pods}/{} broker Pods are Ready", pods.len()),
+        )
+    } else if revisions.len() > 1 {
+        (
+            CheckSeverity::Warn,
+            format!(
+                "{ready_pods}/{} broker Pods Ready across {} revisions (rollout in progress)",
+                pods.len(),
+                revisions.len()
+            ),
+        )
+    } else {
+        (
+            CheckSeverity::Ok,
+            format!(
+                "{ready_pods}/{} broker Pods Ready on revision {}",
+                pods.len(),
+                revisions.iter().next().copied().unwrap_or("-")
+            ),
+        )
+    };
+    checks.push(DoctorCheck {
+        name: "broker_pods",
+        status: pod_status,
+        detail: pod_detail,
+    });
+
+    let bound_pvcs = pvcs
+        .iter()
+        .filter(|pvc| {
+            pvc.status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                == Some("Bound")
+        })
+        .count();
+    let (sc_status, sc_detail) = match storage_class {
+        Some(sc) if sc.allow_volume_expansion == Some(true) => (
+            CheckSeverity::Ok,
+            format!(
+                "StorageClass {} allows volume expansion ({bound_pvcs}/{} broker PVCs Bound)",
+                cluster.spec.storage_class_name,
+                pvcs.len()
+            ),
+        ),
+        Some(_) => (
+            CheckSeverity::Warn,
+            format!(
+                "StorageClass {} does not enable allowVolumeExpansion; online PVC growth will be blocked",
+                cluster.spec.storage_class_name
+            ),
+        ),
+        None => (
+            CheckSeverity::Warn,
+            format!(
+                "StorageClass {} could not be read (check ClusterRole or class name)",
+                cluster.spec.storage_class_name
+            ),
+        ),
+    };
+    checks.push(DoctorCheck {
+        name: "storage_class",
+        status: sc_status,
+        detail: sc_detail,
+    });
+
+    let orphaned = status.map_or(0, |status| status.orphaned_pvcs.len());
+    checks.push(DoctorCheck {
+        name: "orphaned_pvcs",
+        status: if orphaned == 0 {
+            CheckSeverity::Ok
+        } else {
+            CheckSeverity::Warn
+        },
+        detail: if orphaned == 0 {
+            "none".into()
+        } else {
+            format!(
+                "{orphaned} retained PVC(s) above desired replica count: {}",
+                status.unwrap().orphaned_pvcs.join(", ")
+            )
+        },
+    });
+
+    let active_feature = status.map_or(0, |status| status.active_storage_feature_level);
+    let desired_feature = cluster.spec.storage_feature_level;
+    checks.push(DoctorCheck {
+        name: "storage_feature_fence",
+        status: if active_feature >= desired_feature && active_feature > 0 {
+            CheckSeverity::Ok
+        } else {
+            CheckSeverity::Warn
+        },
+        detail: format!("active={active_feature} desired={desired_feature}"),
+    });
+
+    let mut durability_notes = Vec::new();
+    if cluster.spec.publish_ack_mode != "durable" {
+        durability_notes.push(format!(
+            "publishAckMode={} has an explicit crash-loss window",
+            cluster.spec.publish_ack_mode
+        ));
+    }
+    if cluster.spec.protective_eviction_enabled {
+        durability_notes.push(
+            "protectiveEvictionEnabled=true may drop oldest segments under sustained disk pressure"
+                .into(),
+        );
+    }
+    if cluster.spec.io_uring_enabled {
+        durability_notes.push("ioUringEnabled=true (experimental opt-in backend)".into());
+    }
+    checks.push(DoctorCheck {
+        name: "durability_policy",
+        status: if durability_notes.is_empty() {
+            CheckSeverity::Ok
+        } else {
+            CheckSeverity::Warn
+        },
+        detail: if durability_notes.is_empty() {
+            "durable local-fsync publish ACK, protective eviction disabled".into()
+        } else {
+            durability_notes.join("; ")
+        },
+    });
+
+    let tls_summary = match cluster.spec.client_tls_secret_name.as_deref() {
+        Some(secret) => format!(
+            "tls=enabled(secret={secret},required={},mtls={})",
+            cluster.spec.client_tls.required, cluster.spec.client_tls.require_client_certificate
+        ),
+        None => "tls=disabled".into(),
+    };
+    let auth_summary = if cluster.spec.auth_http_addresses.is_empty() {
+        "auth=disabled".into()
+    } else {
+        format!(
+            "auth={} endpoint(s)",
+            cluster.spec.auth_http_addresses.len()
+        )
+    };
+    let netpol_summary = if cluster.spec.network_policy.restrict_ingress
+        || cluster.spec.kodo_compatibility.enabled
+    {
+        "ingress=restricted"
+    } else {
+        "ingress=cluster-wide"
+    };
+    checks.push(DoctorCheck {
+        name: "security_posture",
+        status: if cluster.spec.client_tls_secret_name.is_none()
+            && cluster.spec.auth_http_addresses.is_empty()
+            && !cluster.spec.network_policy.restrict_ingress
+            && !cluster.spec.kodo_compatibility.enabled
+        {
+            CheckSeverity::Warn
+        } else {
+            CheckSeverity::Ok
+        },
+        detail: format!("{tls_summary}, {auth_summary}, {netpol_summary}"),
+    });
+
+    if let Some(op) = status.and_then(|status| status.current_operation.as_ref()) {
+        let severity = match op.phase.as_str() {
+            "Completed" => CheckSeverity::Ok,
+            "Failed" | "Blocked" | "TimedOut" => CheckSeverity::Fail,
+            _ => CheckSeverity::Warn,
+        };
+        checks.push(DoctorCheck {
+            name: "current_operation",
+            status: severity,
+            detail: format!(
+                "kind={} phase={} target={} message={}",
+                op.kind, op.phase, op.target, op.message
+            ),
+        });
+    }
+
+    let healthy = checks
+        .iter()
+        .all(|check| check.status != CheckSeverity::Fail);
+    DoctorReport {
+        namespace: namespace.into(),
+        name: name.into(),
+        healthy,
+        checks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_cluster(phase: &str, ready: i32, desired: i32) -> RustQueue {
+        serde_json::from_value(json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "rustqueue", "namespace": "rustqueue"},
+            "spec": {
+                "image": "ghcr.io/samuelsupe/rustqueue:1.0.0",
+                "storageClassName": "ssd-rwo",
+                "clientTlsSecretName": "broker-tls",
+                "clientTls": {"required": true, "requireClientCertificate": true},
+                "networkPolicy": {
+                    "restrictIngress": true,
+                    "allowedNamespaceSelector": {"env": "prod"}
+                }
+            },
+            "status": {
+                "desiredBrokers": desired,
+                "readyBrokers": ready,
+                "phase": phase,
+                "message": "all brokers ready",
+                "activeStorageFeatureLevel": 1,
+                "conditions": [{
+                    "type": "Ready",
+                    "status": if phase == "Ready" { "True" } else { "False" },
+                    "reason": "Ready",
+                    "message": "ok",
+                    "lastTransitionTime": "2026-01-01T00:00:00Z"
+                }],
+                "orphanedPvcs": []
+            }
+        }))
+        .unwrap()
+    }
+
+    fn sample_pod(name: &str, ready: bool, revision: &str) -> Pod {
+        serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "annotations": {"rustqueue.io/revision": revision}
+            },
+            "status": {
+                "conditions": [{
+                    "type": "Ready",
+                    "status": if ready { "True" } else { "False" }
+                }]
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn doctor_reports_healthy_production_cluster() {
+        let cluster = sample_cluster("Ready", 3, 3);
+        let pods = vec![
+            sample_pod("rustqueue-0", true, "rev1"),
+            sample_pod("rustqueue-1", true, "rev1"),
+            sample_pod("rustqueue-2", true, "rev1"),
+        ];
+        let sc: StorageClass = serde_json::from_value(json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {"name": "ssd-rwo"},
+            "provisioner": "ebs.csi.aws.com",
+            "allowVolumeExpansion": true
+        }))
+        .unwrap();
+
+        let report = evaluate_doctor("rustqueue", "rustqueue", &cluster, &pods, &[], Some(&sc));
+        assert!(report.healthy);
+        assert!(report
+            .checks
+            .iter()
+            .all(|check| check.status == CheckSeverity::Ok));
+    }
+
+    #[test]
+    fn doctor_flags_unready_pods_orphaned_pvcs_and_relaxed_durability() {
+        let mut cluster = sample_cluster("Degraded", 2, 3);
+        cluster.spec.publish_ack_mode = "nsq_relaxed".into();
+        cluster
+            .status
+            .as_mut()
+            .unwrap()
+            .orphaned_pvcs
+            .push("data-rustqueue-3".into());
+        let pods = vec![
+            sample_pod("rustqueue-0", true, "rev1"),
+            sample_pod("rustqueue-1", true, "rev2"),
+            sample_pod("rustqueue-2", false, "rev1"),
+        ];
+
+        let report = evaluate_doctor("rustqueue", "rustqueue", &cluster, &pods, &[], None);
+        assert!(!report.healthy);
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "broker_pods")
+                .unwrap()
+                .status,
+            CheckSeverity::Fail
+        );
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "orphaned_pvcs")
+                .unwrap()
+                .status,
+            CheckSeverity::Warn
+        );
+        assert_eq!(
+            report
+                .checks
+                .iter()
+                .find(|c| c.name == "durability_policy")
+                .unwrap()
+                .status,
+            CheckSeverity::Warn
+        );
+    }
 }

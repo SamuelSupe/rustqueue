@@ -33,7 +33,13 @@ when `proxyNodeSelector` selects only one node.
 ```sh
 rustqueuectl --namespace rustqueue --name rustqueue status
 rustqueuectl --namespace rustqueue --name rustqueue brokers
+rustqueuectl --namespace rustqueue --name rustqueue doctor
 ```
+
+For incident response, PVC loss, storage isolation, and `v0.11.x -> v1.0`
+upgrade procedures, see the [Disaster recovery runbook](disaster-recovery.md).
+For Prometheus/Grafana dashboards, import
+[`deploy/monitoring/grafana-dashboard.json`](../../deploy/monitoring/grafana-dashboard.json).
 
 Important status fields:
 
@@ -187,7 +193,7 @@ Canary approval is optional:
 ```sh
 helm upgrade rustqueue deploy/helm/rustqueue \
   --namespace rustqueue \
-  --set queue.image=registry.example/rustqueue:0.11.2 \
+  --set queue.image=ghcr.io/samuelsupe/rustqueue:0.12.0 \
   --set queue.rollout.requireCanaryApproval=true
 
 rustqueuectl -n rustqueue rollout approve
