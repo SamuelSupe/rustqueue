@@ -93,7 +93,7 @@ helm-lint:
 		--set queue.kodoCompatibility.enabled=true \
 		--set queue.imagePullPolicy=Never \
 		--set queue.publishAckMode=nsq_relaxed
-	! rg -n 'x-kubernetes-preserve-unknown-fields:[[:space:]]*false' \
+	! grep -rnE 'x-kubernetes-preserve-unknown-fields:[[:space:]]*false' \
 		deploy/helm/rustqueue/crds
 
 helm-template:

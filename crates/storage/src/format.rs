@@ -27,7 +27,7 @@ pub fn ensure_data_format(root: &Path) -> io::Result<DataFormat> {
             if contains_legacy_layout(root)? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "RustQueue 0.7 requires an empty format-v7 data directory; older data cannot be migrated in place",
+                    "RustQueue requires an empty format-v7 data directory; pre-v7 data cannot be migrated in place",
                 ));
             }
             let format = DataFormat {

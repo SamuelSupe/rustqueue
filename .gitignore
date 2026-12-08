@@ -18,3 +18,5 @@ benchmarks/results/
 /.pnpm-store/
 .DS_Store
 /.workflow/
+/dist/
+/release/
