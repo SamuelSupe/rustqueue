@@ -8,17 +8,19 @@
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.28%2B-326CE5.svg)](https://kubernetes.io/)
 
 [Architecture](docs/architecture/share-nothing-v7.md) ·
+[1.0 compatibility contract](docs/architecture/compatibility-v1.md) ·
 [NSQ performance boundaries](docs/architecture/nsq-performance.md) ·
 [Kubernetes operations](docs/operations/kubernetes.md) ·
+[Disaster recovery](docs/operations/disaster-recovery.md) ·
 [Console operations](docs/operations/console.md) ·
-[v0.11.2 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.2)
+[v0.12.0 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.0)
 
-RustQueue 0.11.2 is a Kubernetes-native, NSQ V2-compatible message queue for
+RustQueue 0.12.0 is a Kubernetes-native, NSQ V2-compatible message queue for
 trusted internal networks. It is written in Rust and uses a deliberately
 simple share-nothing model: each Broker owns one durable RWO PVC, while
 Kubernetes provides scheduling, rollout and discovery.
 
-> Current release: [v0.11.2](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.11.2).
+> Current release: [v0.12.0](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.0).
 > RustQueue is a production candidate for workloads that accept single-PVC
 > durability and at-least-once delivery. It does not replicate messages between
 > Brokers and is not an HA replacement for a replicated log.
@@ -45,37 +47,52 @@ messages stored on that Broker are lost. Configure disk pressure protection,
 monitor the exported metrics, and choose PVC/storage failure policies that fit
 your workload before deploying to production.
 
-## What's new in 0.11.2
+## What's new in 0.12.0
 
-- Preserve queue and Channel state across recovery, out-of-order settlement,
-  sparse segment retention and interrupted management operations.
-- Keep Discovery and Proxy routing aligned with Broker readiness and separate
-  publish and consume availability during drain.
-- Improve Broker, Operator and Console handling of storage and management
-  transitions. Exercise these paths with crash recovery and property tests.
+- **1.0 API graduation & contract freeze.** All Kubernetes CRDs (`RustQueue`,
+  `RustQueueTopic`, `RustQueueChannel`) graduate to `rustqueue.io/v1` while
+  serving transitional `v1alpha1` compatibility with automated schema-sync
+  verification. Added [the 1.0 compatibility contract](docs/architecture/compatibility-v1.md),
+  root `LICENSE`, `SECURITY.md`, and `CHANGELOG.md`.
+- **Kubernetes security & production tuning.** Operator and Helm now expose
+  mandatory TCP TLS/mTLS (`clientTls.required`,
+  `clientTls.requireClientCertificate`), external NSQ AUTH
+  (`authHttpAddresses`), restricted ingress `NetworkPolicy` selectors, core
+  Broker memory/timeout/DLQ/scrub limits, and Console HTTP security headers
+  plus opt-in `Secure` management cookies (`console.secureCookie`).
+- **Day-2 operations, observability & delivery.** Added `rustqueuectl doctor`,
+  bounded-memory multi-day `tests/soak`, prebuilt Grafana dashboard
+  (`deploy/monitoring/grafana-dashboard.json`), expanded Prometheus alerts,
+  the [disaster recovery runbook](docs/operations/disaster-recovery.md), and
+  multi-architecture GHCR container image + OCI Helm Chart publishing with
+  `cargo-deny`, Trivy, and SLSA build provenance.
 
-See the [v0.11.2 release notes](docs/releases/v0.11.2.md) and the
+See the [v0.12.0 release notes](docs/releases/v0.12.0.md) and the
 [optional io_uring configuration](docs/architecture/io-uring.md).
 
-## Download 0.11.2
+## Download 0.12.0
 
-Every release contains native Linux binaries, the Console UI, source, the Helm
-Chart and a checksum manifest:
+Every release publishes multi-architecture container images (`linux/amd64`,
+`linux/arm64`) on GHCR, an OCI Helm Chart, native Linux binary archives,
+source, and a checksum manifest:
 
 | Asset | Contents |
 | --- | --- |
-| `rustqueue-0.11.2-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI and example configuration |
-| `rustqueue-0.11.2-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI and example configuration |
-| `rustqueue-0.11.2-source.tar.gz` | Source archive for the tagged commit |
-| `rustqueue-0.11.2.tgz` | Helm Chart |
-| `SHA256SUMS-0.11.2` | SHA-256 checksums for every downloadable artifact |
+| `ghcr.io/samuelsupe/rustqueue:0.12.0` | Multi-arch runtime image (Broker, Discovery, Proxy, Console, CLI) |
+| `ghcr.io/samuelsupe/rustqueue-operator:0.12.0` | Multi-arch Kubernetes Operator image |
+| `oci://ghcr.io/samuelsupe/charts/rustqueue` | OCI Helm Chart (`--version 0.12.0`) |
+| `rustqueue-0.12.0-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI, license and example configuration |
+| `rustqueue-0.12.0-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI, license and example configuration |
+| `rustqueue-0.12.0-source.tar.gz` | Source archive for the tagged commit |
+| `rustqueue-0.12.0.tgz` | Helm Chart archive |
+| `SHA256SUMS-0.12.0` | SHA-256 checksums for every downloadable archive |
 
 ```sh
 arch="$(uname -m)"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.2/rustqueue-0.11.2-linux-${arch}.tar.gz"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.11.2/SHA256SUMS-0.11.2"
-sha256sum --check --ignore-missing SHA256SUMS-0.11.2
-tar -xzf "rustqueue-0.11.2-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.0/rustqueue-0.12.0-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.0/SHA256SUMS-0.12.0"
+sha256sum --check --ignore-missing SHA256SUMS-0.12.0
+tar -xzf "rustqueue-0.12.0-linux-${arch}.tar.gz"
 ```
 
 ## Architecture
@@ -373,9 +390,9 @@ Prerequisites:
 ```sh
 kubectl label node worker-1 rustqueue.io/eligible=true
 
-helm upgrade --install rustqueue deploy/helm/rustqueue \
+helm upgrade --install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
+  --version 0.12.0 \
   --namespace rustqueue --create-namespace \
-  --set queue.image=registry.example/rustqueue:0.11.2 \
   --set queue.storageClassName=ssd-rwo
 ```
 
@@ -579,6 +596,7 @@ Pod network is reachable.
 ```sh
 rustqueuectl --namespace rustqueue status
 rustqueuectl --namespace rustqueue brokers
+rustqueuectl --namespace rustqueue doctor
 rustqueuectl --namespace rustqueue maintenance rustqueue-4 enable
 rustqueuectl --namespace rustqueue maintenance rustqueue-4 disable
 rustqueuectl --namespace rustqueue storage 500Gi
@@ -631,15 +649,15 @@ go run . -lookup localhost:4161 \
   -tcp localhost:4150,localhost:5150,localhost:6150 -duration 24h -rate 10
 ```
 
-The client retains message IDs until the final report, so its memory grows with
-the duration and rate. A low rate bounds that client cost and validates
-long-term integrity; it does not qualify saturation throughput. Inspect the
-report's duplicates, publish errors and unconfirmed deliveries as well as its
-exit status, missing messages and final Broker backlog.
+The client compacts contiguous acknowledged-and-consumed sequences into a
+monotonic watermark, keeping memory bounded to in-flight traffic rather than
+total message count across multi-day runs. Inspect the report's duplicates,
+publish errors, unconfirmed deliveries, `verified_floor`, and `peak_pending`
+as well as its exit status, missing messages and final Broker backlog.
 
-The v0.11.2 CI/CD workflow publishes a Release only after the non-Kubernetes
-release gate, both native Linux builds, packaging and checksum verification
-succeed. The v0.8.0 Kodo compatibility baseline additionally passed the
+The v0.12.0 CI/CD workflow publishes a Release, multi-arch GHCR images, and OCI
+Helm Chart only after security auditing, the non-Kubernetes release gate, both
+native Linux builds, packaging, CVE scanning, and checksum verification succeed. The v0.8.0 Kodo compatibility baseline additionally passed the
 unmodified Kodo source replay, an exact 104,857,500-byte `PUB`/`DPUB` with one
 Gateway failover, and a three-Broker operational ledger with 3,239 expected and
 unique messages, zero missing, zero duplicates and zero publish errors.

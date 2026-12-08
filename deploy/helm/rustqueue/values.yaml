@@ -4,8 +4,8 @@ fullnameOverride: ""
 operator:
   replicas: 2
   image:
-    repository: rustqueue-operator
-    tag: "0.11.2"
+    repository: ghcr.io/samuelsupe/rustqueue-operator
+    tag: "0.12.0"
     pullPolicy: IfNotPresent
   log: rustqueue_operator=info
   resources:
@@ -20,7 +20,7 @@ operator:
 queue:
   create: true
   name: rustqueue
-  image: rustqueue:0.11.2
+  image: ghcr.io/samuelsupe/rustqueue:0.12.0
   imagePullPolicy: IfNotPresent
   minBrokers: 1
   maxBrokers: 500
@@ -33,8 +33,11 @@ queue:
   # Optional profile installed under each node's kubelet seccomp directory.
   brokerSeccompProfilePath: ""
   messageIndexCacheBytes: 67108864
+  entryCacheBytes: 67108864
+  scrubBytesPerSecond: 67108864
   maintenanceStartupDelaySeconds: 30
   nodeDeliveryInflightBytes: 536870912
+  nodeDeliveryInflightMessages: 262144
   connectionDeliveryInflightBytes: 33554432
   minFreeBytes: 10737418240
   diskHighWatermarkPercent: 85
@@ -47,6 +50,10 @@ queue:
   # go-nsq Lookupd poll cannot age out a newly discovered owner's messages.
   bootstrapRetentionSeconds: 90
   maxMessageBytes: 20971520
+  messageTimeoutMs: 60000
+  maxDeliveryAttempts: 16
+  deadLetterSuffix: .DLQ
+  maxConnections: 10000
   maxTopics: 10000
   maxPublishWorkers: 1024
   publishWorkerIdleSeconds: 60
@@ -60,6 +67,15 @@ queue:
   maxDetailedMetricSeries: 1000
   registrySecretName: ""
   clientTlsSecretName: ""
+  clientTls:
+    required: false
+    requireClientCertificate: false
+  authHttpAddresses: []
+  networkPolicy:
+    restrictIngress: false
+    allowedPodSelector: {}
+    allowedNamespaceSelector: {}
+    metricsNamespaceSelector: {}
   discoveryReplicas: 2
   websocket:
     enabled: false
@@ -121,6 +137,8 @@ console:
   pollIntervalSeconds: 2
   catalogRefreshIntervalSeconds: 30
   historyMinutes: 15
+  # Enable when serving Console behind an HTTPS Ingress, Gateway, or VPN proxy.
+  secureCookie: false
   management:
     enabled: false
     unlockSeconds: 1800

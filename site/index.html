@@ -416,9 +416,9 @@
                 Copy
               </button>
             </div>
-            <pre><code id="helm-command">helm upgrade --install rustqueue deploy/helm/rustqueue \
+            <pre><code id="helm-command">helm upgrade --install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
+  --version 0.12.0 \
   --namespace rustqueue --create-namespace \
-  --set queue.image=registry.example/rustqueue:0.11.2 \
   --set queue.storageClassName=ssd-rwo</code></pre>
           </div>
         </div>
