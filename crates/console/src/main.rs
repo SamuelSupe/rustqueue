@@ -12,6 +12,10 @@ mod state;
 
 use anyhow::Context;
 use app::AppState;
+use axum::body::Body;
+use axum::http::{header, HeaderValue, Request};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use collector::Collector;
@@ -83,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = app
         .with_state(state)
+        .layer(middleware::from_fn(security_headers))
         .layer(RequestBodyTimeoutLayer::new(Duration::from_secs(10)));
     let listener = TcpListener::bind(config.address).await?;
     tracing::info!(address = %config.address, queue = %config.queue_name, namespace = %config.namespace, "RustQueue Console listening");
@@ -94,5 +99,71 @@ async fn main() -> anyhow::Result<()> {
         result = server => result.context("console HTTP server stopped"),
         result = &mut collector => anyhow::bail!("console collector stopped unexpectedly: {result:?}"),
         result = &mut reconciler => anyhow::bail!("console management reconciler stopped unexpectedly: {result:?}"),
+    }
+}
+
+async fn security_headers(request: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        ),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn console_responses_include_baseline_security_headers() {
+        let app = Router::new()
+            .route("/healthz", get(api::health))
+            .layer(middleware::from_fn(security_headers));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let response = reqwest::get(format!("http://{addr}/healthz"))
+            .await
+            .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            response.headers().get(header::X_FRAME_OPTIONS).unwrap(),
+            "DENY"
+        );
+        assert_eq!(
+            response.headers().get(header::REFERRER_POLICY).unwrap(),
+            "no-referrer"
+        );
+        assert!(response
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors 'none'"));
+
+        server.abort();
     }
 }

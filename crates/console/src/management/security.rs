@@ -50,10 +50,8 @@ pub async fn unlock(
     .into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_str(&format!(
-            "{COOKIE_NAME}={id}; Path=/api/v1/management; HttpOnly; SameSite=Strict; Max-Age={max_age}"
-        ))
-        .map_err(|_| ManagementError::internal("build management cookie"))?,
+        HeaderValue::from_str(&session_cookie(&id, max_age, state.config.secure_cookie))
+            .map_err(|_| ManagementError::internal("build management cookie"))?,
     );
     Ok(response)
 }
@@ -68,11 +66,22 @@ pub async fn lock(
     let mut response = Json(json!({"enabled": true, "unlocked": false})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static(
-            "rustqueue_console_session=; Path=/api/v1/management; HttpOnly; SameSite=Strict; Max-Age=0",
-        ),
+        HeaderValue::from_str(&session_cookie("", 0, state.config.secure_cookie))
+            .map_err(|_| ManagementError::internal("build management cookie"))?,
     );
     Ok(response)
+}
+
+fn session_cookie(id: &str, max_age: u64, secure: bool) -> String {
+    if secure {
+        format!(
+            "{COOKIE_NAME}={id}; Path=/api/v1/management; HttpOnly; SameSite=Strict; Secure; Max-Age={max_age}"
+        )
+    } else {
+        format!(
+            "{COOKIE_NAME}={id}; Path=/api/v1/management; HttpOnly; SameSite=Strict; Max-Age={max_age}"
+        )
+    }
 }
 
 pub fn authorize_mutation(
@@ -162,5 +171,18 @@ mod tests {
             HeaderValue::from_static("http://attacker.invalid"),
         );
         assert!(validate_same_origin_json(&headers).is_err());
+    }
+
+    #[test]
+    fn session_cookie_honors_secure_flag() {
+        let plain = session_cookie("abc", 1800, false);
+        assert!(plain.contains("HttpOnly; SameSite=Strict; Max-Age=1800"));
+        assert!(!plain.contains("Secure"));
+
+        let secure = session_cookie("abc", 1800, true);
+        assert!(secure.contains("HttpOnly; SameSite=Strict; Secure; Max-Age=1800"));
+
+        let cleared = session_cookie("", 0, true);
+        assert!(cleared.contains("Secure; Max-Age=0"));
     }
 }
