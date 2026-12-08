@@ -1,4 +1,10 @@
 FROM debian:bookworm-slim
+ARG RUSTQUEUE_VERSION=dev
+LABEL org.opencontainers.image.title="RustQueue Runtime" \
+      org.opencontainers.image.description="Durable, NSQ-compatible share-nothing message queue for Kubernetes" \
+      org.opencontainers.image.source="https://github.com/SamuelSupe/rustqueue" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${RUSTQUEUE_VERSION}"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     mkdir -p /data /var/lib/rustqueue && chown -R 65532:65532 /data /var/lib/rustqueue

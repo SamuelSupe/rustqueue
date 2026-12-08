@@ -10,11 +10,39 @@ permissions:
   contents: read
 
 jobs:
+  security-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - name: Audit dependencies and licenses (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features check
+      - name: Verify soak harness unit tests
+        run: |
+          cd tests/soak
+          go test -race -v ./...
+      - name: Validate Grafana dashboard JSON
+        run: jq empty deploy/monitoring/grafana-dashboard.json
+
   release-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
@@ -25,7 +53,7 @@ jobs:
         run: FULL=1 K8S_ACCEPTANCE=0 FUZZ_SECONDS=1 ./scripts/release-gate.sh
 
   release-context:
-    needs: release-gate
+    needs: [release-gate, security-audit]
     runs-on: ubuntu-24.04
     outputs:
       publish: ${{ steps.release.outputs.publish }}
@@ -33,6 +61,12 @@ jobs:
       version: ${{ steps.release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
         with:
           fetch-depth: 0
       - id: release
@@ -72,18 +106,29 @@ jobs:
   release-binaries:
     if: needs.release-context.outputs.publish == 'true'
     needs: release-context
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
             arch: x86_64
+            oci_arch: amd64
           - runner: ubuntu-24.04-arm
             arch: aarch64
+            oci_arch: arm64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - name: Verify release metadata
         env:
           RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
@@ -94,22 +139,158 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
         run: ./scripts/package-release.sh binaries "$RELEASE_VERSION" release "${{ matrix.arch }}"
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push native OCI images by digest
+        env:
+          RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
+          OCI_ARCH: ${{ matrix.oci_arch }}
+        run: |
+          mkdir -p digests
+          docker buildx build \
+            --file Dockerfile.runtime \
+            --platform "linux/${OCI_ARCH}" \
+            --build-arg "RUSTQUEUE_VERSION=${RELEASE_VERSION}" \
+            --output "type=image,name=ghcr.io/samuelsupe/rustqueue,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file digests/runtime.json \
+            .
+          jq -r '."containerimage.digest"' digests/runtime.json > "digests/runtime-${OCI_ARCH}.digest"
+
+          docker buildx build \
+            --file Dockerfile.operator \
+            --platform "linux/${OCI_ARCH}" \
+            --build-arg "RUSTQUEUE_VERSION=${RELEASE_VERSION}" \
+            --output "type=image,name=ghcr.io/samuelsupe/rustqueue-operator,push-by-digest=true,name-canonical=true,push=true" \
+            --metadata-file digests/operator.json \
+            .
+          jq -r '."containerimage.digest"' digests/operator.json > "digests/operator-${OCI_ARCH}.digest"
       - uses: actions/upload-artifact@v4
         with:
           name: rustqueue-${{ matrix.arch }}
           path: release/rustqueue-*-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
           retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustqueue-digests-${{ matrix.arch }}
+          path: digests/*.digest
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-images:
+    if: needs.release-context.outputs.publish == 'true'
+    needs: [release-context, release-binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: rustqueue-digests-*
+          path: digests
+          merge-multiple: true
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - id: manifests
+        name: Assemble multi-architecture OCI manifests
+        env:
+          RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
+        run: |
+          runtime_amd64="$(cat digests/runtime-amd64.digest)"
+          runtime_arm64="$(cat digests/runtime-arm64.digest)"
+          operator_amd64="$(cat digests/operator-amd64.digest)"
+          operator_arm64="$(cat digests/operator-arm64.digest)"
+
+          docker buildx imagetools create \
+            -t "ghcr.io/samuelsupe/rustqueue:${RELEASE_VERSION}" \
+            -t "ghcr.io/samuelsupe/rustqueue:latest" \
+            "ghcr.io/samuelsupe/rustqueue@${runtime_amd64}" \
+            "ghcr.io/samuelsupe/rustqueue@${runtime_arm64}"
+
+          docker buildx imagetools create \
+            -t "ghcr.io/samuelsupe/rustqueue-operator:${RELEASE_VERSION}" \
+            -t "ghcr.io/samuelsupe/rustqueue-operator:latest" \
+            "ghcr.io/samuelsupe/rustqueue-operator@${operator_amd64}" \
+            "ghcr.io/samuelsupe/rustqueue-operator@${operator_arm64}"
+
+          runtime_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "ghcr.io/samuelsupe/rustqueue:${RELEASE_VERSION}" | tr -d '"')"
+          operator_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "ghcr.io/samuelsupe/rustqueue-operator:${RELEASE_VERSION}" | tr -d '"')"
+          echo "runtime_digest=${runtime_digest}" >> "$GITHUB_OUTPUT"
+          echo "operator_digest=${operator_digest}" >> "$GITHUB_OUTPUT"
+      - name: Scan published runtime image for fixed critical CVEs
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: ghcr.io/samuelsupe/rustqueue@${{ steps.manifests.outputs.runtime_digest }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Scan published operator image for fixed critical CVEs
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: ghcr.io/samuelsupe/rustqueue-operator@${{ steps.manifests.outputs.operator_digest }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Attest runtime image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/samuelsupe/rustqueue
+          subject-digest: ${{ steps.manifests.outputs.runtime_digest }}
+          push-to-registry: true
+      - name: Attest operator image provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/samuelsupe/rustqueue-operator
+          subject-digest: ${{ steps.manifests.outputs.operator_digest }}
+          push-to-registry: true
 
   publish-release:
     if: needs.release-context.outputs.publish == 'true'
-    needs: [release-context, release-binaries]
+    needs: [release-context, release-binaries, publish-images]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      packages: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Require the release commit on main
+        run: |
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
         with:
           fetch-depth: 0
       - uses: azure/setup-helm@v4
@@ -121,12 +302,23 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - uses: actions/download-artifact@v4
         with:
+          name: rustqueue-x86_64
           path: release
-          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustqueue-aarch64
+          path: release
       - name: Package source and Helm Chart
         env:
           RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
         run: ./scripts/package-release.sh common "$RELEASE_VERSION" release
+      - name: Push OCI Helm Chart to GHCR
+        env:
+          RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GITHUB_TOKEN" | helm registry login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          helm push "release/rustqueue-${RELEASE_VERSION}.tgz" oci://ghcr.io/samuelsupe/charts
       - name: Create and verify checksums
         env:
           RELEASE_VERSION: ${{ needs.release-context.outputs.version }}
@@ -140,6 +332,13 @@ jobs:
             "rustqueue-$version.tgz" \
             > "SHA256SUMS-$version"
           sha256sum --check "SHA256SUMS-$version"
+      - name: Attest release artifacts provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/rustqueue-*.tar.gz
+            release/rustqueue-*.tgz
+            release/SHA256SUMS-*
       - name: Ensure release tag
         env:
           RELEASE_TAG: ${{ needs.release-context.outputs.tag }}

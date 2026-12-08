@@ -1,4 +1,10 @@
 FROM debian:bookworm-slim
+ARG RUSTQUEUE_VERSION=dev
+LABEL org.opencontainers.image.title="RustQueue Kubernetes Operator" \
+      org.opencontainers.image.description="Kubernetes Operator for RustQueue share-nothing clusters" \
+      org.opencontainers.image.source="https://github.com/SamuelSupe/rustqueue" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${RUSTQUEUE_VERSION}"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 COPY .docker-bin/rustqueue-operator /usr/local/bin/rustqueue-operator

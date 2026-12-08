@@ -1,0 +1,53 @@
+name: deep-fuzz
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds to run each fuzz target
+        required: true
+        default: "120"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - protocol
+          - storage_record
+          - compression
+          - channel_state
+          - manifest
+          - proxy_http
+          - registry_response
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run fuzz target (${{ matrix.target }})
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '120' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          docker build -q -f fuzz/Dockerfile -t rustqueue-fuzz:ci .
+          toolchain=$(docker run --rm rustqueue-fuzz:ci sh -c "rustup show active-toolchain | awk '{print \$1}'")
+          docker run --rm \
+            -e CARGO_INCREMENTAL=0 \
+            -e RUSTUP_TOOLCHAIN="$toolchain" \
+            -v "$PWD:/work" \
+            -w /work/fuzz \
+            rustqueue-fuzz:ci \
+            cargo fuzz run "$TARGET" -- -max_total_time="$FUZZ_SECONDS"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14
