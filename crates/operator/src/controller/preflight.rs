@@ -533,7 +533,7 @@ mod tests {
             "metadata": {
                 "name": "queue-preflight-old",
                 "ownerReferences": [{
-                    "apiVersion": "rustqueue.io/v1alpha1",
+                    "apiVersion": "rustqueue.io/v1",
                     "kind": "RustQueue",
                     "name": "queue",
                     "uid": "queue-uid",

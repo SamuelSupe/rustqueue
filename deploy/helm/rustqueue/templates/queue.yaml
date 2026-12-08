@@ -8,7 +8,7 @@
 {{- if and .Values.queue.kodoCompatibility.enabled (ne .Values.queue.publishAckMode "durable") }}
 {{- fail "queue.kodoCompatibility.enabled requires queue.publishAckMode=durable" }}
 {{- end }}
-apiVersion: rustqueue.io/v1alpha1
+apiVersion: rustqueue.io/v1
 kind: RustQueue
 metadata:
   name: {{ .Values.queue.name }}
@@ -29,8 +29,11 @@ spec:
   {{- end }}
   storageFeatureLevel: {{ ternary 2 .Values.queue.storageFeatureLevel .Values.queue.kodoCompatibility.enabled }}
   messageIndexCacheBytes: {{ .Values.queue.messageIndexCacheBytes | int64 }}
+  entryCacheBytes: {{ .Values.queue.entryCacheBytes | int64 }}
+  scrubBytesPerSecond: {{ .Values.queue.scrubBytesPerSecond | int64 }}
   maintenanceStartupDelaySeconds: {{ .Values.queue.maintenanceStartupDelaySeconds | int64 }}
   nodeDeliveryInflightBytes: {{ ternary 536870912 .Values.queue.nodeDeliveryInflightBytes .Values.queue.kodoCompatibility.enabled | int64 }}
+  nodeDeliveryInflightMessages: {{ .Values.queue.nodeDeliveryInflightMessages | int64 }}
   connectionDeliveryInflightBytes: {{ ternary 134217728 .Values.queue.connectionDeliveryInflightBytes .Values.queue.kodoCompatibility.enabled | int64 }}
   minFreeBytes: {{ .Values.queue.minFreeBytes | int64 }}
   diskHighWatermarkPercent: {{ .Values.queue.diskHighWatermarkPercent }}
@@ -39,6 +42,10 @@ spec:
   diskPressureGraceSeconds: {{ .Values.queue.diskPressureGraceSeconds }}
   bootstrapRetentionSeconds: {{ ternary 180 .Values.queue.bootstrapRetentionSeconds .Values.queue.kodoCompatibility.enabled }}
   maxMessageBytes: {{ ternary 104857600 .Values.queue.maxMessageBytes .Values.queue.kodoCompatibility.enabled | int64 }}
+  messageTimeoutMs: {{ .Values.queue.messageTimeoutMs | int64 }}
+  maxDeliveryAttempts: {{ .Values.queue.maxDeliveryAttempts | int64 }}
+  deadLetterSuffix: {{ .Values.queue.deadLetterSuffix | quote }}
+  maxConnections: {{ .Values.queue.maxConnections | int64 }}
   maxTopics: {{ .Values.queue.maxTopics | int64 }}
   maxPublishWorkers: {{ .Values.queue.maxPublishWorkers | int64 }}
   publishWorkerIdleSeconds: {{ .Values.queue.publishWorkerIdleSeconds | int64 }}
@@ -103,4 +110,17 @@ spec:
   {{- if .Values.queue.clientTlsSecretName }}
   clientTlsSecretName: {{ .Values.queue.clientTlsSecretName | quote }}
   {{- end }}
+  clientTls:
+    required: {{ .Values.queue.clientTls.required }}
+    requireClientCertificate: {{ .Values.queue.clientTls.requireClientCertificate }}
+  authHttpAddresses:
+    {{- toYaml .Values.queue.authHttpAddresses | nindent 4 }}
+  networkPolicy:
+    restrictIngress: {{ .Values.queue.networkPolicy.restrictIngress }}
+    allowedPodSelector:
+      {{- toYaml .Values.queue.networkPolicy.allowedPodSelector | nindent 6 }}
+    allowedNamespaceSelector:
+      {{- toYaml .Values.queue.networkPolicy.allowedNamespaceSelector | nindent 6 }}
+    metricsNamespaceSelector:
+      {{- toYaml .Values.queue.networkPolicy.metricsNamespaceSelector | nindent 6 }}
 {{- end }}

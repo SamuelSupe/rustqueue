@@ -80,6 +80,8 @@ pub(super) fn validate(cluster: &RustQueue, active_feature_floor: u32) -> anyhow
         || cluster.spec.max_message_bytes == 0
         || cluster.spec.max_message_bytes > 100 * 1024 * 1024
         || cluster.spec.message_index_cache_bytes == 0
+        || cluster.spec.entry_cache_bytes == 0
+        || cluster.spec.scrub_bytes_per_second == 0
         || cluster.spec.connection_delivery_inflight_bytes < cluster.spec.max_message_bytes
         || cluster
             .spec
@@ -87,6 +89,20 @@ pub(super) fn validate(cluster: &RustQueue, active_feature_floor: u32) -> anyhow
             .checked_mul(2)
             .is_none_or(|minimum| cluster.spec.node_delivery_inflight_bytes < minimum)
         || cluster.spec.node_delivery_inflight_bytes > u32::MAX as usize
+        || cluster.spec.node_delivery_inflight_messages == 0
+        || cluster.spec.node_delivery_inflight_messages > tokio::sync::Semaphore::MAX_PERMITS
+        || cluster.spec.message_timeout_ms == 0
+        || cluster.spec.message_timeout_ms > 15 * 60_000
+        || cluster.spec.max_delivery_attempts == 0
+        || cluster.spec.dead_letter_suffix.is_empty()
+        || cluster.spec.dead_letter_suffix.len() > 16
+        || !cluster
+            .spec
+            .dead_letter_suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || cluster.spec.max_connections == 0
+        || cluster.spec.max_connections > tokio::sync::Semaphore::MAX_PERMITS
         || cluster.spec.max_topics == 0
         || cluster.spec.max_publish_workers == 0
         || cluster.spec.publish_worker_idle_seconds == 0
@@ -97,6 +113,36 @@ pub(super) fn validate(cluster: &RustQueue, active_feature_floor: u32) -> anyhow
         || cluster.spec.max_detailed_metric_series == 0
     {
         bail!("queue limits are outside the stable v7 contract");
+    }
+    if (cluster.spec.client_tls.required || cluster.spec.client_tls.require_client_certificate)
+        && cluster
+            .spec
+            .client_tls_secret_name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+    {
+        bail!("clientTlsSecretName is required when clientTls.required or clientTls.requireClientCertificate is enabled");
+    }
+    for address in &cluster.spec.auth_http_addresses {
+        if !is_valid_auth_address(address) {
+            bail!("authHttpAddresses entries must be valid http(s):// or host[:port] endpoints without whitespace");
+        }
+    }
+    if has_invalid_selector_labels(&cluster.spec.network_policy.allowed_pod_selector)
+        || has_invalid_selector_labels(&cluster.spec.network_policy.allowed_namespace_selector)
+        || has_invalid_selector_labels(&cluster.spec.network_policy.metrics_namespace_selector)
+    {
+        bail!("networkPolicy selectors must not contain empty label keys or values");
+    }
+    if cluster.spec.network_policy.restrict_ingress
+        && cluster.spec.network_policy.allowed_pod_selector.is_empty()
+        && cluster
+            .spec
+            .network_policy
+            .allowed_namespace_selector
+            .is_empty()
+    {
+        bail!("networkPolicy.restrictIngress requires a non-empty allowedPodSelector or allowedNamespaceSelector");
     }
     if !matches!(
         cluster.spec.publish_ack_mode.as_str(),
@@ -273,6 +319,32 @@ fn validate_message_storage_contract(
     Ok(())
 }
 
+fn is_valid_auth_address(address: &str) -> bool {
+    if address.is_empty()
+        || address
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    let remainder = if let Some(rest) = address.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = address.strip_prefix("https://") {
+        rest
+    } else if address.contains("://") {
+        return false;
+    } else {
+        address
+    };
+    !remainder.is_empty() && !remainder.starts_with('/')
+}
+
+fn has_invalid_selector_labels(labels: &std::collections::BTreeMap<String, String>) -> bool {
+    labels
+        .iter()
+        .any(|(key, value)| key.trim().is_empty() || value.trim().is_empty())
+}
+
 fn has_sha256_digest(image: &str) -> bool {
     image.rsplit_once("@sha256:").is_some_and(|(_, digest)| {
         digest.len() == 64
@@ -334,7 +406,7 @@ mod tests {
     #[test]
     fn kodo_contract_requires_a_second_lookup_poll_retention_window() {
         let mut cluster: RustQueue = serde_json::from_value(serde_json::json!({
-            "apiVersion": "rustqueue.io/v1alpha1",
+            "apiVersion": "rustqueue.io/v1",
             "kind": "RustQueue",
             "metadata": {"name": "queue", "namespace": "test"},
             "spec": {
@@ -382,5 +454,50 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("publishAckMode durable"));
+    }
+
+    #[test]
+    fn validates_client_tls_auth_network_policy_and_tuning_bounds() {
+        let mut cluster: RustQueue = serde_json::from_value(serde_json::json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {"image": "rustqueue:test"}
+        }))
+        .unwrap();
+        assert!(validate(&cluster, 1).is_ok());
+
+        cluster.spec.client_tls.require_client_certificate = true;
+        assert!(validate(&cluster, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("clientTlsSecretName is required"));
+        cluster.spec.client_tls_secret_name = Some("broker-tls".into());
+        assert!(validate(&cluster, 1).is_ok());
+
+        cluster.spec.auth_http_addresses = vec!["ftp://bad-auth:4181".into()];
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.auth_http_addresses = vec!["https://auth.internal:4181".into()];
+        assert!(validate(&cluster, 1).is_ok());
+
+        cluster.spec.network_policy.restrict_ingress = true;
+        assert!(validate(&cluster, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("restrictIngress requires"));
+        cluster
+            .spec
+            .network_policy
+            .allowed_pod_selector
+            .insert("app".into(), "payments".into());
+        assert!(validate(&cluster, 1).is_ok());
+
+        cluster.spec.dead_letter_suffix = "bad suffix".into();
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.dead_letter_suffix = ".DLQ".into();
+        cluster.spec.message_timeout_ms = 0;
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.message_timeout_ms = 60_000;
+        assert!(validate(&cluster, 1).is_ok());
     }
 }

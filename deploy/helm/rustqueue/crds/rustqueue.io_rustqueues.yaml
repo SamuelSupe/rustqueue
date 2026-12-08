@@ -11,16 +11,16 @@ spec:
     singular: rustqueue
     shortNames: []
   versions:
-    - name: v1alpha1
+    - name: v1
       served: true
       storage: true
-      subresources:
+      subresources: &subresources
         status: {}
-      additionalPrinterColumns:
+      additionalPrinterColumns: &printerColumns
         - {name: Phase, type: string, jsonPath: .status.phase}
         - {name: Desired, type: integer, jsonPath: .status.desiredBrokers}
         - {name: Ready, type: integer, jsonPath: .status.readyBrokers}
-      schema:
+      schema: &schema
         openAPIV3Schema:
           type: object
           properties:
@@ -42,8 +42,11 @@ spec:
                 ioUringEnabled: {type: boolean, default: false}
                 brokerSeccompProfilePath: {type: string, minLength: 1}
                 messageIndexCacheBytes: {type: integer, format: int64, minimum: 1, default: 67108864}
+                entryCacheBytes: {type: integer, format: int64, minimum: 1, default: 67108864}
+                scrubBytesPerSecond: {type: integer, format: int64, minimum: 1, default: 67108864}
                 maintenanceStartupDelaySeconds: {type: integer, format: int64, minimum: 0, maximum: 3600, default: 30}
                 nodeDeliveryInflightBytes: {type: integer, format: int64, minimum: 1, maximum: 4294967295, default: 536870912}
+                nodeDeliveryInflightMessages: {type: integer, format: int64, minimum: 1, default: 262144}
                 connectionDeliveryInflightBytes: {type: integer, format: int64, minimum: 1, maximum: 4294967295, default: 33554432}
                 minFreeBytes: {type: integer, format: int64, minimum: 0, default: 10737418240}
                 diskHighWatermarkPercent: {type: integer, format: int32, minimum: 1, maximum: 100, default: 85}
@@ -52,6 +55,10 @@ spec:
                 diskPressureGraceSeconds: {type: integer, format: int64, minimum: 0, default: 60}
                 bootstrapRetentionSeconds: {type: integer, format: int64, minimum: 1, default: 90}
                 maxMessageBytes: {type: integer, format: int64, minimum: 1, maximum: 104857600, default: 20971520}
+                messageTimeoutMs: {type: integer, format: int64, minimum: 1, maximum: 900000, default: 60000}
+                maxDeliveryAttempts: {type: integer, format: int32, minimum: 1, maximum: 65535, default: 16}
+                deadLetterSuffix: {type: string, minLength: 1, maxLength: 16, pattern: '^[A-Za-z0-9._-]+$', default: .DLQ}
+                maxConnections: {type: integer, format: int64, minimum: 1, default: 10000}
                 maxTopics: {type: integer, format: int64, minimum: 1, default: 10000}
                 maxPublishWorkers: {type: integer, format: int64, minimum: 1, default: 1024}
                 publishWorkerIdleSeconds: {type: integer, format: int64, minimum: 1, default: 60}
@@ -64,6 +71,39 @@ spec:
                 registrySecretName: {type: string, nullable: true}
                 consoleManagementEnabled: {type: boolean, default: false}
                 clientTlsSecretName: {type: string, nullable: true}
+                clientTls:
+                  type: object
+                  default:
+                    required: false
+                    requireClientCertificate: false
+                  properties:
+                    required: {type: boolean, default: false}
+                    requireClientCertificate: {type: boolean, default: false}
+                authHttpAddresses:
+                  type: array
+                  default: []
+                  items: {type: string, minLength: 1}
+                networkPolicy:
+                  type: object
+                  default:
+                    restrictIngress: false
+                    allowedPodSelector: {}
+                    allowedNamespaceSelector: {}
+                    metricsNamespaceSelector: {}
+                  properties:
+                    restrictIngress: {type: boolean, default: false}
+                    allowedPodSelector:
+                      type: object
+                      additionalProperties: {type: string}
+                      default: {}
+                    allowedNamespaceSelector:
+                      type: object
+                      additionalProperties: {type: string}
+                      default: {}
+                    metricsNamespaceSelector:
+                      type: object
+                      additionalProperties: {type: string}
+                      default: {}
                 proxyNodeSelector:
                   type: object
                   additionalProperties: {type: string}
@@ -223,3 +263,11 @@ spec:
                 kodoProducerRestartBaselineNonce:
                   type: string
                   nullable: true
+    - name: v1alpha1
+      served: true
+      storage: false
+      deprecated: true
+      deprecationWarning: "rustqueue.io/v1alpha1 RustQueue is deprecated; migrate manifests to rustqueue.io/v1"
+      subresources: *subresources
+      additionalPrinterColumns: *printerColumns
+      schema: *schema

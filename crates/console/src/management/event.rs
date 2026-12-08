@@ -12,7 +12,7 @@ pub async fn emit(state: &AppState, action: &str, target: &str, result: &str, de
             ..Default::default()
         },
         involved_object: ObjectReference {
-            api_version: Some("rustqueue.io/v1alpha1".into()),
+            api_version: Some("rustqueue.io/v1".into()),
             kind: Some("RustQueue".into()),
             name: Some(state.config.queue_name.clone()),
             namespace: Some(state.config.namespace.clone()),

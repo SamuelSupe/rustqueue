@@ -11,15 +11,15 @@ spec:
     singular: rustqueuetopic
     shortNames: [rqt]
   versions:
-    - name: v1alpha1
+    - name: v1
       served: true
       storage: true
-      additionalPrinterColumns:
+      additionalPrinterColumns: &printerColumns
         - {name: Queue, type: string, jsonPath: .spec.queue}
         - {name: Topic, type: string, jsonPath: .spec.topic}
         - {name: Phase, type: string, jsonPath: .spec.phase}
         - {name: Revision, type: integer, jsonPath: .spec.revision}
-      schema:
+      schema: &schema
         openAPIV3Schema:
           type: object
           properties:
@@ -67,3 +67,10 @@ spec:
                     attempt: {type: integer, format: int32, minimum: 0, default: 0}
                     createdAtMs: {type: integer, format: int64}
                     updatedAtMs: {type: integer, format: int64}
+    - name: v1alpha1
+      served: true
+      storage: false
+      deprecated: true
+      deprecationWarning: "rustqueue.io/v1alpha1 RustQueueTopic is deprecated; migrate manifests to rustqueue.io/v1"
+      additionalPrinterColumns: *printerColumns
+      schema: *schema

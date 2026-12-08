@@ -195,7 +195,7 @@ mod tests {
     fn optional_resource_cleanup_requires_the_cluster_owner() {
         let metadata = ObjectMeta {
             owner_references: Some(vec![OwnerReference {
-                api_version: "rustqueue.io/v1alpha1".into(),
+                api_version: "rustqueue.io/v1".into(),
                 kind: "RustQueue".into(),
                 name: "queue".into(),
                 uid: "queue-uid".into(),

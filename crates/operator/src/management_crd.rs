@@ -47,7 +47,7 @@ pub struct ManagedResourceOperation {
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[kube(
     group = "rustqueue.io",
-    version = "v1alpha1",
+    version = "v1",
     kind = "RustQueueTopic",
     plural = "rustqueuetopics",
     namespaced
@@ -79,7 +79,7 @@ pub struct RustQueueTopicSpec {
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[kube(
     group = "rustqueue.io",
-    version = "v1alpha1",
+    version = "v1",
     kind = "RustQueueChannel",
     plural = "rustqueuechannels",
     namespaced

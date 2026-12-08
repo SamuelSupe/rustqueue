@@ -587,5 +587,13 @@ kubectl -n "$NAMESPACE" rollout status deployment/"$QUEUE-discovery" --timeout=1
 kubectl -n "$NAMESPACE" rollout status daemonset/"$QUEUE-proxy" --timeout=180s
 run_curl proxy-health-after-recovery -fsS --max-time 5 --retry 30 --retry-delay 1 \
   --retry-max-time 60 --retry-connrefused "http://$QUEUE-proxy:4151/v1/health"
+[[ "$(kubectl -n "$NAMESPACE" get rustqueues.v1.rustqueue.io "$QUEUE" -o jsonpath='{.apiVersion}')" == "rustqueue.io/v1" ]] || {
+  echo "expected rustqueue.io/v1 API response for $QUEUE" >&2
+  exit 1
+}
+[[ "$(kubectl -n "$NAMESPACE" get rustqueues.v1alpha1.rustqueue.io "$QUEUE" -o jsonpath='{.apiVersion}')" == "rustqueue.io/v1alpha1" ]] || {
+  echo "expected transitional rustqueue.io/v1alpha1 API response for $QUEUE" >&2
+  exit 1
+}
 
 echo "OrbStack Kubernetes share-nothing v7 acceptance passed"

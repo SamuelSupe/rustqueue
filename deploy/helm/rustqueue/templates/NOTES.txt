@@ -14,7 +14,7 @@ Consumer lookup endpoint:
 WebSocket TTL live subscriptions (when enabled) connect directly to each
 Broker HTTP address returned by Discovery /lookup:
   ws://<broker-http-address>/v1/ws/topics/<topic>
-  (use wss:// when the Broker HTTP endpoint is served with TLS)
+  (terminate TLS via an Ingress, Gateway, or service mesh when serving wss://)
   Subprotocol: rustqueue.live.v1
   Only existing TTL_DISCARD Topics are accepted; there is no replay or ACK.
 {{- end }}
