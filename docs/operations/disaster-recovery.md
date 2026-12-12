@@ -56,8 +56,9 @@ Kubernetes can restart it cleanly.
      rustqueuectl -n rustqueue scrub
      ```
    - **Middle-segment checksum corruption or underlying block-device failure**:
-     Startup fails closed with an integrity error naming the affected Topic and
-     segment file (`CrashLoopBackOff`).
+     Startup can fail with an integrity error. An indexed cold segment may
+     instead fail on a payload read or during scrub. Preserve the Topic and
+     segment names from the logs.
 
 ### Remediation for Persistent Disk / Middle-Segment Corruption
 
@@ -78,9 +79,9 @@ Kubernetes can restart it cleanly.
 
 ## 3. Permanent Single-Broker PVC Loss / Unrecoverable Volume
 
-Because RustQueue is share-nothing, losing one Broker's PVC permanently loses
-only the unconsumed messages stored on that ordinal. Remaining Brokers continue
-publishing and delivering uninterrupted.
+Each PVC holds its ordinal's retained messages and Channel state. No other
+Broker can supply those records. Healthy Brokers can still serve traffic,
+but clients may need to reconnect or retry while routes converge.
 
 ### Recovery Procedure
 
@@ -90,20 +91,20 @@ publishing and delivering uninterrupted.
    - Proxy automatically excludes unready Brokers from new publishes.
    - Discovery removes unready Brokers from `/lookup` after the 5-second stale
      window.
-3. **Recreate the ordinal with a fresh PVC** (explicitly accepting loss of the
-   damaged PVC's remaining backlog):
+3. **Recover the named claim**. Fence the failed writer and confirm the old
+   volume is detached before allowing a replacement to mount it. Coordinate
+   with the storage administrator to restore the same claim from a verified
+   snapshot if available. Reconcile any deliveries since that snapshot.
+   Provision an empty replacement only after explicitly accepting the loss of
+   the ordinal's retained data. The StatefulSet recreates missing Pods, so
+   deleting a Pod alone cannot keep the claim unused. Do not bypass PVC
+   protection or force a second writer onto the volume.
+4. **Verify replacement** once the claim and Pod exist. Broker StatefulSets
+   use `OnDelete`, so wait on the PVC, Pod and queue directly:
    ```sh
-   # Remove the broken Pod and PVC for ordinal N.
-   # StatefulSet will immediately provision a fresh PVC and start a clean Broker.
-   kubectl -n rustqueue delete pod rustqueue-2 --wait=false
-   kubectl -n rustqueue delete pvc data-rustqueue-2
-   ```
-   > If the PVC is stuck in `Terminating` because of `kubernetes.io/pvc-protection`,
-   > wait until the Pod terminates (or force-delete the stuck Pod if its node is
-   > permanently dead: `kubectl -n rustqueue delete pod rustqueue-2 --grace-period=0 --force`).
-4. **Verify replacement**:
-   ```sh
-   kubectl -n rustqueue rollout status statefulset/rustqueue --timeout=5m
+   kubectl -n rustqueue wait --for=jsonpath='{.status.phase}'=Bound pvc/data-rustqueue-2 --timeout=5m
+   kubectl -n rustqueue wait --for=condition=Ready pod/rustqueue-2 --timeout=5m
+   kubectl -n rustqueue wait --for=condition=Ready rustqueue/rustqueue --timeout=5m
    rustqueuectl -n rustqueue doctor
    ```
    Wait until the recreated ordinal passes `/v1/health`, re-registers with
@@ -136,17 +137,18 @@ keeping consumption and `FIN` active so consumers can drain the backlog.
 3. **If `RustQueueProtectiveEviction` fired**:
    - Messages were intentionally dropped from the oldest immutable segments to
      preserve disk operability.
-   - Inspect structured audit entries under `/data/audit/` and Broker logs for
-     the exact evicted segment/position range and affected Channels.
+   - Inspect the intent under `/data/audit/` for the Topic, segment, message
+     count and position range. Check Broker logs and Channel state for the
+     actual impact. An intent is written before the segment is removed.
 
 ---
 
 ## 5. Stuck Rollout, Canary Wait, or Rollback Fence
 
 ### Symptoms
-- `rustqueuectl doctor` reports `current_operation` in `TimedOut`, `Blocked`,
-  `Failed`, or `AwaitingCanaryApproval`.
-- `Ready=False` or `UpgradeReady=False` on the `RustQueue` resource.
+- `rustqueuectl doctor` reports `current_operation` in `Blocked`, `Failed`
+  (including a rollout timeout), or `AwaitingCanaryApproval`.
+- `Ready=False` or `Upgradeable=False` on the `RustQueue` resource.
 
 ### Procedures
 
@@ -158,17 +160,23 @@ keeping consumption and `FIN` active so consumers can drain the backlog.
    ```sh
    rustqueuectl -n rustqueue rollout retry
    ```
-3. **Emergency rollback to previous image**:
+3. **Emergency rollback to a previous image**. Set `PREVIOUS_IMAGE` to the
+   full reference of a verified image available to the cluster. Use the
+   original registry for releases that predate GHCR publishing.
    ```sh
-   rustqueuectl -n rustqueue rollout rollback ghcr.io/samuelsupe/rustqueue:<previous-tag>
+   rustqueuectl -n rustqueue rollout rollback "${PREVIOUS_IMAGE:?set the previous runtime image}"
    ```
    > **Rollback fence**: If `activeStorageFeatureLevel` has already been raised
-   > beyond what `<previous-tag>` can read, preflight intentionally blocks the
-   > rollback before touching any PVC. Recover by rolling forward to a fixed
-   > reader-capable image (`rustqueuectl -n rustqueue rollout forward`).
+   > beyond what the previous image can read, preflight intentionally blocks the
+   > rollback before replacing a Broker. Verify `spec.image` points to a
+   > compatible reader, then clear the rollback override with
+   > `rustqueuectl -n rustqueue rollout forward`.
 4. **Storage expansion blocked (`StorageBlocked`)**:
-   - Verify the target `storageSize` is strictly larger than every existing PVC
-     and that the `StorageClass` has `allowVolumeExpansion: true`.
+   - Compare `spec.storageSize` with the **requests** on every active Broker
+     PVC. The target must be at least the largest request, even if the reported
+     capacity is still smaller. Confirm that the StorageClass matches and
+     permits expansion before retrying. Check each PVC after an API error,
+     since individual expansion requests can succeed before a later one fails.
 
 ---
 
@@ -184,12 +192,19 @@ Scale-down drains the highest ordinal to zero depth and retains its PVC in
 2. Verify the PVC listed in `status.orphanedPvcs` is no longer mounted by any
    Pod:
    ```sh
-   kubectl -n rustqueue get pods -o wide
-   kubectl -n rustqueue get pvc <orphaned-pvc-name>
+   printf 'Retained PVC name: '
+   read -r claim
+   kubectl -n rustqueue get rustqueue rustqueue -o json | jq -e --arg pvc "$claim" \
+     '(.status.orphanedPvcs // []) | index($pvc) != null'
+   kubectl -n rustqueue describe pvc "$claim"
+   kubectl -n rustqueue get pods -o json | jq -r --arg pvc "$claim" \
+     '.items[] | select(any(.spec.volumes[]?; .persistentVolumeClaim.claimName == $pvc)) | .metadata.name'
    ```
+   If any check fails or the last command prints a Pod name, stop. Check for
+   concurrent scale-up or restoration before proceeding.
 3. Delete the orphaned PVC only after confirming its data is no longer needed:
    ```sh
-   kubectl -n rustqueue delete pvc <orphaned-pvc-name>
+   kubectl -n rustqueue delete pvc "$claim"
    ```
 
 ---

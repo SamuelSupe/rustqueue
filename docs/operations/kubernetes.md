@@ -241,12 +241,15 @@ PVC advances its minimum-reader fence, an old binary is intentionally blocked.
 rustqueuectl -n rustqueue storage 500Gi
 ```
 
-Only growth is accepted. The Operator checks the StorageClass, patches every
-existing claim, waits for reported capacity, and exposes `StorageReady=False`
-until completion. A smaller request, class mismatch or unsupported expansion
-enters `StorageBlocked` without mutating a claim. New claims created from the
-StatefulSet's immutable template are reconciled to the requested size on the
-next pass.
+The Operator checks all active Broker PVC requests before issuing growth
+patches. A target smaller than any active request, a class mismatch or
+unsupported expansion enters `StorageBlocked` without resizing any claim.
+Retained ordinals above the replica target are skipped. Each patch checks the
+observed PVC resource version. If an API call fails, earlier accepted patches
+remain in effect and the next reconciliation checks the claims again.
+`StorageReady=False` persists until reported capacities catch up. New claims
+created from the StatefulSet's immutable template are reconciled to the
+requested size on the next pass.
 
 Scale-down always drains the highest ordinal and retains its PVC. Retained
 claims appear in `status.orphanedPvcs`; RustQueue never deletes them
@@ -337,6 +340,9 @@ create an expandable test StorageClass. Use a disposable test cluster.
 Three real Broker Pods run on one physical node with separate RWO PVCs.
 The test checks different A/B binaries, canary pause, Lease failover, PVC
 expansion requests, rollback fencing and a Go-client `missing=0` ledger.
+It first raises one claim above an intermediate target, verifies that
+`StorageBlocked` leaves all three requests unchanged, then checks that the
+Operator requests 2 GiB on each claim.
 The ledger also requires zero failed publishes. It reads the small HTTP
 replies to reuse connections, logs failed attempts with elapsed time, and
 reports duplicates separately because a retry can follow a lost response.

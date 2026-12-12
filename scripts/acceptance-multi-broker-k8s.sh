@@ -403,6 +403,23 @@ kubectl -n "$NAMESPACE" wait --for=condition=Ready pod/"$QUEUE-0" pod/"$QUEUE-1"
   exit 1
 }
 
+# A manually expanded last ordinal makes the intermediate target an illegal
+# shrink. The Operator must reject it before growing either smaller claim.
+kubectl -n "$NAMESPACE" patch pvc "data-$QUEUE-2" --type=merge \
+  -p '{"spec":{"resources":{"requests":{"storage":"1792Mi"}}}}' >/dev/null
+generation=$(kubectl -n "$NAMESPACE" patch rustqueue "$QUEUE" --type=merge \
+  -p '{"spec":{"storageSize":"1536Mi"}}' -o jsonpath='{.metadata.generation}')
+kubectl -n "$NAMESPACE" wait --for=jsonpath='{.status.observedGeneration}'="$generation" \
+  "rustqueue/$QUEUE" --timeout=120s
+wait_queue_phase StorageBlocked
+requests=$(kubectl -n "$NAMESPACE" get pvc "data-$QUEUE-0" "data-$QUEUE-1" "data-$QUEUE-2" \
+  -o json | jq -c '.items | sort_by(.metadata.name) | map(.spec.resources.requests.storage)')
+[[ "$requests" == '["1Gi","1Gi","1792Mi"]' ]] || {
+  echo "blocked storage change partially resized Broker PVCs: $requests" >&2
+  exit 1
+}
+echo "StorageBlocked preserved Broker PVC requests: $requests"
+
 kubectl -n "$NAMESPACE" patch rustqueue "$QUEUE" --type=merge \
   -p '{"spec":{"storageSize":"2Gi"}}' >/dev/null
 complete_orbstack_local_path_resize 2Gi

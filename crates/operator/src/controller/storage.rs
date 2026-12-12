@@ -26,10 +26,8 @@ pub(super) async fn reconcile(
     desired_replicas: i32,
 ) -> anyhow::Result<StorageReport> {
     let desired = parse_quantity(&cluster.spec.storage_size)?;
-    let selector = format!(
-        "app.kubernetes.io/instance={},app.kubernetes.io/component=broker",
-        cluster.name_any()
-    );
+    let queue = cluster.name_any();
+    let selector = format!("app.kubernetes.io/instance={queue},app.kubernetes.io/component=broker");
     let api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
     let claims = api
         .list(&ListParams::default().labels(&selector))
@@ -39,14 +37,16 @@ pub(super) async fn reconcile(
         .get(&cluster.spec.storage_class_name)
         .await?;
     let expansion_supported = storage_class.allow_volume_expansion == Some(true);
+    let mut expansions = Vec::new();
     let mut resizing = Vec::new();
     let mut orphaned = Vec::new();
 
     for claim in claims {
         let name = claim.name_any();
-        if claim_ordinal(&name, &cluster.name_any())
-            .is_some_and(|ordinal| ordinal >= desired_replicas.max(0) as u32)
-        {
+        let Some(ordinal) = claim_ordinal(&name, &queue) else {
+            continue;
+        };
+        if ordinal >= desired_replicas.max(0) as u32 {
             orphaned.push(name);
             continue;
         }
@@ -84,15 +84,7 @@ pub(super) async fn reconcile(
                     ),
                 ));
             }
-            api.patch(
-                &name,
-                &PatchParams::default(),
-                &Patch::Merge(json!({
-                    "spec": {"resources": {"requests": {"storage": cluster.spec.storage_size}}}
-                })),
-            )
-            .await?;
-            resizing.push(name);
+            expansions.push((name, claim.metadata.resource_version));
             continue;
         }
         let capacity = claim_capacity(&claim)
@@ -102,6 +94,20 @@ pub(super) async fn reconcile(
         if capacity < desired {
             resizing.push(name);
         }
+    }
+    // Growth cannot be undone. Validate the entire set before the first
+    // patch, and let a conflicting change trigger a fresh reconciliation.
+    for (name, version) in expansions {
+        api.patch(
+            &name,
+            &PatchParams::default(),
+            &Patch::Merge(json!({
+                "metadata": {"resourceVersion": version},
+                "spec": {"resources": {"requests": {"storage": cluster.spec.storage_size}}}
+            })),
+        )
+        .await?;
+        resizing.push(name);
     }
     orphaned.sort();
     if resizing.is_empty() {
@@ -167,7 +173,9 @@ fn claim_capacity(claim: &PersistentVolumeClaim) -> Option<&str> {
 }
 
 fn claim_ordinal(name: &str, cluster: &str) -> Option<u32> {
-    name.strip_prefix(&format!("data-{cluster}-"))?.parse().ok()
+    let suffix = name.strip_prefix(&format!("data-{cluster}-"))?;
+    let ordinal = suffix.parse::<u32>().ok()?;
+    (suffix == ordinal.to_string()).then_some(ordinal)
 }
 
 pub(super) fn parse_quantity(value: &str) -> anyhow::Result<u128> {
@@ -222,6 +230,7 @@ mod tests {
     #[test]
     fn identifies_only_this_statefulsets_retained_claims() {
         assert_eq!(claim_ordinal("data-queue-12", "queue"), Some(12));
+        assert_eq!(claim_ordinal("data-queue-01", "queue"), None);
         assert_eq!(claim_ordinal("data-other-12", "queue"), None);
     }
 

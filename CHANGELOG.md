@@ -40,6 +40,8 @@ notes live under [`docs/releases/`](docs/releases/).
   reads PEM files with Rustls' built-in parser.
 
 ### Fixed
+- The Operator validates all active Broker PVC requests before resizing any
+  of them. An invalid shrink on a later ordinal no longer grows earlier PVCs.
 - Helm upgrades that reuse 0.11.x values now let the v1 CRD supply missing
   settings instead of rendering invalid limits or failing on missing TLS fields.
 - `rustqueuectl doctor` checks the observed generation, live Broker ordinals
