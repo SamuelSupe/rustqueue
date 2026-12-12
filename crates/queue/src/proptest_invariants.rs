@@ -91,6 +91,7 @@ fn assert_channel_invariants(
     absent_ranges: &[(u64, u64)],
     last_position: u64,
     now_ms: i64,
+    live: &[(u64, u64, u64)],
 ) {
     let floor = state.ack_floor_position;
     let next = floor.saturating_add(1);
@@ -127,6 +128,13 @@ fn assert_channel_invariants(
     assert!(stats.ack_cursor == floor);
     assert!(stats.depth <= last_position.saturating_sub(floor));
     assert!(stats.in_flight_count <= last_position.saturating_sub(floor));
+    assert_eq!(stats.in_flight_count, live.len() as u64);
+    for &(position, id, token) in live {
+        assert_eq!(
+            state.in_flight_position_with_token(id, token),
+            Some(position)
+        );
+    }
 }
 
 proptest! {
@@ -242,12 +250,12 @@ proptest! {
                 ChanOp::Empty { through_offset } => {
                     let through = state.ack_floor_position.saturating_add(through_offset).min(last_position);
                     state.apply(&ChannelCommand::Empty { through_position: through });
-                    live.retain(|&(pos, _, _)| pos > through);
+                    stale_tokens.extend(live.extract_if(.., |entry| entry.0 <= through));
                 }
                 ChanOp::Evict { through_offset } => {
                     let through = state.ack_floor_position.saturating_add(through_offset).min(last_position);
                     state.apply(&ChannelCommand::Evict { through_position: through });
-                    live.retain(|&(pos, _, _)| pos > through);
+                    stale_tokens.extend(live.extract_if(.., |entry| entry.0 <= through));
                 }
                 ChanOp::SetPaused(paused) => {
                     state.apply(&ChannelCommand::Pause { paused });
@@ -275,7 +283,7 @@ proptest! {
                     let cp = state.checkpoint();
                     state = ChannelState::from_checkpoint(cp, max_ack_gap).unwrap();
                     state.set_absent_ranges(Arc::from(absent.clone()));
-                    live.clear(); // restart releases volatile in-flight leases
+                    stale_tokens.append(&mut live); // restart releases volatile in-flight leases
                     prop_assert!(state.ack_floor_position >= before_floor);
                     if state.ack_floor_position == before_floor {
                         prop_assert_eq!(&state.acknowledged, &before_acks);
@@ -296,6 +304,9 @@ proptest! {
                         attempts,
                         cumulative_count: Some(count_before.saturating_sub(1)),
                     });
+                    // An absolute REQ ends the current delivery even when its
+                    // cumulative counter has already been applied.
+                    stale_tokens.extend(live.extract_if(.., |entry| entry.0 == pos));
                     if already_acked {
                         prop_assert!(!state.is_unacknowledged(pos));
                         prop_assert!(!state.requeued_until.contains_key(&pos));
@@ -303,12 +314,19 @@ proptest! {
                         prop_assert!(state.delivery_attempts(pos) >= attempts_before);
                     }
                     prop_assert!(state.next_requeue_count() >= count_before);
+                    // Topic recovery installs known gaps after replaying the WAL.
+                    // A record for a missing position cannot survive that step.
+                    if absent.iter().any(|&(start, end)| (start..=end).contains(&pos)) {
+                        state.set_absent_ranges(Arc::from(absent.clone()));
+                        prop_assert!(!state.requeued_until.contains_key(&pos));
+                        prop_assert_eq!(state.delivery_attempts(pos), 0);
+                    }
                 }
                 ChanOp::ClockStep { delta_ms } => {
                     now_ms = now_ms.saturating_add(delta_ms).max(0);
                 }
             }
-            assert_channel_invariants(&state, &absent, last_position, now_ms);
+            assert_channel_invariants(&state, &absent, last_position, now_ms, &live);
         }
     }
 
