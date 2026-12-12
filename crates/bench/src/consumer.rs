@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
@@ -277,11 +277,7 @@ async fn consume_worker(
                 frame = &mut frame => (false, frame),
             }
         };
-        let (frame_type, response) = match frame {
-            Ok(frame) => frame,
-            Err(_) if stopping => return Ok(()),
-            Err(error) => return Err(error),
-        };
+        let (frame_type, response) = frame?;
         if stopping {
             return close_consumer(&mut reader, &mut writer, Some((frame_type, response))).await;
         }
@@ -319,29 +315,24 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    // CLOSE_WAIT acknowledges CLS, while the server may still be making
-    // already-received FINs durable. EOF is the completed session boundary.
+    let mut reader = BufReader::new(reader);
     let mut close_wait = false;
     loop {
-        let frame = match pending.take() {
-            Some(frame) => Ok(frame),
-            None => read_frame(reader, MAX_FRAME_SIZE).await,
-        };
-        let (frame_type, response) = match frame {
-            Ok(frame) => frame,
-            Err(error)
-                if close_wait
-                    && error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::UnexpectedEof) =>
-            {
-                return Ok(());
-            }
-            Err(error) => return Err(error),
+        let (frame_type, response) = match pending.take() {
+            Some(frame) => frame,
+            // Only EOF between complete frames ends the session successfully.
+            None if close_wait && reader.fill_buf().await?.is_empty() => return Ok(()),
+            None => read_frame(&mut reader, MAX_FRAME_SIZE).await?,
         };
         match frame_type {
-            0 if response == b"CLOSE_WAIT" => close_wait = true,
-            0 if response == b"_heartbeat_" => writer.write_all(b"NOP\n").await?,
+            0 if response == b"CLOSE_WAIT" && !close_wait => {
+                // nsqd waits for the client to close. Keep reading while
+                // RustQueue makes outstanding FINs durable and reports errors.
+                writer.shutdown().await?;
+                close_wait = true;
+            }
+            0 if response == b"_heartbeat_" && !close_wait => writer.write_all(b"NOP\n").await?,
+            2 if close_wait => anyhow::bail!("consumer received a message after CLOSE_WAIT"),
             2 if response.len() >= 26 => {
                 writer.write_all(b"FIN ").await?;
                 writer.write_all(&response[10..26]).await?;
@@ -382,7 +373,7 @@ where
 mod tests {
     use super::*;
     use crate::test_frame;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
 
@@ -428,27 +419,42 @@ mod tests {
     async fn close_wait_does_not_complete_before_the_server_closes() {
         let (client, mut server) = tokio::io::duplex(1024);
         let (mut reader, mut writer) = tokio::io::split(client);
-        let (close_tx, close_rx) = oneshot::channel();
-        let server_task = tokio::spawn(async move {
-            server
-                .write_all(&test_frame(0, b"CLOSE_WAIT"))
-                .await
-                .unwrap();
-            server.flush().await.unwrap();
-            close_rx.await.unwrap();
-        });
+        server
+            .write_all(&test_frame(0, b"CLOSE_WAIT"))
+            .await
+            .unwrap();
         let mut client_task =
             tokio::spawn(async move { close_consumer(&mut reader, &mut writer, None).await });
 
+        let mut byte = [0];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), server.read(&mut byte))
+                .await
+                .expect("nsqd waits for the client to close its write half")
+                .unwrap(),
+            0
+        );
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut client_task)
                 .await
                 .is_err(),
             "CLOSE_WAIT must not be treated as the durable session boundary"
         );
-        close_tx.send(()).unwrap();
+        drop(server);
         client_task.await.unwrap().unwrap();
-        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_frame_after_close_wait_is_not_a_clean_disconnect() {
+        let (client, mut server) = tokio::io::duplex(1024);
+        let (mut reader, mut writer) = tokio::io::split(client);
+        let frame = test_frame(1, b"E_FIN_FAILED");
+        server.write_all(&frame[..frame.len() - 1]).await.unwrap();
+        server.shutdown().await.unwrap();
+
+        let result =
+            close_consumer(&mut reader, &mut writer, Some((0, b"CLOSE_WAIT".to_vec()))).await;
+        assert!(result.is_err());
     }
 
     #[tokio::test]

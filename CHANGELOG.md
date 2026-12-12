@@ -40,6 +40,8 @@ notes live under [`docs/releases/`](docs/releases/).
   reads PEM files with Rustls' built-in parser.
 
 ### Fixed
+- `rustqueue-bench` consumers complete the NSQ 1.3.0 shutdown handshake and
+  report incomplete responses during shutdown.
 - Fixed-rate `rustqueue-bench` publishers answer heartbeats while waiting for
   a batch and stop waiting at the end of the measurement or warmup window.
 - `rustqueue-operator crd` emits the chart's dual-version RustQueue CRD,

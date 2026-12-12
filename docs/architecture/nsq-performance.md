@@ -77,6 +77,12 @@ complete unique delivery, duplicates, drain state, and RSS alongside throughput.
 The benchmark aborts when a consumer run has missing deliveries, unexpected
 duplicates, or an incomplete drain.
 
+After draining, each consumer sends `CLS` and finishes any deliveries already
+on the wire. On `CLOSE_WAIT`, the client closes its write half so NSQ 1.3.0
+can exit the session. It continues reading until the peer closes, allowing
+RustQueue to finish pending `FIN` operations. A missing `CLOSE_WAIT`, a
+truncated frame, or a server error fails the run.
+
 With `rustqueue-bench --rate`, the total rate is divided among producers.
 Each producer waits for the scheduled batch and answers NSQ heartbeats
 during that wait. For example, `--producers 1 --rate 1 --batch-size 4`
