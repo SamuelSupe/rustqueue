@@ -2480,7 +2480,6 @@ dependencies = [
  "bytes",
  "proptest",
  "serde",
- "serde_json",
  "thiserror",
 ]
 
@@ -2570,7 +2569,6 @@ dependencies = [
 name = "rustqueue-storage"
 version = "0.12.0"
 dependencies = [
- "anyhow",
  "crc32c",
  "libc",
  "proptest",

@@ -2,9 +2,10 @@
 	helm-lint helm-template k8s-acceptance k8s-console-management-acceptance k8s-multi-acceptance up down compat compat-go compat-python \
 	fuzz-smoke benchmark benchmark-qualify release-gate
 
-RUST_IMAGE := rust:1.89-bookworm
+RUST_VERSION := $(shell awk -F'"' '/^channel[[:space:]]*=/ {print $$2; exit}' rust-toolchain.toml)
+RUST_IMAGE := rust:$(RUST_VERSION)-bookworm
 CARGO_CACHE := rustqueue-cargo-registry
-RUSTUP_CACHE := rustqueue-rustup
+RUSTUP_CACHE := rustqueue-rustup-$(RUST_VERSION)
 UI_IMAGE := node:24-bookworm-slim
 UI_MODULES := rustqueue-console-node-modules
 UI_COREPACK := rustqueue-console-corepack
@@ -12,7 +13,7 @@ UI_DOCKER_ARGS ?=
 BUILD_VERSION ?=
 MAX_STORAGE_FEATURE_LEVEL ?=
 RUST_DOCKER_ARGS ?=
-RUN := docker run --rm $(RUST_DOCKER_ARGS) -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_INCREMENTAL=0 \
+RUN := docker run --rm $(RUST_DOCKER_ARGS) -e RUSTUP_TOOLCHAIN=$(RUST_VERSION) -e CARGO_INCREMENTAL=0 \
 	-e RUSTQUEUE_BUILD_VERSION=$(BUILD_VERSION) \
 	-e RUSTQUEUE_MAX_STORAGE_FEATURE_LEVEL=$(MAX_STORAGE_FEATURE_LEVEL) \
 	-e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -46,6 +47,7 @@ clippy: clippy-component
 	$(RUN) cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 release-bin:
+	$(RUN) rustc --version
 	$(RUN) cargo build --locked --release \
 		--bin rustqueued --bin rustqueue-discovery --bin rustqueue-proxy --bin rustqueue-bench \
 		--bin rustqueuectl --bin rustqueue-console

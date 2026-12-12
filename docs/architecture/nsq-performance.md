@@ -77,6 +77,20 @@ complete unique delivery, duplicates, drain state, and RSS alongside throughput.
 The benchmark aborts when a consumer run has missing deliveries, unexpected
 duplicates, or an incomplete drain.
 
+After draining, each consumer sends `CLS` and finishes any deliveries already
+on the wire. On `CLOSE_WAIT`, the client closes its write half so NSQ 1.3.0
+can exit the session. It continues reading until the peer closes, allowing
+RustQueue to finish pending `FIN` operations. A missing `CLOSE_WAIT`, a
+truncated frame, or a server error fails the run.
+
+With `rustqueue-bench --rate`, the total rate is divided among producers.
+Each producer waits for the scheduled batch and answers NSQ heartbeats
+during that wait. For example, `--producers 1 --rate 1 --batch-size 4`
+schedules the first batch after four seconds. A timed phase stops scheduling
+at its deadline. It still waits for an outstanding publish acknowledgement
+and drains consumers separately. If no batch fits in the measurement
+window, the benchmark returns an error instead of reporting zero throughput.
+
 Set `RUN_RELAXED=1` to add two separately named RustQueue profiles:
 
 - `rustqueue-write-ack`: ACK after append, consume after background fsync.
@@ -91,8 +105,11 @@ Track `rustqueue_publish_unsynced_messages`,
 
 ## Release qualification
 
-Release comparisons use `scripts/benchmark-qualify.sh`. OrbStack remains the
-default environment. When shared host paging prevents calibration, the
+Release comparisons use `scripts/benchmark-qualify.sh`. The script builds
+both revisions and the load generator with the same compiler from
+[`rust-toolchain.toml`](../../rust-toolchain.toml) and records its version in
+`environment.rust_version`. OrbStack remains the default environment.
+When shared host paging prevents calibration, the
 `performance-qualification` GitHub workflow uses a fresh Linux ARM64 runner and
 records that environment separately. It first runs two interleaved pairs of
 the exact same Broker image in all three profiles, with 30 seconds of warmup

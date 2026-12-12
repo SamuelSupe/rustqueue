@@ -197,7 +197,7 @@ pub(crate) async fn delete_channel(
     )
     .await
     {
-        return response;
+        return *response;
     }
     "OK".into_response()
 }
@@ -209,7 +209,7 @@ async fn delete_from_backend(
     backend: &Backend,
     topic: &str,
     channel: &str,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let registry = client
         .get(format!("{}/v1/registry/head", backend.http_origin()))
         .bearer_auth(registry_token)
@@ -232,7 +232,7 @@ async fn delete_from_backend(
             actual_node_id = registry.node_id,
             "Kodo cleanup registry identity changed"
         );
-        return Err(unavailable("broker registry identity changed"));
+        return Err(Box::new(unavailable("broker registry identity changed")));
     }
     let operation_id = format!(
         "kodo-delete-{:016x}-{:016x}-{:016x}",
@@ -274,7 +274,7 @@ async fn delete_from_backend(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    Err((outward, detail).into_response())
+    Err(Box::new((outward, detail).into_response()))
 }
 
 fn complete_broker_set(pool: &BackendPool) -> Option<Vec<Backend>> {
