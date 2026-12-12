@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/SamuelSupe/rustqueue/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelSupe/rustqueue/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SamuelSupe/rustqueue)](https://github.com/SamuelSupe/rustqueue/releases/latest)
-[![Rust](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.28%2B-326CE5.svg)](https://kubernetes.io/)
 
 [Architecture](docs/architecture/share-nothing-v7.md) ·
@@ -72,9 +72,9 @@ See the [v0.12.0 release notes](docs/releases/v0.12.0.md) and the
 
 ## Download 0.12.0
 
-Every release publishes multi-architecture container images (`linux/amd64`,
-`linux/arm64`) on GHCR, an OCI Helm Chart, native Linux binary archives,
-source, and a checksum manifest:
+RustQueue 0.12.0 ships multi-architecture container images (`linux/amd64`,
+`linux/arm64`) on GHCR, an OCI Helm chart, native Linux binary archives,
+source, and a checksum manifest.
 
 | Asset | Contents |
 | --- | --- |
@@ -343,7 +343,8 @@ consumer closes before increasing the limits.
 
 ## Local development
 
-The host does not need Rust. Builds and tests use the pinned Docker toolchain:
+The Makefile builds and tests inside Docker with Rust 1.89.0. Native source
+builds require Rust 1.89 or newer for the Kubernetes client.
 
 ```sh
 make check
@@ -390,12 +391,13 @@ Prerequisites:
 ```sh
 kubectl label node worker-1 rustqueue.io/eligible=true
 
-helm upgrade --install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
+helm install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
   --version 0.12.0 \
   --namespace rustqueue --create-namespace \
   --set queue.storageClassName=ssd-rwo
 ```
 
+For existing 0.11.x clusters, [apply the new CRDs before upgrading Helm](docs/operations/disaster-recovery.md#upgrade-to-0120).
 The producer endpoints are exposed by the proxy Service. Consumers should use
 both discovery replicas as lookupd endpoints. The generated runtime Secret is
 internal; set `queue.registrySecretName` to use a pre-created Secret containing
@@ -597,6 +599,7 @@ Pod network is reachable.
 rustqueuectl --namespace rustqueue status
 rustqueuectl --namespace rustqueue brokers
 rustqueuectl --namespace rustqueue doctor
+rustqueuectl --namespace rustqueue doctor --json
 rustqueuectl --namespace rustqueue maintenance rustqueue-4 enable
 rustqueuectl --namespace rustqueue maintenance rustqueue-4 disable
 rustqueuectl --namespace rustqueue storage 500Gi
@@ -649,15 +652,20 @@ go run . -lookup localhost:4161 \
   -tcp localhost:4150,localhost:5150,localhost:6150 -duration 24h -rate 10
 ```
 
-The client compacts contiguous acknowledged-and-consumed sequences into a
-monotonic watermark, keeping memory bounded to in-flight traffic rather than
-total message count across multi-day runs. Inspect the report's duplicates,
-publish errors, unconfirmed deliveries, `verified_floor`, and `peak_pending`
-as well as its exit status, missing messages and final Broker backlog.
+The client releases each matched delivery immediately, even when an earlier
+message is late. `verified_floor` tracks contiguous progress. `peak_pending`
+counts the maximum outstanding entries, including early deliveries and failed
+publishes retained for `-failed-window` sequences (default 100,000). Deliveries
+after that window count as duplicates. Check the final Broker backlog and all
+report counters. The client exits nonzero if no publish was acknowledged,
+an acknowledged delivery is missing, or an unexpected message arrives.
 
-The v0.12.0 CI/CD workflow publishes a Release, multi-arch GHCR images, and OCI
-Helm Chart only after security auditing, the non-Kubernetes release gate, both
-native Linux builds, packaging, CVE scanning, and checksum verification succeed. The v0.8.0 Kodo compatibility baseline additionally passed the
+The release workflow checks dependencies, runs the non-Kubernetes gate and
+builds both Linux architectures before publishing multi-architecture images.
+It checks the images, pushes the OCI chart, and verifies the uploaded archives
+against their checksums before making the GitHub Release public.
+
+The v0.8.0 Kodo compatibility baseline additionally passed the
 unmodified Kodo source replay, an exact 104,857,500-byte `PUB`/`DPUB` with one
 Gateway failover, and a three-Broker operational ledger with 3,239 expected and
 unique messages, zero missing, zero duplicates and zero publish errors.
@@ -852,7 +860,7 @@ non-Kubernetes gate runs in GitHub Actions.
 
 ## Non-goals
 
-RustQueue 0.11 does not provide message replication, backups, exactly-once
+RustQueue 0.12 does not provide message replication, backups, exactly-once
 delivery, a global channel catalog, online data migration, cross-region
 replication, reliable WebSocket replay/resume/ACK semantics, or Broker/PVC
 lifecycle controls in Console.

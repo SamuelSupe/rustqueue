@@ -391,7 +391,7 @@
           <div>
             <span>04</span>
             <p>
-              Linux io_uring is optional and defaults to off in 0.11.0.
+              Linux io_uring remains optional and off by default.
               <a href="https://github.com/SamuelSupe/rustqueue/blob/main/docs/architecture/io-uring.md" rel="noreferrer">Configuration and benchmarks</a>.
             </p>
           </div>
@@ -404,8 +404,9 @@
             <p class="eyebrow">Start on Kubernetes</p>
             <h2>One Helm command.</h2>
             <p>
-              Point the chart at your image and an SSD-backed RWO StorageClass. RustQueue handles
-              the rest of the topology.
+              Label eligible nodes with <code>rustqueue.io/eligible=true</code> and choose an
+              SSD-backed RWO StorageClass. For an existing cluster,
+              <a href="https://github.com/SamuelSupe/rustqueue/blob/main/docs/operations/disaster-recovery.md#upgrade-to-0120" rel="noreferrer">update the CRDs first</a>.
             </p>
           </div>
 
@@ -416,7 +417,7 @@
                 Copy
               </button>
             </div>
-            <pre><code id="helm-command">helm upgrade --install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
+            <pre><code id="helm-command">helm install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
   --version 0.12.0 \
   --namespace rustqueue --create-namespace \
   --set queue.storageClassName=ssd-rwo</code></pre>

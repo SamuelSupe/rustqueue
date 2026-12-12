@@ -5,7 +5,7 @@ notes live under [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
-## [0.12.0]
+## [0.12.0] - 2026-12-12
 
 ### Added
 - Root `LICENSE` (Apache-2.0), `SECURITY.md`, `CHANGELOG.md`, and the
@@ -29,12 +29,23 @@ notes live under [`docs/releases/`](docs/releases/).
   dashboard (`deploy/monitoring/grafana-dashboard.json`), expanded Prometheus
   alerting rules, and [disaster recovery runbook](docs/operations/disaster-recovery.md).
 - Official multi-architecture (`linux/amd64`, `linux/arm64`) GHCR container
-  image and OCI Helm Chart publishing in CI, plus `cargo-audit` / `cargo-deny`,
+  image and OCI Helm chart publishing in CI, plus `cargo-deny`,
   scheduled deep fuzzing, and updated performance qualification workflows.
 
 ### Changed
 - Removed unused `axum-server` workspace dependency and updated format-v7
   initialization error wording.
+- Source builds now require Rust 1.89 for the updated Kubernetes client.
+  The Operator uses the Kubernetes library's timestamp type and the Broker
+  reads PEM files with Rustls' built-in parser.
+
+### Fixed
+- `rustqueuectl doctor` checks the observed generation, live Broker ordinals
+  and matching Bound PVCs before reporting a healthy cluster.
+- The soak ledger releases matched messages even if an earlier delivery is
+  missing.
+- Repaired workflow syntax and PR checks. Publication still requires a commit
+  on `main`. See the [upgrade instructions](docs/releases/v0.12.0.md).
 
 ## [0.11.2]
 

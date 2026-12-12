@@ -26,6 +26,12 @@ For machine-readable snapshots (e.g., attaching to an incident ticket):
 rustqueuectl -n rustqueue --name rustqueue doctor --json
 ```
 
+`doctor` exits nonzero if a check fails. It checks that the Operator has
+observed the current generation and that each desired ordinal has a Ready Pod
+and a Bound `data-<queue>-<ordinal>` PVC. Terminating objects do not count.
+An unused retained PVC cannot satisfy another ordinal's check. Warnings alone,
+including a StorageClass without online expansion, do not fail the command.
+
 ---
 
 ## 2. Storage Error / Isolated Broker (`RustQueueStorageErrors` / `E_STORAGE`)
@@ -188,10 +194,12 @@ Scale-down drains the highest ordinal to zero depth and retains its PVC in
 
 ---
 
-## 7. Upgrading from `v0.11.x` to `v1.0` (`rustqueue.io/v1` CRDs)
+## Upgrade to 0.12.0
 
-The `v1` CRDs preserve `v1alpha1` as a served compatibility version using the
-identical schema, allowing zero-downtime in-place upgrades:
+For 0.11.x clusters, use the 0.12.0 source bundle and CLI. The new CRDs serve
+both `v1` and `v1alpha1` with the same schema. The Operator needs at least two
+Ready Brokers for a rolling replacement. Plan a maintenance window for a
+single-Broker deployment.
 
 1. **Apply updated CRDs first** (Helm does not upgrade existing CRDs):
    ```sh
@@ -206,12 +214,16 @@ identical schema, allowing zero-downtime in-place upgrades:
    ```sh
    rustqueuectl -n rustqueue doctor
    ```
-3. **Upgrade the Helm release** (use canary approval in production):
+3. **Upgrade the Helm release** using Helm 3.17.3 or a compatible version.
+   Merge the saved overrides with the new chart defaults so new fields such
+   as `queue.clientTls` are populated. Review image overrides and use a
+   digest-pinned runtime image for Kodo deployments.
    ```sh
    helm upgrade rustqueue deploy/helm/rustqueue \
-     --namespace rustqueue --skip-crds --reuse-values \
-     --set operator.image.tag=1.0.0 \
-     --set queue.image=ghcr.io/samuelsupe/rustqueue:1.0.0 \
+     --namespace rustqueue --skip-crds --reset-then-reuse-values \
+     --set operator.image.repository=ghcr.io/samuelsupe/rustqueue-operator \
+     --set-string operator.image.tag=0.12.0 \
+     --set queue.image=ghcr.io/samuelsupe/rustqueue:0.12.0 \
      --set queue.rollout.requireCanaryApproval=true
    ```
 4. **Verify the canary Broker**, then approve the remainder of the fleet:

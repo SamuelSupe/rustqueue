@@ -1,8 +1,8 @@
 # RustQueue 1.0 Compatibility and Stability Contract
 
-Status: Release-1.0 contract baseline  
-Data format: `v7` (append-only feature levels)  
-Kubernetes API group: `rustqueue.io/v1` (with transitional `v1alpha1` compatibility)
+- RustQueue 0.12.0 establishes the compatibility baseline for 1.0.
+- Data format `v7` supports append-only feature levels.
+- The Kubernetes API serves `rustqueue.io/v1` and transitional `v1alpha1` resources.
 
 This document defines what RustQueue guarantees across `1.x` releases and what
 remains explicitly opt-in or experimental.

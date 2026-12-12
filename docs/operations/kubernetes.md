@@ -36,7 +36,7 @@ rustqueuectl --namespace rustqueue --name rustqueue brokers
 rustqueuectl --namespace rustqueue --name rustqueue doctor
 ```
 
-For incident response, PVC loss, storage isolation, and `v0.11.x -> v1.0`
+For incident response, PVC loss, storage isolation, and `v0.11.x -> v0.12.0`
 upgrade procedures, see the [Disaster recovery runbook](disaster-recovery.md).
 For Prometheus/Grafana dashboards, import
 [`deploy/monitoring/grafana-dashboard.json`](../../deploy/monitoring/grafana-dashboard.json).
@@ -192,7 +192,7 @@ Canary approval is optional:
 
 ```sh
 helm upgrade rustqueue deploy/helm/rustqueue \
-  --namespace rustqueue \
+  --namespace rustqueue --reset-then-reuse-values \
   --set queue.image=ghcr.io/samuelsupe/rustqueue:0.12.0 \
   --set queue.rollout.requireCanaryApproval=true
 
