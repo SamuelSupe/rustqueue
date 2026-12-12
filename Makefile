@@ -98,6 +98,12 @@ helm-lint:
 
 helm-template:
 	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue --include-crds
+	# Simulate an upgrade with the pre-0.12 values retained by --reuse-values.
+	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue \
+		--set queue.clientTls=null,queue.networkPolicy=null,queue.authHttpAddresses=null \
+		--set queue.entryCacheBytes=null,queue.scrubBytesPerSecond=null,queue.nodeDeliveryInflightMessages=null \
+		--set queue.messageTimeoutMs=null,queue.maxDeliveryAttempts=null,queue.deadLetterSuffix=null,queue.maxConnections=null \
+		--set console.enabled=true,console.secureCookie=null
 	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue \
 		--set monitoring.serviceMonitor.enabled=true \
 		--set monitoring.prometheusRule.enabled=true

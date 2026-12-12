@@ -40,6 +40,8 @@ notes live under [`docs/releases/`](docs/releases/).
   reads PEM files with Rustls' built-in parser.
 
 ### Fixed
+- Helm upgrades that reuse 0.11.x values now let the v1 CRD supply missing
+  settings instead of rendering invalid limits or failing on missing TLS fields.
 - `rustqueuectl doctor` checks the observed generation, live Broker ordinals
   and matching Bound PVCs before reporting a healthy cluster.
 - The soak ledger releases matched messages even if an earlier delivery is

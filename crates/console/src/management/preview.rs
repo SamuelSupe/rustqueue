@@ -426,7 +426,7 @@ fn choose_broker(snapshot: &Snapshot) -> Result<String, ManagementError> {
         .brokers
         .iter()
         .filter(|broker| {
-            ensure_owners_healthy(snapshot, &[broker.name.clone()]).is_ok()
+            ensure_owners_healthy(snapshot, std::slice::from_ref(&broker.name)).is_ok()
                 && broker.observation.as_ref().is_some_and(|observation| {
                     !observation.disk.pressure
                         && observation.disk.available_bytes > observation.disk.min_free_bytes
