@@ -463,6 +463,12 @@ helm upgrade --install "$RELEASE" "$CHART" \
   --wait --timeout 5m
 
 wait_queue_ready 300
+operator=$(kubectl -n "$NAMESPACE" get deployment -l app.kubernetes.io/component=operator -o name)
+kubectl -n "$NAMESPACE" exec "$operator" -c operator -- rustqueue-operator crd |
+  kubectl apply --dry-run=server -f - -o json |
+  jq -e '.metadata.name == "rustqueues.rustqueue.io"
+    and any(.spec.versions[]; .name == "v1" and .served and .storage)
+    and any(.spec.versions[]; .name == "v1alpha1" and .served and (.storage | not))' >/dev/null
 kubectl -n "$NAMESPACE" rollout status deployment/"$QUEUE-discovery" --timeout=180s
 kubectl -n "$NAMESPACE" rollout status deployment/"$QUEUE-console" --timeout=180s
 kubectl -n "$NAMESPACE" rollout status daemonset/"$QUEUE-proxy" --timeout=180s

@@ -40,8 +40,12 @@ notes live under [`docs/releases/`](docs/releases/).
   reads PEM files with Rustls' built-in parser.
 
 ### Fixed
+- `rustqueue-operator crd` emits the chart's dual-version RustQueue CRD,
+  preserving upgrades from clusters with `v1alpha1` in `status.storedVersions`.
 - The Operator validates all active Broker PVC requests before resizing any
   of them. An invalid shrink on a later ordinal no longer grows earlier PVCs.
+- Multi-Broker acceptance now requires publishing to cover the approval
+  generation's entire rollout and allows for the canary Pod's startup time.
 - Helm upgrades that reuse 0.11.x values now let the v1 CRD supply missing
   settings instead of rendering invalid limits or failing on missing TLS fields.
 - `rustqueuectl doctor` checks the observed generation, live Broker ordinals

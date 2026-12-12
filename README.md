@@ -51,8 +51,10 @@ your workload before deploying to production.
 
 - **1.0 API graduation & contract freeze.** All Kubernetes CRDs (`RustQueue`,
   `RustQueueTopic`, `RustQueueChannel`) graduate to `rustqueue.io/v1` while
-  serving transitional `v1alpha1` compatibility with automated schema-sync
-  verification. Added [the 1.0 compatibility contract](docs/architecture/compatibility-v1.md),
+  serving transitional `v1alpha1` compatibility. `rustqueue-operator crd`
+  prints the same dual-version `RustQueue` definition as the chart. Use the
+  complete CRD directory to update all three resources. Added
+  [the 1.0 compatibility contract](docs/architecture/compatibility-v1.md),
   root `LICENSE`, `SECURITY.md`, and `CHANGELOG.md`.
 - **Kubernetes security & production tuning.** Operator and Helm now expose
   mandatory TCP TLS/mTLS (`clientTls.required`,

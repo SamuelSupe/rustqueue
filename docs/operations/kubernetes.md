@@ -98,6 +98,12 @@ kubectl apply -f deploy/helm/rustqueue/crds
 kubectl wait --for=condition=Established crd/rustqueuetopics.rustqueue.io --timeout=60s
 ```
 
+`rustqueue-operator crd` prints just the `RustQueue` definition from the
+bundled chart. It serves both `v1` and `v1alpha1` and stores new writes as
+`v1`. Keep `v1alpha1` in the definition while it appears in
+`status.storedVersions`. Use the complete directory above to update the
+Topic and Channel definitions as well.
+
 ## WebSocket TTL live subscriptions
 
 The optional WebSocket feed is disabled by default and is available only for
@@ -315,6 +321,8 @@ K8S_ACCEPTANCE=1 ./scripts/release-gate.sh
 The acceptance scripts apply the checked-in CRDs before installing the chart
 and use Helm's `--skip-crds` option. This keeps CRD field ownership with the
 explicit bootstrap step and avoids a conflicting second apply from Helm 4.
+Single-Broker acceptance also submits the running Operator's `crd` output
+as a server-side dry run and checks both served versions.
 Read-only probes allow up to 60 seconds for Service routing to converge
 after Pod readiness. Each new client Pod also runs a health probe in its own
 network namespace with a 30-second retry budget. Neither probe retries
@@ -328,9 +336,13 @@ can reach different Discovery replicas. The consumer gets the same 90-second
 connection window. The separate 15-second Channel visibility check starts
 only after it connects.
 
-The multi-Broker rollout check starts a phase watch before canary approval and
-reads readiness and observed generation from the same API response. This
-captures short rolling phases without combining status from different updates.
+The multi-Broker rollout check allows 180 seconds for preflight, shutdown
+and startup of the canary. It starts a phase watch before approval and
+requires a Ready observation for that exact approval generation. The Go
+client publishes for 300 seconds by default. The test counts from before
+client Pod creation and fails if it cannot confirm coverage through the
+last Broker replacement. Increase `LEDGER_SECONDS` for slower test clusters.
+The HTTP request timeout and publish retry window remain 3 and 5 seconds.
 
 The second command recreates dedicated test namespaces on OrbStack and
 applies cluster-wide CRDs. It can temporarily label the real node

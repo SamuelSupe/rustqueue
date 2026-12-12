@@ -10,7 +10,7 @@ OPERATOR_IMAGE="${OPERATOR_IMAGE:-rustqueue-operator:multi-e2e}"
 COMPAT_IMAGE="${COMPAT_IMAGE:-rustqueue-go-compat:multi-e2e}"
 BUILD_IMAGES="${BUILD_IMAGES:-1}"
 KEEP_CLUSTER="${KEEP_CLUSTER:-0}"
-LEDGER_SECONDS="${LEDGER_SECONDS:-90}"
+LEDGER_SECONDS="${LEDGER_SECONDS:-300}"
 CHART="deploy/helm/rustqueue"
 FAKE_NODES=(rustqueue-capacity-e2e-1 rustqueue-capacity-e2e-2)
 LABELED_NODE=0
@@ -488,6 +488,9 @@ kubectl -n "$NAMESPACE" patch rustqueue "$QUEUE" --type=merge \
   -p '{"spec":{"storageFeatureLevel":1}}' >/dev/null
 wait_queue_ready 3 120
 
+# Use the earliest possible start to bound the publishing window without
+# counting time spent draining deliveries after the last publish.
+ledger_started=$SECONDS
 start_operational_ledger
 REGISTRY_TOKEN=$(kubectl -n "$NAMESPACE" get secret "$QUEUE-auth" \
   -o go-template='{{index .data "registry-token" | base64decode}}')
@@ -502,7 +505,9 @@ kubectl -n "$NAMESPACE" exec "$QUEUE-2" -c broker -- \
 kubectl -n "$NAMESPACE" patch rustqueue "$QUEUE" --type=merge \
   -p "{\"spec\":{\"image\":\"$BROKER_IMAGE_B\",\"rollout\":{\"requireCanaryApproval\":true,\"approvedRevision\":null}}}" >/dev/null
 
-wait_queue_phase RolloutAwaitingApproval 60
+# Preflight, the old Pod's 45s grace period and scheduling the replacement
+# all precede canary approval. Use the same startup budget as the first Pods.
+wait_queue_phase RolloutAwaitingApproval 180
 [[ "$(kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance="$QUEUE",app.kubernetes.io/component=broker -o json | jq --arg image "$BROKER_IMAGE_B" '[.items[].spec.containers[] | select(.name == "broker" and .image == $image)] | length')" == "1" ]] || {
   echo "rollout did not stop after exactly one canary Broker" >&2
   exit 1
@@ -544,11 +549,15 @@ wait "$ROLLOUT_WATCH_PID" 2>/dev/null || true
 ROLLOUT_WATCH_PID=""
 printf 'Observed rollout phases:\n'
 cat "$ROLLOUT_WATCH_FILE"
-[[ "$saw_rolling" == "1" && "$phase" == "Ready" ]] || {
+[[ "$saw_rolling" == "1" && "$phase" == "Ready" && "$observed" == "$approval_generation" ]] || {
   echo "operator did not complete a visible multi-broker rolling replacement" >&2
   exit 1
 }
-if ! wait_pod_succeeded operational-ledger 180; then
+if (( SECONDS - ledger_started >= LEDGER_SECONDS )); then
+  echo "cannot confirm ledger coverage through rollout completion; increase LEDGER_SECONDS" >&2
+  exit 1
+fi
+if ! wait_pod_succeeded operational-ledger "$((LEDGER_SECONDS + 60))"; then
   kubectl -n "$NAMESPACE" logs operational-ledger --all-containers || true
   exit 1
 fi
