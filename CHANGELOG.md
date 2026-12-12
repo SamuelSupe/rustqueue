@@ -46,6 +46,9 @@ notes live under [`docs/releases/`](docs/releases/).
   and matching Bound PVCs before reporting a healthy cluster.
 - The soak ledger releases matched messages even if an earlier delivery is
   missing.
+- Broker and Proxy Pods now allow five seconds for routing updates before
+  shutdown to reduce refused connections and ambiguous HTTP publish outcomes
+  during rolling replacements.
 - OrbStack acceptance clients now wait for connectivity from their own Pod
   before starting, without retrying message publication. The default lookup
   test allows for both client polling cycles after Pod startup. The rollout

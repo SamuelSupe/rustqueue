@@ -28,6 +28,14 @@ Ready, using `maxUnavailable: 0` and `maxSurge: 1`. Reserve capacity for one
 additional Proxy Pod during an update. This also preserves a publish endpoint
 when `proxyNodeSelector` selects only one node.
 
+Kubernetes can signal a terminating Pod before all clients see the routing
+change. Broker and Proxy containers run `/bin/sleep 5` in `preStop` within the
+45-second termination grace period. During this window an outgoing Proxy
+can still serve traffic, and a Broker drained by the Operator can respond
+to stale HTTP publishes with `503 E_DRAINING`. Custom runtime images should
+include `/bin/sleep`. The hook takes effect on newly created Pods. Forced
+termination and slow route propagation can still interrupt connections.
+
 ## Reading cluster state
 
 ```sh

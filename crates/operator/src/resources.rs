@@ -96,6 +96,9 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
     let revision = hex::encode(&revision_digest[..16]);
     let node_selector = pod_node_selector(&cluster.spec.eligible_node_selector)?;
     let broker_resources = workload_resources(&cluster.spec.broker_resources);
+    // Endpoint removal and SIGTERM race. Let the Proxy serve stale Service
+    // routes and a drained Broker return E_DRAINING while routes converge.
+    let routing_grace = json!({"preStop": {"exec": {"command": ["/bin/sleep", "5"]}}});
     let tolerations: Vec<_> = cluster
         .spec
         .broker_scheduling
@@ -201,6 +204,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                             {"name": "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES", "value": cluster.spec.message_index_cache_bytes.to_string()}
                         ],
                         "volumeMounts": broker_mounts,
+                        "lifecycle": routing_grace,
                         "securityContext": hardened_container_security_context(),
                         "readinessProbe": http_readiness_probe("http", Some(2)),
                         "livenessProbe": http_liveness_probe("http"),
@@ -357,6 +361,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                         "name": "proxy", "image": input.image,
                         "imagePullPolicy": cluster.spec.image_pull_policy,
                         "command": ["rustqueue-proxy"],
+                        "lifecycle": routing_grace,
                         "ports": [{"name": "tcp", "containerPort": 4150}, {"name": "http", "containerPort": 4151}],
                         "env": [
                             {"name": "RUSTQUEUE_DISCOVERY_URLS", "value": format!("http://{discovery_name}:4161")},
@@ -849,11 +854,8 @@ mod tests {
             json!([{"namespaceSelector": {}}])
         );
         let spec = resources.brokers.spec.unwrap();
-        let seccomp = spec
-            .template
-            .spec
-            .as_ref()
-            .unwrap()
+        let broker_pod = spec.template.spec.as_ref().unwrap();
+        let seccomp = broker_pod
             .security_context
             .as_ref()
             .unwrap()
@@ -907,20 +909,10 @@ mod tests {
             "direct"
         );
         assert_eq!(
-            spec.template
-                .spec
-                .as_ref()
-                .unwrap()
-                .security_context
-                .as_ref()
-                .unwrap()
-                .fs_group,
+            broker_pod.security_context.as_ref().unwrap().fs_group,
             Some(65532)
         );
-        assert!(spec
-            .template
-            .spec
-            .unwrap()
+        assert!(broker_pod
             .containers
             .first()
             .and_then(|container| container.env.as_ref())
@@ -929,15 +921,9 @@ mod tests {
                     && variable.value.as_deref() == Some("67108864")
             })));
         assert_eq!(resources.discovery.spec.unwrap().replicas, Some(2));
-        assert!(resources
-            .proxy
-            .spec
-            .as_ref()
-            .unwrap()
-            .template
-            .spec
-            .as_ref()
-            .unwrap()
+        let proxy = resources.proxy.spec.as_ref().unwrap();
+        let proxy_pod = proxy.template.spec.as_ref().unwrap();
+        assert!(proxy_pod
             .containers
             .first()
             .and_then(|container| container.env.as_ref())
@@ -958,19 +944,15 @@ mod tests {
                 ["path"],
             "/ping"
         );
-        assert_eq!(
-            resources
-                .proxy
-                .spec
-                .as_ref()
-                .unwrap()
-                .template
-                .spec
-                .as_ref()
-                .unwrap()
-                .termination_grace_period_seconds,
-            Some(45)
-        );
+        for pod in [broker_pod, proxy_pod] {
+            let container = serde_json::to_value(&pod.containers[0]).unwrap();
+            assert_eq!(
+                container["lifecycle"]["preStop"]["exec"]["command"],
+                json!(["/bin/sleep", "5"])
+            );
+            // The hook must leave time for the 30-second application drain.
+            assert_eq!(pod.termination_grace_period_seconds, Some(45));
+        }
     }
 
     #[test]

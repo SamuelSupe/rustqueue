@@ -386,7 +386,9 @@ Prerequisites:
 - an SSD-backed `ReadWriteOnce` StorageClass that supports Pod `fsGroup`
   ownership and `allowVolumeExpansion: true` for online growth;
 - eligible nodes labelled for brokers;
-- the broker runtime and operator images in the cluster registry.
+- the broker runtime and operator images in the cluster registry. Custom
+  runtime images should include `/bin/sleep` for the five-second Pod
+  [shutdown hook](docs/operations/kubernetes.md).
 
 ```sh
 kubectl label node worker-1 rustqueue.io/eligible=true
