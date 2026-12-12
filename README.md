@@ -7,6 +7,7 @@
 [![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.28%2B-326CE5.svg)](https://kubernetes.io/)
 
+[Website](https://samuelsupe.github.io/rustqueue/) ·
 [Architecture](docs/architecture/share-nothing-v7.md) ·
 [1.0 compatibility contract](docs/architecture/compatibility-v1.md) ·
 [NSQ performance boundaries](docs/architecture/nsq-performance.md) ·
