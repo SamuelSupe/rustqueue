@@ -18,7 +18,7 @@
   --night: #16171a;
   --mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   --mast-height: clamp(4.5rem, 5.5vw, 5rem);
-  --section-space: clamp(4.75rem, 7.5vw, 7rem);
+  --section-space: clamp(4.75rem, min(7.5vw, 9.5svh), 7rem);
   scroll-padding-top: var(--mast-height);
 }
 

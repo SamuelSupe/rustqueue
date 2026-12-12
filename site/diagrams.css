@@ -337,7 +337,7 @@
   --tick: clamp(1.35rem, 2.6vw, 2.5rem);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-block: clamp(3rem, 5vw, 4.75rem);
+  margin-block: clamp(3rem, min(5vw, 6.5svh), 4.75rem);
   font-size: clamp(1rem, 1.5vw, 1.5rem);
 }
 
