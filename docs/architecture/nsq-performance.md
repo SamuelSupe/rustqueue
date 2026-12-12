@@ -105,8 +105,11 @@ Track `rustqueue_publish_unsynced_messages`,
 
 ## Release qualification
 
-Release comparisons use `scripts/benchmark-qualify.sh`. OrbStack remains the
-default environment. When shared host paging prevents calibration, the
+Release comparisons use `scripts/benchmark-qualify.sh`. The script builds
+both revisions and the load generator with the same compiler from
+[`rust-toolchain.toml`](../../rust-toolchain.toml) and records its version in
+`environment.rust_version`. OrbStack remains the default environment.
+When shared host paging prevents calibration, the
 `performance-qualification` GitHub workflow uses a fresh Linux ARM64 runner and
 records that environment separately. It first runs two interleaved pairs of
 the exact same Broker image in all three profiles, with 30 seconds of warmup

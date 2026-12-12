@@ -97,7 +97,8 @@ pub(super) fn load_locations(
     let mut raw = vec![0u8; byte_len];
     file.read_exact(&mut raw)?;
     let mut locations = Vec::with_capacity(capacity);
-    for (ordinal, chunk) in raw.chunks_exact(LOCATION_LEN as usize).enumerate() {
+    let (records, _) = raw.as_chunks::<{ LOCATION_LEN as usize }>();
+    for (ordinal, chunk) in records.iter().enumerate() {
         let index = u64::from_be_bytes(chunk[0..8].try_into().unwrap());
         let offset = u64::from_be_bytes(chunk[8..16].try_into().unwrap());
         let encoded_len = u64::from_be_bytes(chunk[16..24].try_into().unwrap());

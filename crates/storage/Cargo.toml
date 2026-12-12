@@ -9,7 +9,6 @@ default = []
 crash-injection = []
 
 [dependencies]
-anyhow.workspace = true
 crc32c.workspace = true
 libc.workspace = true
 serde.workspace = true

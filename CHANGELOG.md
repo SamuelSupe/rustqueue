@@ -35,7 +35,8 @@ notes live under [`docs/releases/`](docs/releases/).
 ### Changed
 - Removed unused `axum-server` workspace dependency and updated format-v7
   initialization error wording.
-- Source builds now require Rust 1.89 for the updated Kubernetes client.
+- Release builds, tests and benchmark comparisons use Rust 1.100.1.
+  Source builds require at least Rust 1.89 for the updated Kubernetes client.
   The Operator uses the Kubernetes library's timestamp type and the Broker
   reads PEM files with Rustls' built-in parser.
 
