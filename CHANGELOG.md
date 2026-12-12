@@ -51,8 +51,9 @@ notes live under [`docs/releases/`](docs/releases/).
   during rolling replacements.
 - OrbStack acceptance clients now wait for connectivity from their own Pod
   before starting, without retrying message publication. The default lookup
-  test allows for both client polling cycles after Pod startup. The rollout
-  ledger reuses HTTP connections and reports failed publish attempts.
+  tests allow for the client's polling cycle when Discovery replicas catch up
+  at different times. The rollout ledger reuses HTTP connections and reports
+  failed publish attempts.
 - The Channel state-machine test now tracks revoked deliveries and restores
   gaps in the same order as Topic recovery. Both failing seeds are replayed
   on subsequent runs.

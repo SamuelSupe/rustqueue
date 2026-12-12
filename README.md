@@ -633,7 +633,8 @@ namespace before starting. The startup check retries a read-only health
 request, so transient network delays never cause it to replay a publish.
 The default lookup test allows separate polling cycles for the initial
 connection and the new Topic owner, keeping the official client's 60-second
-poll interval and jitter.
+poll interval and jitter. The single-Broker check waits for the consumer to
+connect before timing Channel visibility across Discovery replicas.
 
 The first acceptance validates the HA operator, StatefulSet/PVC attachment,
 discovery, proxy, official Go client behavior, Pod restart with the same PVC,

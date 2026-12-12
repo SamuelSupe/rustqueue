@@ -320,6 +320,11 @@ seconds for Pod startup and both client waits. The client still has 90 seconds
 to connect and 95 seconds to receive from the new owner, with its default
 60-second polling interval and jitter.
 
+In the single-Broker lookup check the readiness probe and the Go consumer
+can reach different Discovery replicas. The consumer gets the same 90-second
+connection window. The separate 15-second Channel visibility check starts
+only after it connects.
+
 The multi-Broker rollout check starts a phase watch before canary approval and
 reads readiness and observed generation from the same API response. This
 captures short rolling phases without combining status from different updates.
