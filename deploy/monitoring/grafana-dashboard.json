@@ -1,0 +1,281 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "Operational overview for RustQueue share-nothing Brokers, Proxy, Discovery, and Operator.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "title": "Operator Leader",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rustqueue_operator_leader{namespace=\"$namespace\"})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "title": "Publish-Ready Backends",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "min(rustqueue_proxy_publish_backends{namespace=\"$namespace\"})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "title": "Brokers Under Disk Pressure",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rustqueue_disk_pressure{namespace=\"$namespace\"})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "id": 4,
+      "title": "Storage Errors (5m)",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(increase(rustqueue_storage_errors_total{namespace=\"$namespace\"}[5m]))",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "id": 5,
+      "title": "TCP Connections",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rustqueue_tcp_connections{namespace=\"$namespace\"})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "id": 6,
+      "title": "WebSocket Connections",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rustqueue_websocket_connections{namespace=\"$namespace\"})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 7,
+      "title": "Message Throughput (Publish / Deliver / Finish / Requeue)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "ops" } },
+      "targets": [
+        {
+          "expr": "sum(rate(rustqueue_publish_messages_total{namespace=\"$namespace\"}[1m]))",
+          "legendFormat": "Published",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rate(rustqueue_delivered_messages_total{namespace=\"$namespace\"}[1m]))",
+          "legendFormat": "Delivered",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rate(rustqueue_finished_messages_total{namespace=\"$namespace\"}[1m]))",
+          "legendFormat": "Finished (FIN)",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(rustqueue_requeued_messages_total{namespace=\"$namespace\"}[1m]))",
+          "legendFormat": "Requeued (REQ)",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 8,
+      "title": "Durable fsync & ACK Latency (p99)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "fieldConfig": { "defaults": { "unit": "s" } },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustqueue_storage_fsync_duration_seconds_bucket{namespace=\"$namespace\"}[5m])))",
+          "legendFormat": "Publish segment fsync p99",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustqueue_channel_fsync_duration_seconds_bucket{namespace=\"$namespace\"}[5m])))",
+          "legendFormat": "Channel WAL fsync p99",
+          "refId": "B"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustqueue_publish_ack_duration_seconds_bucket{namespace=\"$namespace\"}[5m])))",
+          "legendFormat": "Publish ACK p99",
+          "refId": "C"
+        },
+        {
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(rustqueue_channel_ack_duration_seconds_bucket{namespace=\"$namespace\"}[5m])))",
+          "legendFormat": "Channel ACK p99",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 9,
+      "title": "Queue Depth, In-Flight & Deferred Backlog",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rustqueue_channel_depth_total{namespace=\"$namespace\"})",
+          "legendFormat": "Channel depth",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(rustqueue_channel_in_flight_total{namespace=\"$namespace\"})",
+          "legendFormat": "In-flight",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rustqueue_channel_deferred_total{namespace=\"$namespace\"})",
+          "legendFormat": "Deferred",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(rate(rustqueue_ttl_discarded_messages_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "TTL discarded/s",
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 10,
+      "title": "Disk Usage (%) & Relaxed Sync Lag",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "max by (pod) (rustqueue_disk_used_percent{namespace=\"$namespace\"})",
+          "legendFormat": "Disk used % ({{pod}})",
+          "refId": "A"
+        },
+        {
+          "expr": "max by (pod) (rustqueue_publish_sync_lag_seconds{namespace=\"$namespace\"})",
+          "legendFormat": "Relaxed sync lag s ({{pod}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "id": 11,
+      "title": "Delivery Memory & Slot Budgets",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "max by (pod) (rustqueue_delivery_inflight_bytes{namespace=\"$namespace\"})",
+          "legendFormat": "Delivery inflight bytes ({{pod}})",
+          "refId": "A"
+        },
+        {
+          "expr": "max by (pod) (rustqueue_delivery_inflight_messages{namespace=\"$namespace\"})",
+          "legendFormat": "Delivery inflight slots ({{pod}})",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(rustqueue_delivery_budget_waiters{namespace=\"$namespace\"})",
+          "legendFormat": "Budget waiters",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "id": 12,
+      "title": "Throttling, Protective Eviction, WebSocket & Discovery Errors",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "targets": [
+        {
+          "expr": "sum(rate(rustqueue_publish_throttled_requests_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "Publish throttled/s",
+          "refId": "A"
+        },
+        {
+          "expr": "sum(increase(rustqueue_protective_evicted_messages_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "Protective evictions (5m)",
+          "refId": "B"
+        },
+        {
+          "expr": "sum(increase(rustqueue_discovery_endpoint_slice_timeouts_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "Discovery EndpointSlice timeouts (5m)",
+          "refId": "C"
+        },
+        {
+          "expr": "sum(increase(rustqueue_websocket_capacity_rejections_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "WebSocket capacity rejections (5m)",
+          "refId": "D"
+        },
+        {
+          "expr": "sum(increase(rustqueue_websocket_slow_disconnects_total{namespace=\"$namespace\"}[5m]))",
+          "legendFormat": "WebSocket slow disconnects (5m)",
+          "refId": "E"
+        }
+      ]
+    }
+  ],
+  "refresh": "15s",
+  "schemaVersion": 39,
+  "tags": ["rustqueue", "messaging", "nsq", "kubernetes"],
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus"
+      },
+      {
+        "current": { "text": "rustqueue", "value": "rustqueue" },
+        "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+        "definition": "label_values(rustqueue_disk_pressure, namespace)",
+        "name": "namespace",
+        "query": { "query": "label_values(rustqueue_disk_pressure, namespace)", "refId": "StandardVariableQuery" },
+        "refresh": 1,
+        "type": "query"
+      }
+    ]
+  },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "RustQueue Cluster Overview",
+  "uid": "rustqueue-cluster-overview",
+  "version": 1
+}

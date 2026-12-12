@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 #[derive(CustomResource, Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[kube(
     group = "rustqueue.io",
-    version = "v1alpha1",
+    version = "v1",
     kind = "RustQueue",
     plural = "rustqueues",
     namespaced,
@@ -36,10 +36,16 @@ pub struct RustQueueSpec {
     pub broker_seccomp_profile_path: Option<String>,
     #[serde(default = "default_message_index_cache_bytes")]
     pub message_index_cache_bytes: usize,
+    #[serde(default = "default_entry_cache_bytes")]
+    pub entry_cache_bytes: usize,
+    #[serde(default = "default_scrub_bytes_per_second")]
+    pub scrub_bytes_per_second: u64,
     #[serde(default = "default_maintenance_startup_delay")]
     pub maintenance_startup_delay_seconds: u64,
     #[serde(default = "default_node_delivery_inflight_bytes")]
     pub node_delivery_inflight_bytes: usize,
+    #[serde(default = "default_node_delivery_inflight_messages")]
+    pub node_delivery_inflight_messages: usize,
     #[serde(default = "default_connection_delivery_inflight_bytes")]
     pub connection_delivery_inflight_bytes: usize,
     #[serde(default = "default_min_free_bytes")]
@@ -56,6 +62,14 @@ pub struct RustQueueSpec {
     pub bootstrap_retention_seconds: u64,
     #[serde(default = "default_max_message_bytes")]
     pub max_message_bytes: usize,
+    #[serde(default = "default_message_timeout_ms")]
+    pub message_timeout_ms: u64,
+    #[serde(default = "default_max_delivery_attempts")]
+    pub max_delivery_attempts: u16,
+    #[serde(default = "default_dead_letter_suffix")]
+    pub dead_letter_suffix: String,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
     #[serde(default = "default_max_topics")]
     pub max_topics: usize,
     #[serde(default = "default_max_publish_workers")]
@@ -81,6 +95,12 @@ pub struct RustQueueSpec {
     #[serde(default)]
     pub client_tls_secret_name: Option<String>,
     #[serde(default)]
+    pub client_tls: ClientTlsPolicy,
+    #[serde(default)]
+    pub auth_http_addresses: Vec<String>,
+    #[serde(default)]
+    pub network_policy: NetworkPolicySpec,
+    #[serde(default)]
     pub proxy_node_selector: BTreeMap<String, String>,
     #[serde(default = "default_proxy_tcp_connection_age")]
     pub proxy_tcp_max_connection_age_seconds: u64,
@@ -98,6 +118,28 @@ pub struct RustQueueSpec {
     pub broker_scheduling: BrokerScheduling,
     #[serde(default)]
     pub broker_resources: WorkloadResources,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientTlsPolicy {
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub require_client_certificate: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPolicySpec {
+    #[serde(default)]
+    pub restrict_ingress: bool,
+    #[serde(default)]
+    pub allowed_pod_selector: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_namespace_selector: BTreeMap<String, String>,
+    #[serde(default)]
+    pub metrics_namespace_selector: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -346,9 +388,16 @@ default_fns! {
     default_proxy_tcp_connection_age -> u64 = 300;
     default_kodo_cutover_grace -> u64 = 630;
     default_max_message_bytes -> usize = 20 * 1024 * 1024;
+    default_message_timeout_ms -> u64 = 60_000;
+    default_max_delivery_attempts -> u16 = 16;
+    default_dead_letter_suffix -> String = ".DLQ".into();
+    default_max_connections -> usize = 10_000;
     default_message_index_cache_bytes -> usize = 64 * 1024 * 1024;
+    default_entry_cache_bytes -> usize = 64 * 1024 * 1024;
+    default_scrub_bytes_per_second -> u64 = 64 * 1024 * 1024;
     default_maintenance_startup_delay -> u64 = 30;
     default_node_delivery_inflight_bytes -> usize = 512 * 1024 * 1024;
+    default_node_delivery_inflight_messages -> usize = 262_144;
     default_connection_delivery_inflight_bytes -> usize = 32 * 1024 * 1024;
     default_max_topics -> usize = 10_000;
     default_max_publish_workers -> usize = 1_024;
@@ -408,5 +457,102 @@ mod tests {
             compatibility.effective_allowed_pod_selector(),
             BTreeMap::from([("app.kubernetes.io/name".into(), "kodo".into())])
         );
+    }
+
+    #[test]
+    fn checked_in_crds_stay_in_sync_with_rust_types_and_serve_v1_and_v1alpha1() {
+        use crate::{RustQueueChannel, RustQueueTopic};
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        fn collect_property_paths(
+            schema: &serde_json::Value,
+            prefix: &str,
+            out: &mut BTreeSet<String>,
+        ) {
+            if let Some(properties) = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (name, child) in properties {
+                    let path = if prefix.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{prefix}.{name}")
+                    };
+                    out.insert(path.clone());
+                    collect_property_paths(child, &path, out);
+                }
+            }
+            if let Some(items) = schema.get("items") {
+                collect_property_paths(items, &format!("{prefix}[]"), out);
+            }
+            for combiner in ["anyOf", "oneOf", "allOf"] {
+                if let Some(variants) = schema.get(combiner).and_then(serde_json::Value::as_array) {
+                    for variant in variants {
+                        collect_property_paths(variant, prefix, out);
+                    }
+                }
+            }
+        }
+
+        let crd_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/helm/rustqueue/crds");
+        let checks = [
+            (
+                "rustqueue.io_rustqueues.yaml",
+                serde_json::to_value(RustQueue::crd()).unwrap(),
+            ),
+            (
+                "rustqueue.io_rustqueuetopics.yaml",
+                serde_json::to_value(RustQueueTopic::crd()).unwrap(),
+            ),
+            (
+                "rustqueue.io_rustqueuechannels.yaml",
+                serde_json::to_value(RustQueueChannel::crd()).unwrap(),
+            ),
+        ];
+
+        for (file, generated) in checks {
+            let raw = std::fs::read_to_string(crd_dir.join(file)).unwrap();
+            assert!(
+                !raw.contains("x-kubernetes-preserve-unknown-fields: false"),
+                "{file} must not set x-kubernetes-preserve-unknown-fields: false"
+            );
+            let checked_in: serde_json::Value = serde_yaml::from_str(&raw).unwrap();
+            let versions = checked_in["spec"]["versions"].as_array().unwrap();
+            assert_eq!(versions.len(), 2, "{file} must define v1 and v1alpha1");
+            let v1 = versions.iter().find(|v| v["name"] == "v1").unwrap();
+            let v1alpha1 = versions.iter().find(|v| v["name"] == "v1alpha1").unwrap();
+            assert_eq!(v1["served"], true, "{file} v1 must be served");
+            assert_eq!(v1["storage"], true, "{file} v1 must be storage version");
+            assert_eq!(v1alpha1["served"], true, "{file} v1alpha1 must stay served");
+            assert_eq!(
+                v1alpha1["storage"], false,
+                "{file} v1alpha1 must not be storage version"
+            );
+            assert_eq!(v1alpha1["deprecated"], true);
+            assert_eq!(
+                v1["schema"], v1alpha1["schema"],
+                "{file} v1 and v1alpha1 must share identical schemas for webhook-free conversion"
+            );
+
+            let generated_schema = &generated["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+            let checked_schema = &v1["schema"]["openAPIV3Schema"];
+            for section in ["spec", "status"] {
+                let mut generated_paths = BTreeSet::new();
+                if let Some(node) = generated_schema["properties"].get(section) {
+                    collect_property_paths(node, section, &mut generated_paths);
+                }
+                let mut checked_paths = BTreeSet::new();
+                if let Some(node) = checked_schema["properties"].get(section) {
+                    collect_property_paths(node, section, &mut checked_paths);
+                }
+                assert_eq!(
+                    checked_paths, generated_paths,
+                    "{file} {section} fields drifted from Rust CRD type"
+                );
+            }
+        }
     }
 }

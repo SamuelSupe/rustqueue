@@ -16,19 +16,17 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.11.2"
+version = "0.12.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.88"
+rust-version = "1.89"
 
 [workspace.dependencies]
 anyhow = "1.0.95"
 async-compression = { version = "0.4.42", features = ["tokio", "deflate"] }
 flate2 = "1.1"
 axum = { version = "0.8.1", features = ["ws"] }
-axum-server = { version = "0.7.2", features = ["tls-rustls"] }
 bytes = { version = "1.9.0", features = ["serde"] }
-chrono = { version = "0.4.39", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.5.26", features = ["derive", "env"] }
 crc32c = "0.6.8"
 futures = "0.3.31"
@@ -40,14 +38,13 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 rand = "0.8.5"
 regex-automata = "0.4.16"
 reqwest = { version = "0.12.12", default-features = false, features = ["http2", "json", "rustls-tls"] }
-rustls = "0.23.21"
-rustls-pemfile = "2.2.0"
+rustls = "0.23.46"
 serde = { version = "1.0.217", features = ["derive", "rc"] }
-serde_json = "1.0.137"
+serde_json = "1.0.157"
 sha2 = "0.10.8"
 tempfile = "3.15.0"
 thiserror = "2.0.11"
-tokio = { version = "1.43.0", features = ["full"] }
+tokio = { version = "1.53.3", features = ["full"] }
 tokio-rustls = "0.26.1"
 tokio-snappy = "0.2.0"
 toml = "0.8.19"
@@ -55,11 +52,14 @@ tower = "0.5.2"
 tower-http = { version = "0.6.2", features = ["cors", "fs", "timeout", "trace"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
-rustqueue-telemetry = { path = "crates/telemetry" }
-rustqueue-protocol = { path = "crates/protocol" }
+rustqueue-telemetry = { version = "=0.12.0", path = "crates/telemetry" }
+rustqueue-protocol = { version = "=0.12.0", path = "crates/protocol" }
+rustqueue-storage = { version = "=0.12.0", path = "crates/storage" }
+rustqueue-queue = { version = "=0.12.0", path = "crates/queue" }
+rustqueue-operator = { version = "=0.12.0", path = "crates/operator" }
 x509-parser = "0.17.0"
 k8s-openapi = { version = "0.28.0", features = ["v1_33", "schemars"] }
-kube = { version = "4.0.0", features = ["derive", "runtime"] }
+kube = { version = "4.2.1", features = ["derive", "runtime"] }
 schemars = "1.0.4"
 serde_yaml = "0.9.34"
 

@@ -221,7 +221,7 @@ build_release() {
     binary_args+=(--bin "$binary")
   done
   docker run --rm \
-    -e RUSTUP_TOOLCHAIN=1.88.0 \
+    -e RUSTUP_TOOLCHAIN=1.89.0 \
     -e CARGO_BUILD_JOBS=2 \
     -e CARGO_INCREMENTAL=0 \
     -e CARGO_TARGET_DIR=/target \
@@ -231,7 +231,7 @@ build_release() {
     -v rustqueue-cargo-registry:/usr/local/cargo/registry \
     -v rustqueue-rustup:/usr/local/rustup \
     -w /work \
-    rust:1.88-bookworm \
+    rust:1.89-bookworm \
     cargo build --locked --release "${binary_args[@]}"
 }
 

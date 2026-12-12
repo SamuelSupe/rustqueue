@@ -1643,7 +1643,7 @@ mod tests {
     #[test]
     fn kodo_cutover_grace_uses_the_condition_transition_time() {
         let mut cluster: RustQueue = serde_json::from_value(serde_json::json!({
-            "apiVersion": "rustqueue.io/v1alpha1",
+            "apiVersion": "rustqueue.io/v1",
             "kind": "RustQueue",
             "metadata": {"name": "queue", "namespace": "test"},
             "spec": {"image": "rustqueue:test"},

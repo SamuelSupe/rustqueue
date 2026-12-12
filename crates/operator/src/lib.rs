@@ -4,9 +4,9 @@ pub mod management_crd;
 pub mod resources;
 
 pub use crd::{
-    BrokerMaintenance, BrokerScheduling, BrokerToleration, KodoCompatibility, OperationStatus,
-    RolloutPolicy, RustQueue, RustQueueCondition, RustQueueSpec, RustQueueStatus, WebSocketSpec,
-    WorkloadResources,
+    BrokerMaintenance, BrokerScheduling, BrokerToleration, ClientTlsPolicy, KodoCompatibility,
+    NetworkPolicySpec, OperationStatus, RolloutPolicy, RustQueue, RustQueueCondition,
+    RustQueueSpec, RustQueueStatus, WebSocketSpec, WorkloadResources,
 };
 pub use management_crd::{
     ManagedResourceAction, ManagedResourceOperation, ManagedResourcePhase, RustQueueChannel,

@@ -49,6 +49,7 @@ case "$MODE" in
       install -m 0755 "$ROOT/.docker-bin/$binary" "$STAGING/$PACKAGE/bin/$binary"
     done
     cp -R "$ROOT/console-ui/dist/." "$STAGING/$PACKAGE/console-ui/"
+    install -m 0644 "$ROOT/LICENSE" "$STAGING/$PACKAGE/LICENSE"
     install -m 0644 "$ROOT/README.md" "$STAGING/$PACKAGE/README.md"
     install -m 0644 \
       "$ROOT/rustqueue.example.toml" \

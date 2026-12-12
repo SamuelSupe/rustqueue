@@ -2,7 +2,7 @@
 	helm-lint helm-template k8s-acceptance k8s-console-management-acceptance k8s-multi-acceptance up down compat compat-go compat-python \
 	fuzz-smoke benchmark benchmark-qualify release-gate
 
-RUST_IMAGE := rust:1.88-bookworm
+RUST_IMAGE := rust:1.89-bookworm
 CARGO_CACHE := rustqueue-cargo-registry
 RUSTUP_CACHE := rustqueue-rustup
 UI_IMAGE := node:24-bookworm-slim
@@ -12,7 +12,7 @@ UI_DOCKER_ARGS ?=
 BUILD_VERSION ?=
 MAX_STORAGE_FEATURE_LEVEL ?=
 RUST_DOCKER_ARGS ?=
-RUN := docker run --rm $(RUST_DOCKER_ARGS) -e RUSTUP_TOOLCHAIN=1.88.0 -e CARGO_INCREMENTAL=0 \
+RUN := docker run --rm $(RUST_DOCKER_ARGS) -e RUSTUP_TOOLCHAIN=1.89.0 -e CARGO_INCREMENTAL=0 \
 	-e RUSTQUEUE_BUILD_VERSION=$(BUILD_VERSION) \
 	-e RUSTQUEUE_MAX_STORAGE_FEATURE_LEVEL=$(MAX_STORAGE_FEATURE_LEVEL) \
 	-e PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
@@ -93,11 +93,17 @@ helm-lint:
 		--set queue.kodoCompatibility.enabled=true \
 		--set queue.imagePullPolicy=Never \
 		--set queue.publishAckMode=nsq_relaxed
-	! rg -n 'x-kubernetes-preserve-unknown-fields:[[:space:]]*false' \
+	! grep -rnE 'x-kubernetes-preserve-unknown-fields:[[:space:]]*false' \
 		deploy/helm/rustqueue/crds
 
 helm-template:
 	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue --include-crds
+	# Simulate an upgrade with the pre-0.12 values retained by --reuse-values.
+	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue \
+		--set queue.clientTls=null,queue.networkPolicy=null,queue.authHttpAddresses=null \
+		--set queue.entryCacheBytes=null,queue.scrubBytesPerSecond=null,queue.nodeDeliveryInflightMessages=null \
+		--set queue.messageTimeoutMs=null,queue.maxDeliveryAttempts=null,queue.deadLetterSuffix=null,queue.maxConnections=null \
+		--set console.enabled=true,console.secureCookie=null
 	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue \
 		--set monitoring.serviceMonitor.enabled=true \
 		--set monitoring.prometheusRule.enabled=true

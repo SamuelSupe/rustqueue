@@ -1,9 +1,8 @@
 use crate::config::TlsConfig;
 use anyhow::{bail, Context};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use rustls::{RootCertStore, ServerConfig};
 use std::fs::File;
-use std::io::BufReader;
 use std::sync::Arc;
 use tokio_rustls::TlsAcceptor;
 use x509_parser::prelude::{FromDer, X509Certificate};
@@ -18,7 +17,9 @@ pub fn acceptor(config: Option<&TlsConfig>) -> anyhow::Result<Option<TlsAcceptor
 pub fn server_config(config: &TlsConfig) -> anyhow::Result<Arc<ServerConfig>> {
     let certificates = load_certificates(&config.certificate_file)?;
     let private_key = load_private_key(&config.private_key_file)?;
-    let builder = ServerConfig::builder();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
     let mut server = if config.require_client_certificate {
         let ca_path = config
             .client_ca_file
@@ -30,9 +31,10 @@ pub fn server_config(config: &TlsConfig) -> anyhow::Result<Arc<ServerConfig>> {
                 .add(certificate)
                 .context("add client CA certificate")?;
         }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .build()
-            .context("build client certificate verifier")?;
+        let verifier =
+            rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .context("build client certificate verifier")?;
         builder
             .with_client_cert_verifier(verifier)
             .with_single_cert(certificates, private_key)
@@ -66,10 +68,8 @@ pub fn peer_common_name(stream: &tokio_rustls::server::TlsStream<tokio::net::Tcp
 }
 
 fn load_certificates(path: &std::path::Path) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let mut reader = BufReader::new(
-        File::open(path).with_context(|| format!("open certificate {}", path.display()))?,
-    );
-    let certificates: Vec<_> = rustls_pemfile::certs(&mut reader)
+    let file = File::open(path).with_context(|| format!("open certificate {}", path.display()))?;
+    let certificates: Vec<_> = CertificateDer::pem_reader_iter(file)
         .collect::<Result<_, _>>()
         .with_context(|| format!("parse certificate {}", path.display()))?;
     if certificates.is_empty() {
@@ -82,10 +82,10 @@ fn load_certificates(path: &std::path::Path) -> anyhow::Result<Vec<CertificateDe
 }
 
 fn load_private_key(path: &std::path::Path) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let mut reader = BufReader::new(
-        File::open(path).with_context(|| format!("open private key {}", path.display()))?,
-    );
-    rustls_pemfile::private_key(&mut reader)
+    let file = File::open(path).with_context(|| format!("open private key {}", path.display()))?;
+    PrivateKeyDer::pem_reader_iter(file)
+        .next()
+        .transpose()
         .with_context(|| format!("parse private key {}", path.display()))?
         .with_context(|| format!("private key file {} contains no key", path.display()))
 }

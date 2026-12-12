@@ -17,12 +17,116 @@ import (
 	"github.com/nsqio/go-nsq"
 )
 
+// The single publisher records one outcome per sequence, in increasing order.
+// Below maxSequence, a sequence absent from both sets has already settled.
+// A slow Broker can hold back verifiedFloor without retaining later deliveries.
 type ledger struct {
 	sync.Mutex
-	acknowledged map[uint64]struct{}
-	consumed     map[uint64]uint64
-	unexpected   uint64
-	publishErrs  uint64
+	verifiedFloor       uint64
+	consumedUnique      uint64
+	acknowledgedTotal   uint64
+	duplicate           uint64
+	unconfirmedConsumed uint64
+	unexpected          uint64
+	publishErrs         uint64
+	peakPending         uint64
+	maxSequence         uint64
+	failedGraceWindow   uint64
+
+	missing       map[uint64]struct{}
+	early         map[uint64]uint64
+	failedPublish map[uint64]struct{}
+}
+
+func newLedger(failedGraceWindow uint64) *ledger {
+	return &ledger{
+		failedGraceWindow: failedGraceWindow,
+		missing:           make(map[uint64]struct{}),
+		early:             make(map[uint64]uint64),
+		failedPublish:     make(map[uint64]struct{}),
+	}
+}
+
+func (l *ledger) recordAck(seq uint64) {
+	l.Lock()
+	defer l.Unlock()
+	l.acknowledgedTotal++
+	if seen := l.early[seq]; seen > 0 {
+		l.consumedUnique++
+		l.duplicate += seen - 1
+		delete(l.early, seq)
+	} else {
+		l.missing[seq] = struct{}{}
+	}
+	l.advancePublishedLocked(seq)
+}
+
+func (l *ledger) recordPublishError(seq uint64) {
+	l.Lock()
+	defer l.Unlock()
+	l.publishErrs++
+	l.unconfirmedConsumed += l.early[seq]
+	delete(l.early, seq)
+	l.failedPublish[seq] = struct{}{}
+	l.advancePublishedLocked(seq)
+}
+
+func (l *ledger) recordConsume(seq uint64) {
+	l.Lock()
+	defer l.Unlock()
+	if seq == 0 {
+		l.unexpected++
+		return
+	}
+	if seq > l.maxSequence {
+		l.early[seq]++
+	} else if _, ok := l.missing[seq]; ok {
+		delete(l.missing, seq)
+		l.consumedUnique++
+	} else if _, ok := l.failedPublish[seq]; ok {
+		l.unconfirmedConsumed++
+	} else {
+		l.duplicate++
+	}
+	l.compactLocked()
+}
+
+func (l *ledger) recordUnexpected() {
+	l.Lock()
+	l.unexpected++
+	l.Unlock()
+}
+
+func (l *ledger) advancePublishedLocked(seq uint64) {
+	l.maxSequence = seq
+	// Expire ambiguous outcomes independently of any gaps on other Brokers.
+	if seq > l.failedGraceWindow {
+		delete(l.failedPublish, seq-l.failedGraceWindow)
+	}
+	l.compactLocked()
+}
+
+func (l *ledger) compactLocked() {
+	size := uint64(len(l.missing) + len(l.early) + len(l.failedPublish))
+	if size > l.peakPending {
+		l.peakPending = size
+	}
+	for l.verifiedFloor < l.maxSequence {
+		next := l.verifiedFloor + 1
+		if _, missing := l.missing[next]; missing {
+			return
+		}
+		if _, failed := l.failedPublish[next]; failed {
+			return
+		}
+		l.verifiedFloor = next
+	}
+}
+
+func (l *ledger) missingCount() uint64 {
+	l.Lock()
+	defer l.Unlock()
+	return uint64(len(l.missing))
 }
 
 type report struct {
@@ -34,7 +138,31 @@ type report struct {
 	UnconfirmedConsumed uint64 `json:"unconfirmed_consumed"`
 	PublishErrors       uint64 `json:"publish_errors"`
 	Unexpected          uint64 `json:"unexpected"`
+	VerifiedFloor       uint64 `json:"verified_floor"`
+	PeakPending         uint64 `json:"peak_pending"`
 	DurationSeconds     int64  `json:"duration_seconds"`
+}
+
+func buildReport(state *ledger, topic string, duration time.Duration) report {
+	state.Lock()
+	defer state.Unlock()
+	result := report{
+		Topic:               topic,
+		Acknowledged:        state.acknowledgedTotal,
+		ConsumedUnique:      state.consumedUnique,
+		Duplicate:           state.duplicate,
+		Missing:             uint64(len(state.missing)),
+		UnconfirmedConsumed: state.unconfirmedConsumed,
+		PublishErrors:       state.publishErrs,
+		Unexpected:          state.unexpected,
+		VerifiedFloor:       state.verifiedFloor,
+		PeakPending:         state.peakPending,
+		DurationSeconds:     int64(duration.Seconds()),
+	}
+	for _, count := range state.early {
+		result.UnconfirmedConsumed += count
+	}
+	return result
 }
 
 func main() {
@@ -43,6 +171,7 @@ func main() {
 	duration := flag.Duration("duration", 24*time.Hour, "publish duration")
 	grace := flag.Duration("grace", 2*time.Minute, "final drain timeout")
 	rate := flag.Int("rate", 1000, "target messages per second; zero means saturated")
+	failedWindow := flag.Uint64("failed-window", 100000, "sequences to hold failed publishes before compacting watermark")
 	readyFile := flag.String("ready-file", "", "create this file after the channel is active")
 	flag.Parse()
 	if *duration <= 0 || *grace <= 0 || *rate < 0 {
@@ -53,9 +182,9 @@ func main() {
 	topic := "soak_" + runID
 	channel := "ledger"
 	prefix := topic + ":"
-	state := &ledger{acknowledged: map[uint64]struct{}{}, consumed: map[uint64]uint64{}}
+	state := newLedger(*failedWindow)
 	config := nsq.NewConfig()
-	config.UserAgent = "rustqueue-soak/0.4"
+	config.UserAgent = "rustqueue-soak/1.0"
 	config.MsgTimeout = 30 * time.Second
 	config.MaxInFlight = 2500
 
@@ -65,19 +194,15 @@ func main() {
 	consumer.AddHandler(nsq.HandlerFunc(func(message *nsq.Message) error {
 		body := string(message.Body)
 		if !strings.HasPrefix(body, prefix) {
-			state.Lock()
-			state.unexpected++
-			state.Unlock()
+			state.recordUnexpected()
 			return nil
 		}
 		sequence, err := strconv.ParseUint(strings.TrimPrefix(body, prefix), 10, 64)
-		state.Lock()
 		if err != nil {
-			state.unexpected++
+			state.recordUnexpected()
 		} else {
-			state.consumed[sequence]++
+			state.recordConsume(sequence)
 		}
-		state.Unlock()
 		return nil
 	}))
 	check(consumer.ConnectToNSQLookupd(*lookup))
@@ -126,21 +251,16 @@ func main() {
 				break
 			}
 		}
-		state.Lock()
 		if published {
-			state.acknowledged[sequence] = struct{}{}
+			state.recordAck(sequence)
 		} else {
-			state.publishErrs++
+			state.recordPublishError(sequence)
 		}
-		state.Unlock()
 	}
 
 	drainDeadline := time.Now().Add(*grace)
 	for time.Now().Before(drainDeadline) {
-		state.Lock()
-		missing := missingLocked(state)
-		state.Unlock()
-		if missing == 0 {
+		if state.missingCount() == 0 {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -182,40 +302,6 @@ func waitConsumer(consumer *nsq.Consumer, lookup, topic, channel string) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	log.Fatal("consumer did not cross the channel creation barrier")
-}
-
-func missingLocked(state *ledger) uint64 {
-	var missing uint64
-	for sequence := range state.acknowledged {
-		if state.consumed[sequence] == 0 {
-			missing++
-		}
-	}
-	return missing
-}
-
-func buildReport(state *ledger, topic string, duration time.Duration) report {
-	state.Lock()
-	defer state.Unlock()
-	result := report{
-		Topic:           topic,
-		Acknowledged:    uint64(len(state.acknowledged)),
-		Missing:         missingLocked(state),
-		PublishErrors:   state.publishErrs,
-		Unexpected:      state.unexpected,
-		DurationSeconds: int64(duration.Seconds()),
-	}
-	for sequence, count := range state.consumed {
-		if _, acknowledged := state.acknowledged[sequence]; acknowledged {
-			result.ConsumedUnique++
-			if count > 1 {
-				result.Duplicate += count - 1
-			}
-		} else {
-			result.UnconfirmedConsumed += count
-		}
-	}
-	return result
 }
 
 func check(err error) {

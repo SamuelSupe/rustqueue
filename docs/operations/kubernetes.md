@@ -28,12 +28,26 @@ Ready, using `maxUnavailable: 0` and `maxSurge: 1`. Reserve capacity for one
 additional Proxy Pod during an update. This also preserves a publish endpoint
 when `proxyNodeSelector` selects only one node.
 
+Kubernetes can signal a terminating Pod before all clients see the routing
+change. Broker and Proxy containers run `/bin/sleep 5` in `preStop` within the
+45-second termination grace period. During this window an outgoing Proxy
+can still serve traffic, and a Broker drained by the Operator can respond
+to stale HTTP publishes with `503 E_DRAINING`. Custom runtime images should
+include `/bin/sleep`. The hook takes effect on newly created Pods. Forced
+termination and slow route propagation can still interrupt connections.
+
 ## Reading cluster state
 
 ```sh
 rustqueuectl --namespace rustqueue --name rustqueue status
 rustqueuectl --namespace rustqueue --name rustqueue brokers
+rustqueuectl --namespace rustqueue --name rustqueue doctor
 ```
+
+For incident response, PVC loss, storage isolation, and `v0.11.x -> v0.12.0`
+upgrade procedures, see the [Disaster recovery runbook](disaster-recovery.md).
+For Prometheus/Grafana dashboards, import
+[`deploy/monitoring/grafana-dashboard.json`](../../deploy/monitoring/grafana-dashboard.json).
 
 Important status fields:
 
@@ -50,6 +64,14 @@ An Operator restart never treats status alone as proof that a mutation
 finished. Every reconcile checks the current Pod, revision, readiness, drain
 state, PVC request/capacity and compatibility report before taking the next
 step.
+
+When rotating the admin token, Kubernetes can update the mounted Secret on
+different Brokers at different times. During that interval a drain request
+can return HTTP 401 and the Operator can report `ReconcileError`. It retries
+reconciliation. Verify that the queue returns to `Ready`, the observed
+generation matches the current generation, and every Broker is Ready at the
+new StatefulSet revision. If errors persist, check Secret propagation on each
+affected Broker.
 
 ## Topic delivery policy
 
@@ -75,6 +97,12 @@ Established:
 kubectl apply -f deploy/helm/rustqueue/crds
 kubectl wait --for=condition=Established crd/rustqueuetopics.rustqueue.io --timeout=60s
 ```
+
+`rustqueue-operator crd` prints just the `RustQueue` definition from the
+bundled chart. It serves both `v1` and `v1alpha1` and stores new writes as
+`v1`. Keep `v1alpha1` in the definition while it appears in
+`status.storedVersions`. Use the complete directory above to update the
+Topic and Channel definitions as well.
 
 ## WebSocket TTL live subscriptions
 
@@ -186,8 +214,8 @@ Canary approval is optional:
 
 ```sh
 helm upgrade rustqueue deploy/helm/rustqueue \
-  --namespace rustqueue \
-  --set queue.image=registry.example/rustqueue:0.11.2 \
+  --namespace rustqueue --reset-then-reuse-values \
+  --set queue.image=ghcr.io/samuelsupe/rustqueue:0.12.0 \
   --set queue.rollout.requireCanaryApproval=true
 
 rustqueuectl -n rustqueue rollout approve
@@ -219,12 +247,15 @@ PVC advances its minimum-reader fence, an old binary is intentionally blocked.
 rustqueuectl -n rustqueue storage 500Gi
 ```
 
-Only growth is accepted. The Operator checks the StorageClass, patches every
-existing claim, waits for reported capacity, and exposes `StorageReady=False`
-until completion. A smaller request, class mismatch or unsupported expansion
-enters `StorageBlocked` without mutating a claim. New claims created from the
-StatefulSet's immutable template are reconciled to the requested size on the
-next pass.
+The Operator checks all active Broker PVC requests before issuing growth
+patches. A target smaller than any active request, a class mismatch or
+unsupported expansion enters `StorageBlocked` without resizing any claim.
+Retained ordinals above the replica target are skipped. Each patch checks the
+observed PVC resource version. If an API call fails, earlier accepted patches
+remain in effect and the next reconciliation checks the claims again.
+`StorageReady=False` persists until reported capacities catch up. New claims
+created from the StatefulSet's immutable template are reconciled to the
+requested size on the next pass.
 
 Scale-down always drains the highest ordinal and retains its PVC. Retained
 claims appear in `status.orphanedPvcs`; RustQueue never deletes them
@@ -290,14 +321,44 @@ K8S_ACCEPTANCE=1 ./scripts/release-gate.sh
 The acceptance scripts apply the checked-in CRDs before installing the chart
 and use Helm's `--skip-crds` option. This keeps CRD field ownership with the
 explicit bootstrap step and avoids a conflicting second apply from Helm 4.
-Read-only health probes allow up to 60 seconds for Service routing to converge
-after Pod readiness; publishing and management requests are not retried by
-this probe policy.
-The multi-Broker rollout check starts a phase watch before canary approval and
-reads readiness and observed generation from the same API response. This
-captures short rolling phases without combining status from different updates.
+Single-Broker acceptance also submits the running Operator's `crd` output
+as a server-side dry run and checks both served versions.
+Read-only probes allow up to 60 seconds for Service routing to converge
+after Pod readiness. Each new client Pod also runs a health probe in its own
+network namespace with a 30-second retry budget. Neither probe retries
+publishing or management requests. The default Go lookup test allows 300
+seconds for Pod startup and both client waits. The client still has 90 seconds
+to connect and 95 seconds to receive from the new owner, with its default
+60-second polling interval and jitter.
 
-The second command is destructive only inside the dedicated OrbStack test
-namespaces. It validates real A/B binaries, canary pause, Lease failover,
-online PVC expansion, rollback fencing and a Go-client `missing=0` ledger. It
-does not claim multi-physical-node or 500-Broker scale evidence.
+In the single-Broker lookup check the readiness probe and the Go consumer
+can reach different Discovery replicas. The consumer gets the same 90-second
+connection window. The separate 15-second Channel visibility check starts
+only after it connects.
+
+The multi-Broker rollout check allows 180 seconds for preflight, shutdown
+and startup of the canary. It starts a phase watch before approval and
+requires a Ready observation for that exact approval generation. The Go
+client publishes for 300 seconds by default. The test counts from before
+client Pod creation and fails if it cannot confirm coverage through the
+last Broker replacement. Increase `LEDGER_SECONDS` for slower test clusters.
+The HTTP request timeout and publish retry window remain 3 and 5 seconds.
+
+The second command recreates dedicated test namespaces on OrbStack and
+applies cluster-wide CRDs. It can temporarily label the real node
+`rustqueue.io/eligible=true`, create two capacity-only Node objects and
+create an expandable test StorageClass. Use a disposable test cluster.
+
+Three real Broker Pods run on one physical node with separate RWO PVCs.
+The test checks different A/B binaries, canary pause, Lease failover, PVC
+expansion requests, rollback fencing and a Go-client `missing=0` ledger.
+It first raises one claim above an intermediate target, verifies that
+`StorageBlocked` leaves all three requests unchanged, then checks that the
+Operator requests 2 GiB on each claim.
+The ledger also requires zero failed publishes. It reads the small HTTP
+replies to reuse connections, logs failed attempts with elapsed time, and
+reports duplicates separately because a retry can follow a lost response.
+OrbStack's local-path provisioner has no CSI resizer. On that provisioner
+the test simulates the capacity acknowledgement only after all three PVCs
+request the new size and the Operator reports `StorageResizing`. This leaves
+physical volume resizing, multi-node behavior and 500-Broker scale untested.

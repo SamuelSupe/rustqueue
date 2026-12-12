@@ -1,7 +1,7 @@
 # RustQueue format v7 share-nothing architecture
 
 Status: accepted implementation contract
-Target release: 0.11.2
+Target release: 0.12.0
 Data format: v7, clean directories only
 
 ## 1. Goal
@@ -299,13 +299,17 @@ versions do not need `PreferSameNode` support.
   placement adapts to Broker fleet changes; the boundary remains an ambiguous
   failure and therefore may produce an at-least-once duplicate on retry.
 - HTTP is a bounded reverse proxy. Node-level connection and in-flight body
-  budgets reject excess load instead of allowing proxy memory to grow without
-  limit. It may retry only before receiving a backend response; an ambiguous
-  retry is allowed to duplicate a message.
+  budgets reject excess load. Only GET, HEAD and OPTIONS can try a second
+  backend. The Proxy never replays a publish. If the backend may have committed
+  the message and its response is lost, the Proxy returns `502 E_AMBIGUOUS`.
+  A client retry can duplicate the message.
 - The proxy obtains publish-ready broker addresses from discovery and never
   reads topic ownership.
 - If no broker is available it returns a retryable error instead of buffering
   messages locally.
+- During an Operator rollout, a five-second `preStop` window lets outgoing
+  Proxies serve remaining connections and drained Brokers reject stale
+  publishes while routing updates propagate.
 
 ### 3.4 Operator
 

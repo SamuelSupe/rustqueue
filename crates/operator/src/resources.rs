@@ -96,6 +96,9 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
     let revision = hex::encode(&revision_digest[..16]);
     let node_selector = pod_node_selector(&cluster.spec.eligible_node_selector)?;
     let broker_resources = workload_resources(&cluster.spec.broker_resources);
+    // Endpoint removal and SIGTERM race. Let the Proxy serve stale Service
+    // routes and a drained Broker return E_DRAINING while routes converge.
+    let routing_grace = json!({"preStop": {"exec": {"command": ["/bin/sleep", "5"]}}});
     let tolerations: Vec<_> = cluster
         .spec
         .broker_scheduling
@@ -191,8 +194,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                         "command": ["rustqueued"], "args": ["--config", "/etc/rustqueue/rustqueue.toml"],
                         "ports": [
                             {"name": "tcp", "containerPort": 4150},
-                            {"name": "http", "containerPort": 4151},
-                            {"name": "kodo-http", "containerPort": 4152}
+                            {"name": "http", "containerPort": 4151}
                         ],
                         "env": [
                             {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
@@ -202,6 +204,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                             {"name": "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES", "value": cluster.spec.message_index_cache_bytes.to_string()}
                         ],
                         "volumeMounts": broker_mounts,
+                        "lifecycle": routing_grace,
                         "securityContext": hardened_container_security_context(),
                         "readinessProbe": http_readiness_probe("http", Some(2)),
                         "livenessProbe": http_liveness_probe("http"),
@@ -358,6 +361,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                         "name": "proxy", "image": input.image,
                         "imagePullPolicy": cluster.spec.image_pull_policy,
                         "command": ["rustqueue-proxy"],
+                        "lifecycle": routing_grace,
                         "ports": [{"name": "tcp", "containerPort": 4150}, {"name": "http", "containerPort": 4151}],
                         "env": [
                             {"name": "RUSTQUEUE_DISCOVERY_URLS", "value": format!("http://{discovery_name}:4161")},
@@ -419,6 +423,34 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 "ports": [{"protocol": "TCP", "port": 4151}]
             }),
         ]
+    } else if cluster.spec.network_policy.restrict_ingress {
+        let mut peers = internal_control_peers(&name);
+        if let Some(peer) = configured_client_peer(&cluster.spec.network_policy) {
+            peers.push(peer);
+        }
+        let mut rules = vec![json!({
+            "from": peers,
+            "ports": [
+                {"protocol": "TCP", "port": 4150},
+                {"protocol": "TCP", "port": 4151}
+            ]
+        })];
+        if !cluster
+            .spec
+            .network_policy
+            .metrics_namespace_selector
+            .is_empty()
+        {
+            rules.push(json!({
+                "from": [{
+                    "namespaceSelector": {
+                        "matchLabels": cluster.spec.network_policy.metrics_namespace_selector
+                    }
+                }],
+                "ports": [{"protocol": "TCP", "port": 4151}]
+            }));
+        }
+        rules
     } else {
         vec![json!({
             "from": [{"namespaceSelector": {}}],
@@ -437,6 +469,36 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             "ingress": broker_ingress
         }
     }))?;
+    let runtime_ingress = if !cluster.spec.kodo_compatibility.enabled
+        && cluster.spec.network_policy.restrict_ingress
+    {
+        let mut peers = internal_control_peers(&name);
+        if let Some(peer) = configured_client_peer(&cluster.spec.network_policy) {
+            peers.push(peer);
+        }
+        let mut rules = vec![json!({"from": peers})];
+        if !cluster
+            .spec
+            .network_policy
+            .metrics_namespace_selector
+            .is_empty()
+        {
+            rules.push(json!({
+                "from": [{
+                    "namespaceSelector": {
+                        "matchLabels": cluster.spec.network_policy.metrics_namespace_selector
+                    }
+                }],
+                "ports": [
+                    {"protocol": "TCP", "port": 4151},
+                    {"protocol": "TCP", "port": 4161}
+                ]
+            }));
+        }
+        rules
+    } else {
+        vec![json!({"from": [{"namespaceSelector": {}}]})]
+    };
     let network_policy = typed(json!({
         "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
         "metadata": metadata(&format!("{name}-internal"), "runtime"),
@@ -450,7 +512,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 }]
             },
             "policyTypes": ["Ingress"],
-            "ingress": [{"from": [{"namespaceSelector": {}}]}]
+            "ingress": runtime_ingress
         }
     }))?;
     Ok(ResourceSet {
@@ -524,10 +586,26 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
     } else {
         String::new()
     };
+    let auth_http_addresses = if cluster.spec.auth_http_addresses.is_empty() {
+        String::new()
+    } else {
+        let rendered = cluster
+            .spec
+            .auth_http_addresses
+            .iter()
+            .map(|address| serde_json::to_string(address).expect("auth address is serializable"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("auth_http_addresses = [{rendered}]\n")
+    };
+    let dead_letter_suffix = serde_json::to_string(&cluster.spec.dead_letter_suffix)
+        .expect("dead_letter_suffix is serializable");
     let mut output = format!(
-        "{websocket}[storage]\ndata_path = \"/data\"\nfeature_level = {}\nio_uring_enabled = {}\nmax_segment_bytes = {max_segment_bytes}\nmin_free_bytes = {}\ndisk_high_watermark_percent = {}\ndisk_low_watermark_percent = {}\nprotective_eviction_enabled = {}\ndisk_pressure_grace_seconds = {}\nmaintenance_startup_delay_seconds = {}\n\n[queue]\nbootstrap_retention_seconds = {}\nmax_message_bytes = {}\nmax_topics = {}\nmax_publish_workers = {}\npublish_worker_idle_seconds = {}\npublish_ack_mode = \"{}\"\nrelaxed_sync_messages = {}\nrelaxed_sync_bytes = {}\nrelaxed_sync_interval_ms = {}\n\n[limits]\nmax_body_bytes = {max_body_bytes}\nnode_publish_inflight_bytes = {node_publish_inflight_bytes}\nconnection_publish_inflight_bytes = {connection_publish_inflight_bytes}\nnode_delivery_inflight_bytes = {}\nconnection_delivery_inflight_bytes = {}\ndisconnect_on_retriable_publish_error = false\n\n[metrics]\ndetailed_queue_metrics = {}\nmax_detailed_series = {}\n\n[security]\nadmin_token_file = \"/run/secrets/rustqueue/admin-token\"\n{publish_token}registry_token_file = \"/run/secrets/rustqueue/registry-token\"\nconsole_token_file = \"/run/secrets/rustqueue/console-token\"\nconsole_management_enabled = {}\nkodo_cleanup_enabled = false\n# secret: {secret_name}\n",
+        "{websocket}[storage]\ndata_path = \"/data\"\nfeature_level = {}\nio_uring_enabled = {}\nmax_segment_bytes = {max_segment_bytes}\nentry_cache_bytes = {}\nscrub_bytes_per_second = {}\nmin_free_bytes = {}\ndisk_high_watermark_percent = {}\ndisk_low_watermark_percent = {}\nprotective_eviction_enabled = {}\ndisk_pressure_grace_seconds = {}\nmaintenance_startup_delay_seconds = {}\n\n[queue]\nbootstrap_retention_seconds = {}\nmax_message_bytes = {}\nmessage_timeout_ms = {}\nmax_delivery_attempts = {}\ndead_letter_suffix = {dead_letter_suffix}\nmax_topics = {}\nmax_publish_workers = {}\npublish_worker_idle_seconds = {}\npublish_ack_mode = \"{}\"\nrelaxed_sync_messages = {}\nrelaxed_sync_bytes = {}\nrelaxed_sync_interval_ms = {}\n\n[limits]\nmax_body_bytes = {max_body_bytes}\nmax_connections = {}\nnode_publish_inflight_bytes = {node_publish_inflight_bytes}\nconnection_publish_inflight_bytes = {connection_publish_inflight_bytes}\nnode_delivery_inflight_bytes = {}\nnode_delivery_inflight_messages = {}\nconnection_delivery_inflight_bytes = {}\ndisconnect_on_retriable_publish_error = false\n\n[metrics]\ndetailed_queue_metrics = {}\nmax_detailed_series = {}\n\n[security]\n{auth_http_addresses}admin_token_file = \"/run/secrets/rustqueue/admin-token\"\n{publish_token}registry_token_file = \"/run/secrets/rustqueue/registry-token\"\nconsole_token_file = \"/run/secrets/rustqueue/console-token\"\nconsole_management_enabled = {}\nkodo_cleanup_enabled = false\n# secret: {secret_name}\n",
         cluster.spec.storage_feature_level,
         cluster.spec.io_uring_enabled,
+        cluster.spec.entry_cache_bytes,
+        cluster.spec.scrub_bytes_per_second,
         cluster.spec.min_free_bytes,
         cluster.spec.disk_high_watermark_percent,
         cluster.spec.disk_low_watermark_percent,
@@ -536,6 +614,8 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
         cluster.spec.maintenance_startup_delay_seconds,
         cluster.spec.bootstrap_retention_seconds,
         cluster.spec.max_message_bytes,
+        cluster.spec.message_timeout_ms,
+        cluster.spec.max_delivery_attempts,
         cluster.spec.max_topics,
         cluster.spec.max_publish_workers,
         cluster.spec.publish_worker_idle_seconds,
@@ -543,16 +623,52 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
         cluster.spec.relaxed_sync_messages,
         cluster.spec.relaxed_sync_bytes,
         cluster.spec.relaxed_sync_interval_ms,
+        cluster.spec.max_connections,
         cluster.spec.node_delivery_inflight_bytes,
+        cluster.spec.node_delivery_inflight_messages,
         cluster.spec.connection_delivery_inflight_bytes,
         cluster.spec.detailed_queue_metrics,
         cluster.spec.max_detailed_metric_series,
         cluster.spec.console_management_enabled,
     );
     if cluster.spec.client_tls_secret_name.is_some() {
-        output.push_str("\n[security.tls]\ncertificate_file = \"/run/tls/rustqueue/tls.crt\"\nprivate_key_file = \"/run/tls/rustqueue/tls.key\"\nclient_ca_file = \"/run/tls/rustqueue/ca.crt\"\nrequire_client_certificate = false\nrequired = false\n");
+        output.push_str(&format!(
+            "\n[security.tls]\ncertificate_file = \"/run/tls/rustqueue/tls.crt\"\nprivate_key_file = \"/run/tls/rustqueue/tls.key\"\nclient_ca_file = \"/run/tls/rustqueue/ca.crt\"\nrequire_client_certificate = {}\nrequired = {}\n",
+            cluster.spec.client_tls.require_client_certificate,
+            cluster.spec.client_tls.required,
+        ));
     }
     output
+}
+
+fn internal_control_peers(instance_name: &str) -> Vec<Value> {
+    vec![
+        json!({"podSelector": {"matchLabels": {"app.kubernetes.io/instance": instance_name}}}),
+        json!({"podSelector": {"matchLabels": {
+            "app.kubernetes.io/name": "rustqueue",
+            "app.kubernetes.io/component": "operator"
+        }}}),
+    ]
+}
+
+fn configured_client_peer(policy: &crate::crd::NetworkPolicySpec) -> Option<Value> {
+    if policy.allowed_pod_selector.is_empty() && policy.allowed_namespace_selector.is_empty() {
+        return None;
+    }
+    let mut peer = serde_json::Map::new();
+    if !policy.allowed_pod_selector.is_empty() {
+        peer.insert(
+            "podSelector".into(),
+            json!({"matchLabels": policy.allowed_pod_selector}),
+        );
+    }
+    if !policy.allowed_namespace_selector.is_empty() {
+        peer.insert(
+            "namespaceSelector".into(),
+            json!({"matchLabels": policy.allowed_namespace_selector}),
+        );
+    }
+    Some(Value::Object(peer))
 }
 
 fn hardened_pod_security_context(seccomp: Value, fs_group: Option<u32>) -> Value {
@@ -738,11 +854,8 @@ mod tests {
             json!([{"namespaceSelector": {}}])
         );
         let spec = resources.brokers.spec.unwrap();
-        let seccomp = spec
-            .template
-            .spec
-            .as_ref()
-            .unwrap()
+        let broker_pod = spec.template.spec.as_ref().unwrap();
+        let seccomp = broker_pod
             .security_context
             .as_ref()
             .unwrap()
@@ -796,20 +909,10 @@ mod tests {
             "direct"
         );
         assert_eq!(
-            spec.template
-                .spec
-                .as_ref()
-                .unwrap()
-                .security_context
-                .as_ref()
-                .unwrap()
-                .fs_group,
+            broker_pod.security_context.as_ref().unwrap().fs_group,
             Some(65532)
         );
-        assert!(spec
-            .template
-            .spec
-            .unwrap()
+        assert!(broker_pod
             .containers
             .first()
             .and_then(|container| container.env.as_ref())
@@ -818,15 +921,9 @@ mod tests {
                     && variable.value.as_deref() == Some("67108864")
             })));
         assert_eq!(resources.discovery.spec.unwrap().replicas, Some(2));
-        assert!(resources
-            .proxy
-            .spec
-            .as_ref()
-            .unwrap()
-            .template
-            .spec
-            .as_ref()
-            .unwrap()
+        let proxy = resources.proxy.spec.as_ref().unwrap();
+        let proxy_pod = proxy.template.spec.as_ref().unwrap();
+        assert!(proxy_pod
             .containers
             .first()
             .and_then(|container| container.env.as_ref())
@@ -847,19 +944,15 @@ mod tests {
                 ["path"],
             "/ping"
         );
-        assert_eq!(
-            resources
-                .proxy
-                .spec
-                .as_ref()
-                .unwrap()
-                .template
-                .spec
-                .as_ref()
-                .unwrap()
-                .termination_grace_period_seconds,
-            Some(45)
-        );
+        for pod in [broker_pod, proxy_pod] {
+            let container = serde_json::to_value(&pod.containers[0]).unwrap();
+            assert_eq!(
+                container["lifecycle"]["preStop"]["exec"]["command"],
+                json!(["/bin/sleep", "5"])
+            );
+            // The hook must leave time for the 30-second application drain.
+            assert_eq!(pod.termination_grace_period_seconds, Some(45));
+        }
     }
 
     #[test]
@@ -1477,5 +1570,137 @@ mod tests {
         cluster.spec.broker_seccomp_profile_path = Some("rustqueue/io-uring.json".into());
         assert_ne!(io_changed, render(&cluster, "queue-auth"));
         assert_eq!(original.len(), 32);
+    }
+
+    #[test]
+    fn renders_mtls_auth_tuning_and_restricted_network_policies() {
+        let mut cluster = cluster();
+        cluster.spec.client_tls_secret_name = Some("broker-tls".into());
+        cluster.spec.client_tls.required = true;
+        cluster.spec.client_tls.require_client_certificate = true;
+        cluster.spec.auth_http_addresses = vec!["https://auth.internal:4181".into()];
+        cluster.spec.entry_cache_bytes = 128 * 1024 * 1024;
+        cluster.spec.scrub_bytes_per_second = 32 * 1024 * 1024;
+        cluster.spec.node_delivery_inflight_messages = 131_072;
+        cluster.spec.message_timeout_ms = 90_000;
+        cluster.spec.max_delivery_attempts = 8;
+        cluster.spec.dead_letter_suffix = ".DEAD".into();
+        cluster.spec.max_connections = 4096;
+        cluster.spec.network_policy.restrict_ingress = true;
+        cluster
+            .spec
+            .network_policy
+            .allowed_pod_selector
+            .insert("app".into(), "payments".into());
+        cluster
+            .spec
+            .network_policy
+            .allowed_namespace_selector
+            .insert("env".into(), "prod".into());
+        cluster
+            .spec
+            .network_policy
+            .metrics_namespace_selector
+            .insert("kubernetes.io/metadata.name".into(), "monitoring".into());
+
+        let resources = build(BuildInput {
+            cluster: &cluster,
+            replicas: 3,
+            kodo_gateway_replicas: 0,
+            advertise_kodo_gateways: false,
+            discovery_service_kodo: Some(false),
+            activate_kodo_cleanup: false,
+            retain_existing_kodo_resources: false,
+            image: "rustqueue:test",
+            claim_template_size: "100Gi",
+            secret_name: "queue-auth",
+            mounted_secret_revision: "1",
+        })
+        .unwrap();
+
+        let config = resources
+            .config
+            .data
+            .as_ref()
+            .and_then(|data| data.get("rustqueue.toml"))
+            .unwrap();
+        let parsed: toml::Value = toml::from_str(config).unwrap();
+        assert_eq!(parsed["security"]["tls"]["required"].as_bool(), Some(true));
+        assert_eq!(
+            parsed["security"]["tls"]["require_client_certificate"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed["security"]["auth_http_addresses"][0].as_str(),
+            Some("https://auth.internal:4181")
+        );
+        assert_eq!(
+            parsed["storage"]["entry_cache_bytes"].as_integer(),
+            Some(128 * 1024 * 1024)
+        );
+        assert_eq!(
+            parsed["storage"]["scrub_bytes_per_second"].as_integer(),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(
+            parsed["queue"]["message_timeout_ms"].as_integer(),
+            Some(90_000)
+        );
+        assert_eq!(
+            parsed["queue"]["max_delivery_attempts"].as_integer(),
+            Some(8)
+        );
+        assert_eq!(
+            parsed["queue"]["dead_letter_suffix"].as_str(),
+            Some(".DEAD")
+        );
+        assert_eq!(
+            parsed["limits"]["node_delivery_inflight_messages"].as_integer(),
+            Some(131_072)
+        );
+        assert_eq!(parsed["limits"]["max_connections"].as_integer(), Some(4096));
+
+        let broker_ports = resources
+            .brokers
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap()
+            .containers[0]
+            .ports
+            .clone()
+            .unwrap();
+        assert_eq!(broker_ports.len(), 2);
+
+        let broker_policy = serde_json::to_value(&resources.broker_network_policy).unwrap();
+        assert_eq!(
+            broker_policy["spec"]["ingress"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            broker_policy["spec"]["ingress"][0]["from"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            broker_policy["spec"]["ingress"][0]["from"][2],
+            json!({
+                "podSelector": {"matchLabels": {"app": "payments"}},
+                "namespaceSelector": {"matchLabels": {"env": "prod"}}
+            })
+        );
+        assert_eq!(
+            broker_policy["spec"]["ingress"][1]["ports"],
+            json!([{"protocol": "TCP", "port": 4151}])
+        );
+
+        let runtime_policy = serde_json::to_value(&resources.network_policy).unwrap();
+        assert_eq!(
+            runtime_policy["spec"]["ingress"].as_array().unwrap().len(),
+            2
+        );
     }
 }

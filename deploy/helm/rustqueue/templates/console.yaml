@@ -122,6 +122,8 @@ spec:
               value: {{ .Values.console.management.unlockSeconds | quote }}
             - name: RUSTQUEUE_CONSOLE_TOMBSTONE_SECONDS
               value: {{ .Values.console.management.tombstoneSeconds | quote }}
+            - name: RUSTQUEUE_CONSOLE_SECURE_COOKIE
+              value: {{ .Values.console.secureCookie | default false | quote }}
           volumeMounts:
             - name: auth
               mountPath: /run/secrets/rustqueue

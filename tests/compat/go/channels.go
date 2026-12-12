@@ -190,10 +190,15 @@ func testLookupEndpoint(address, managementAddress, lookupAddress string, factor
 	if err := consumer.ConnectToNSQLookupd(lookupAddress); err != nil {
 		return err
 	}
+	defer stopConsumer(consumer)
+	// The consumer can hit a different Discovery replica than the readiness
+	// probe. Allow its first jittered poll before timing Channel propagation.
+	if err := waitForConnections(consumer, 1, 90*time.Second); err != nil {
+		return err
+	}
 	if err := waitForChannel(lookupAddress, topic, "workers", true); err != nil {
 		return err
 	}
-	defer stopConsumer(consumer)
 	producer, err := quietProducer(address, factory())
 	if err != nil {
 		return err

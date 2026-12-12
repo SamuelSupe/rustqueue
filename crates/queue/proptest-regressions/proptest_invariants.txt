@@ -1,0 +1,4 @@
+# Replaying REQ for the second of two in-flight deliveries invalidates its old token.
+cc 16ca5f3435afcad73e5e0ef66380ffe83b91dab640ff6925c92ba09b3b677c59
+# A requeue for a missing position is pruned when the Topic restores its gaps.
+cc 39b6d6c23ac1900bfe4292772f216019a6ae1efec61b9f0f8770fd45a126a64b

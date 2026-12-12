@@ -18,6 +18,7 @@ pub struct Config {
     pub management_enabled: bool,
     pub management_unlock: Duration,
     pub tombstone_ttl: Duration,
+    pub secure_cookie: bool,
 }
 
 impl Config {
@@ -63,6 +64,7 @@ impl Config {
             management_enabled: parse("RUSTQUEUE_CONSOLE_MANAGEMENT_ENABLED", false)?,
             management_unlock: Duration::from_secs(management_unlock_seconds),
             tombstone_ttl: Duration::from_secs(tombstone_seconds),
+            secure_cookie: parse("RUSTQUEUE_CONSOLE_SECURE_COOKIE", false)?,
         })
     }
 }

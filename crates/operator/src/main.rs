@@ -1,6 +1,4 @@
 use axum::{response::IntoResponse, routing::get, Router};
-use kube::CustomResourceExt;
-use rustqueue_operator::RustQueue;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -16,7 +14,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
     match std::env::args().nth(1).as_deref() {
         Some("crd") => {
-            print!("{}", serde_yaml::to_string(&RustQueue::crd())?);
+            // The derived Rust type only knows v1. Upgraded clusters can
+            // still have v1alpha1 in status.storedVersions.
+            print!(
+                "{}",
+                include_str!("../../../deploy/helm/rustqueue/crds/rustqueue.io_rustqueues.yaml")
+            );
             Ok(())
         }
         Some(command) if command != "run" => anyhow::bail!("unknown command {command}"),

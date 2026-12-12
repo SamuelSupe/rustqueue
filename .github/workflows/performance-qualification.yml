@@ -10,7 +10,7 @@ on:
       baseline_ref:
         description: Published baseline version tag
         required: true
-        default: v0.10.0
+        default: v0.11.2
 
 permissions:
   contents: read
@@ -46,7 +46,7 @@ jobs:
         run: BASELINE_REF="$CANDIDATE_REF" ./scripts/benchmark-qualify.sh
       - name: Compare published baseline and candidate
         env:
-          BASELINE_REF: ${{ inputs.baseline_ref || 'v0.10.0' }}
+          BASELINE_REF: ${{ inputs.baseline_ref || 'v0.11.2' }}
           PAIRS: 10
           EVIDENCE_OUTPUT: ${{ github.workspace }}/benchmarks/results/ab-qualification.json
         run: ./scripts/benchmark-qualify.sh

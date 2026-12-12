@@ -87,7 +87,12 @@ starts locked in the browser. An operator must type the exact
 `namespace/queue` value to unlock it for 30 minutes; refreshes do not extend the
 session. Every mutation also requires same-origin JSON, an HttpOnly session
 cookie, a CSRF token and a one-time 60-second action token bound to the resource
-UID, resource version, action and current owners.
+UID, resource version, action and current owners. When Console is served behind
+an HTTPS Ingress, Gateway, or VPN proxy, enable `--set console.secureCookie=true`
+(`RUSTQUEUE_CONSOLE_SECURE_COOKIE=true`) so the management cookie carries the
+`Secure` attribute. Console also emits `Content-Security-Policy`,
+`X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and
+`Referrer-Policy: no-referrer` headers on all responses.
 
 Durable Topics and Channels support create, pause, unpause, empty and delete.
 Topic creation also selects `RELIABLE` (the default) or `TTL_DISCARD` with a

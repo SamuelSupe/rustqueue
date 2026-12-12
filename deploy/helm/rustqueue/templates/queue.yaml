@@ -8,7 +8,7 @@
 {{- if and .Values.queue.kodoCompatibility.enabled (ne .Values.queue.publishAckMode "durable") }}
 {{- fail "queue.kodoCompatibility.enabled requires queue.publishAckMode=durable" }}
 {{- end }}
-apiVersion: rustqueue.io/v1alpha1
+apiVersion: rustqueue.io/v1
 kind: RustQueue
 metadata:
   name: {{ .Values.queue.name }}
@@ -102,5 +102,17 @@ spec:
   {{- end }}
   {{- if .Values.queue.clientTlsSecretName }}
   clientTlsSecretName: {{ .Values.queue.clientTlsSecretName | quote }}
+  {{- end }}
+  {{- /* --reuse-values may supply only the 0.11 chart defaults. Leave missing fields to the v1 CRD. */}}
+  {{- range $key := list "entryCacheBytes" "scrubBytesPerSecond" "nodeDeliveryInflightMessages" "messageTimeoutMs" "maxDeliveryAttempts" "maxConnections" }}
+    {{- if hasKey $.Values.queue $key }}
+  {{ $key }}: {{ index $.Values.queue $key | int64 }}
+    {{- end }}
+  {{- end }}
+  {{- if hasKey .Values.queue "deadLetterSuffix" }}
+  deadLetterSuffix: {{ .Values.queue.deadLetterSuffix | quote }}
+  {{- end }}
+  {{- with pick .Values.queue "clientTls" "authHttpAddresses" "networkPolicy" }}
+    {{- toYaml . | nindent 2 }}
   {{- end }}
 {{- end }}
