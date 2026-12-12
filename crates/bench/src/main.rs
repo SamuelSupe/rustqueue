@@ -8,6 +8,7 @@ use producer::run_workers;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Mutex;
 
 #[derive(Parser, Debug)]
@@ -103,6 +104,20 @@ struct PhaseRun {
     delivery: DeliverySnapshot,
     delivery_complete: bool,
     histogram: Arc<Mutex<Histogram<u64>>>,
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_size: usize,
+) -> anyhow::Result<(i32, Vec<u8>)> {
+    let size = reader.read_u32().await? as usize;
+    if !(4..=max_size).contains(&size) {
+        anyhow::bail!("server returned invalid frame size {size}");
+    }
+    let frame_type = reader.read_i32().await?;
+    let mut response = vec![0; size - 4];
+    reader.read_exact(&mut response).await?;
+    Ok((frame_type, response))
 }
 
 async fn run_phase(
@@ -389,6 +404,15 @@ fn isolated_topic(base: &str, label: &str) -> String {
     let suffix = format!("-{label}-{}", benchmark_name("topic"));
     let keep = 64usize.saturating_sub(suffix.len());
     format!("{}{}", &base[..base.len().min(keep)], suffix)
+}
+
+#[cfg(test)]
+fn test_frame(frame_type: i32, body: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(body.len() + 8);
+    frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    frame.extend_from_slice(&frame_type.to_be_bytes());
+    frame.extend_from_slice(body);
+    frame
 }
 
 #[cfg(test)]

@@ -40,6 +40,8 @@ notes live under [`docs/releases/`](docs/releases/).
   reads PEM files with Rustls' built-in parser.
 
 ### Fixed
+- Fixed-rate `rustqueue-bench` publishers answer heartbeats while waiting for
+  a batch and stop waiting at the end of the measurement or warmup window.
 - `rustqueue-operator crd` emits the chart's dual-version RustQueue CRD,
   preserving upgrades from clusters with `v1alpha1` in `status.storedVersions`.
 - The Operator validates all active Broker PVC requests before resizing any

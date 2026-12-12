@@ -1,15 +1,17 @@
+use super::read_frame;
 use anyhow::Context;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinSet;
 
 const RDY_COUNT: u64 = 2_500;
 const RDY_REFILL_AT: u64 = RDY_COUNT / 4;
+const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
@@ -260,7 +262,7 @@ async fn consume_worker(
     let mut remaining_rdy = RDY_COUNT;
     loop {
         let (stopping, frame) = {
-            let frame = read_frame(&mut reader);
+            let frame = read_frame(&mut reader, MAX_FRAME_SIZE);
             tokio::pin!(frame);
             tokio::select! {
                 changed = stop.changed() => {
@@ -323,7 +325,7 @@ where
     loop {
         let frame = match pending.take() {
             Some(frame) => Ok(frame),
-            None => read_frame(reader).await,
+            None => read_frame(reader, MAX_FRAME_SIZE).await,
         };
         let (frame_type, response) = match frame {
             Ok(frame) => frame,
@@ -365,7 +367,7 @@ where
     W: AsyncWrite + Unpin,
 {
     loop {
-        let (frame_type, response) = read_frame(reader).await?;
+        let (frame_type, response) = read_frame(reader, MAX_FRAME_SIZE).await?;
         if frame_type == 0 && response == b"_heartbeat_" {
             writer.write_all(b"NOP\n").await?;
         } else if frame_type == 0 && response == b"OK" {
@@ -376,24 +378,11 @@ where
     }
 }
 
-async fn read_frame<R>(reader: &mut R) -> anyhow::Result<(i32, Vec<u8>)>
-where
-    R: AsyncRead + Unpin,
-{
-    let size = reader.read_u32().await? as usize;
-    if !(4..=16 * 1024 * 1024).contains(&size) {
-        anyhow::bail!("server returned invalid frame size {size}");
-    }
-    let frame_type = reader.read_i32().await?;
-    let mut response = vec![0; size - 4];
-    reader.read_exact(&mut response).await?;
-    Ok((frame_type, response))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use crate::test_frame;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
 
@@ -531,14 +520,6 @@ mod tests {
             .unwrap()
             .unwrap();
         server.await.unwrap();
-    }
-
-    fn test_frame(frame_type: i32, body: &[u8]) -> Vec<u8> {
-        let mut frame = Vec::with_capacity(body.len() + 8);
-        frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-        frame.extend_from_slice(&frame_type.to_be_bytes());
-        frame.extend_from_slice(body);
-        frame
     }
 
     fn test_message_frame(id: u64, body: &[u8]) -> Vec<u8> {

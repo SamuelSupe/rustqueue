@@ -77,6 +77,14 @@ complete unique delivery, duplicates, drain state, and RSS alongside throughput.
 The benchmark aborts when a consumer run has missing deliveries, unexpected
 duplicates, or an incomplete drain.
 
+With `rustqueue-bench --rate`, the total rate is divided among producers.
+Each producer waits for the scheduled batch and answers NSQ heartbeats
+during that wait. For example, `--producers 1 --rate 1 --batch-size 4`
+schedules the first batch after four seconds. A timed phase stops scheduling
+at its deadline. It still waits for an outstanding publish acknowledgement
+and drains consumers separately. If no batch fits in the measurement
+window, the benchmark returns an error instead of reporting zero throughput.
+
 Set `RUN_RELAXED=1` to add two separately named RustQueue profiles:
 
 - `rustqueue-write-ack`: ACK after append, consume after background fsync.

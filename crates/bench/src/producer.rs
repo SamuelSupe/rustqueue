@@ -1,9 +1,9 @@
-use super::Args;
+use super::{read_frame, Args};
 use anyhow::Context;
 use hdrhistogram::Histogram;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
@@ -76,7 +76,12 @@ async fn publish_worker(
         .await
         .with_context(|| format!("connect to {address}"))?;
     stream.set_nodelay(true)?;
-    stream.write_all(b"  V2").await?;
+    // A slow first batch can fall outside the broker's initial command window.
+    if rate.is_some() {
+        stream.write_all(b"  V2NOP\n").await?;
+    } else {
+        stream.write_all(b"  V2").await?;
+    }
     let command = format!("{} {topic}\n", if batch_size == 1 { "PUB" } else { "MPUB" });
     let body = vec![b'x'; message_bytes];
     let max_batch_body = 4usize
@@ -116,10 +121,6 @@ async fn publish_worker(
             scheduled += period
                 .checked_mul(u32::try_from(send_messages).context("batch-size is too large")?)
                 .context("fixed-rate schedule overflow")?;
-            tokio::time::sleep_until(tokio::time::Instant::from_std(scheduled)).await;
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                break;
-            }
             scheduled
         } else {
             Instant::now()
@@ -141,22 +142,7 @@ async fn publish_worker(
             }
             cached_wire_count = send_messages;
         }
-        stream.write_all(&wire).await?;
-        loop {
-            let size = stream.read_u32().await? as usize;
-            if !(4..=1024).contains(&size) {
-                anyhow::bail!("server returned invalid frame size {size}");
-            }
-            let frame_type = stream.read_i32().await?;
-            let mut response = vec![0; size - 4];
-            stream.read_exact(&mut response).await?;
-            if frame_type == 0 && response == b"_heartbeat_" {
-                stream.write_all(b"NOP\n").await?;
-                continue;
-            }
-            if frame_type != 0 || response != b"OK" {
-                anyhow::bail!("publish failed: {}", String::from_utf8_lossy(&response));
-            }
+        if !publish_batch(&mut stream, &wire, period.map(|_| scheduled), deadline).await? {
             break;
         }
         let latency = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -165,4 +151,126 @@ async fn publish_worker(
     }
     histogram.lock().await.add(&local)?;
     Ok(sent)
+}
+
+async fn publish_batch(
+    stream: &mut TcpStream,
+    wire: &[u8],
+    mut send_at: Option<Instant>,
+    deadline: Option<Instant>,
+) -> anyhow::Result<bool> {
+    let (mut reader, mut writer) = stream.split();
+    if send_at.is_none() {
+        writer.write_all(wire).await?;
+    }
+    loop {
+        let frame = read_frame(&mut reader, 1024);
+        tokio::pin!(frame);
+        let (kind, body) = if let Some(at) = send_at {
+            let wake = deadline.map_or(at, |end| at.min(end));
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(wake.into()) => {
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return Ok(false);
+                    }
+                    writer.write_all(wire).await?;
+                    send_at = None;
+                    // The timer can fire partway through a heartbeat header or body.
+                    frame.await?
+                }
+                result = &mut frame => result?,
+            }
+        } else {
+            frame.await?
+        };
+        if kind == 0 && body == b"_heartbeat_" {
+            writer.write_all(b"NOP\n").await?;
+        } else if send_at.is_none() && kind == 0 && body == b"OK" {
+            return Ok(true);
+        } else {
+            anyhow::bail!("publish failed: {}", String::from_utf8_lossy(&body));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_frame;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn paced_producer_answers_heartbeats_across_the_send_boundary() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let histogram = Arc::new(Mutex::new(Histogram::new(3)?));
+        let worker = publish_worker(
+            &address,
+            "events",
+            Some(1),
+            None,
+            MessageShape {
+                bytes: 1,
+                batch_size: 1,
+            },
+            Some(1),
+            Arc::clone(&histogram),
+        );
+        let broker = async {
+            let (mut peer, _) = listener.accept().await?;
+            let mut handshake = [0; 8];
+            peer.read_exact(&mut handshake).await?;
+            assert_eq!(&handshake, b"  V2NOP\n");
+
+            let heartbeat = test_frame(0, b"_heartbeat_");
+            peer.write_all(&heartbeat).await?;
+            let mut nop = [0; 4];
+            peer.read_exact(&mut nop).await?;
+            assert_eq!(&nop, b"NOP\n");
+
+            // Finish the next heartbeat only after the scheduled PUB arrives.
+            peer.write_all(&heartbeat[..3]).await?;
+            let mut publish = [0; 16];
+            peer.read_exact(&mut publish).await?;
+            assert_eq!(&publish, b"PUB events\n\0\0\0\x01x");
+            peer.write_all(&heartbeat[3..]).await?;
+            peer.write_all(&test_frame(0, b"OK")).await?;
+            peer.read_exact(&mut nop).await?;
+            assert_eq!(&nop, b"NOP\n");
+            anyhow::Ok(())
+        };
+        let (sent, ()) = timeout(Duration::from_secs(4), async {
+            tokio::try_join!(worker, broker)
+        })
+        .await??;
+        assert_eq!(sent, 1);
+        assert_eq!(histogram.lock().await.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn paced_producer_stops_at_deadline_before_next_batch() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?.to_string();
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let worker = publish_worker(
+            &address,
+            "events",
+            None,
+            Some(deadline),
+            MessageShape {
+                bytes: 1,
+                batch_size: 8,
+            },
+            Some(1),
+            Arc::new(Mutex::new(Histogram::new(3)?)),
+        );
+        let sent = timeout(Duration::from_secs(2), worker).await??;
+        assert!(Instant::now() >= deadline);
+        assert_eq!(sent, 0);
+        Ok(())
+    }
 }
