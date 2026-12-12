@@ -46,6 +46,8 @@ notes live under [`docs/releases/`](docs/releases/).
   and matching Bound PVCs before reporting a healthy cluster.
 - The soak ledger releases matched messages even if an earlier delivery is
   missing.
+- OrbStack acceptance clients now wait for connectivity from their own Pod
+  before starting, without retrying message publication.
 - Repaired workflow syntax and PR checks. Publication still requires a commit
   on `main`. See the [upgrade instructions](docs/releases/v0.12.0.md).
 

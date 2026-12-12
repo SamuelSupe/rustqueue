@@ -19,6 +19,8 @@ ADMIN_TOKEN=""
 CONSOLE_TOKEN=""
 PORT_FORWARD_PID=""
 
+source "$(dirname "$0")/lib/acceptance-pods.sh"
+
 require() {
   command -v "$1" >/dev/null || { echo "missing required command: $1" >&2; exit 1; }
 }
@@ -100,17 +102,6 @@ wait_replacement_pod_ready() {
   return 1
 }
 
-wait_pod_succeeded() {
-  local pod=$1 deadline=$((SECONDS + ${2:-240})) phase
-  while (( SECONDS < deadline )); do
-    phase=$(kubectl -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-    [[ "$phase" == "Succeeded" ]] && return 0
-    [[ "$phase" == "Failed" ]] && return 1
-    sleep 2
-  done
-  return 1
-}
-
 run_compat() {
   local pod=$1
   shift
@@ -119,27 +110,23 @@ run_compat() {
     --arg secret "$QUEUE-auth" --args \
     '{apiVersion:"v1",spec:{containers:[{name:$name,image:$image,imagePullPolicy:"Never",args:$ARGS.positional,env:[{name:"RUSTQUEUE_ADMIN_TOKEN",valueFrom:{secretKeyRef:{name:$secret,key:"admin-token"}}}]}]}}' \
     "$@")
-  kubectl -n "$NAMESPACE" delete pod "$pod" --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" run "$pod" --restart=Never --image="$COMPAT_IMAGE" \
-    --image-pull-policy=Never --overrides="$overrides" >/dev/null
+  start_acceptance_pod "$pod" "$COMPAT_IMAGE" "$overrides"
   if ! wait_pod_succeeded "$pod" 300; then
     kubectl -n "$NAMESPACE" logs "$pod" --all-containers || true
     return 1
   fi
-  kubectl -n "$NAMESPACE" logs "$pod"
+  kubectl -n "$NAMESPACE" logs "$pod" -c "$pod"
 }
 
 run_curl() {
   local pod=$1
   shift
-  kubectl -n "$NAMESPACE" delete pod "$pod" --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" run "$pod" --restart=Never --image="$BROKER_IMAGE_A" \
-    --image-pull-policy=Never --command -- curl "$@" >/dev/null
+  start_acceptance_pod "$pod" "$BROKER_IMAGE_A" '{}' --command -- curl "$@"
   if ! wait_pod_succeeded "$pod" 120; then
     kubectl -n "$NAMESPACE" logs "$pod" --all-containers || true
     return 1
   fi
-  kubectl -n "$NAMESPACE" logs "$pod"
+  kubectl -n "$NAMESPACE" logs "$pod" -c "$pod"
 }
 
 wait_managed_resource() {

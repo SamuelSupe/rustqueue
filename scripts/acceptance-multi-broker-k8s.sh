@@ -21,6 +21,7 @@ CONSOLE_FORWARD_PID=""
 ROLLOUT_WATCH_PID=""
 ROLLOUT_WATCH_FILE=""
 
+source "$(dirname "$0")/lib/acceptance-pods.sh"
 source "$(dirname "$0")/lib/console-multi-owner.sh"
 source "$(dirname "$0")/lib/token-rotation.sh"
 
@@ -36,8 +37,8 @@ diagnostics() {
   kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=discovery --tail=300 || true
   kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=proxy --tail=300 --prefix || true
   kubectl -n "$NAMESPACE" logs -l app.kubernetes.io/component=broker --tail=300 --prefix || true
-  kubectl -n "$NAMESPACE" logs default-lookup-bootstrap --tail=300 || true
-  kubectl -n "$NAMESPACE" logs operational-ledger --tail=300 || true
+  kubectl -n "$NAMESPACE" logs default-lookup-bootstrap --all-containers --tail=300 || true
+  kubectl -n "$NAMESPACE" logs operational-ledger --all-containers --tail=300 || true
 }
 
 cleanup() {
@@ -152,17 +153,6 @@ wait_storage_ready() {
   return 1
 }
 
-wait_pod_succeeded() {
-  local pod=$1 deadline=$((SECONDS + ${2:-240})) phase
-  while (( SECONDS < deadline )); do
-    phase=$(kubectl -n "$NAMESPACE" get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-    [[ "$phase" == "Succeeded" ]] && return 0
-    [[ "$phase" == "Failed" ]] && return 1
-    sleep 2
-  done
-  return 1
-}
-
 mark_fake_nodes_ready() {
   local now node
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -215,13 +205,11 @@ start_operational_ledger() {
   local overrides
   overrides=$(jq -cn --arg image "$COMPAT_IMAGE" --arg secret "$QUEUE-auth" --arg duration "$LEDGER_SECONDS" \
     '{apiVersion:"v1",spec:{containers:[{name:"operational-ledger",image:$image,imagePullPolicy:"Never",args:["operational-ledger","queue-proxy:4151","queue-discovery:4161",$duration,"3"],env:[{name:"RUSTQUEUE_ADMIN_TOKEN",valueFrom:{secretKeyRef:{name:$secret,key:"admin-token"}}}]}]}}')
-  kubectl -n "$NAMESPACE" delete pod operational-ledger --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" run operational-ledger --restart=Never --image="$COMPAT_IMAGE" \
-    --image-pull-policy=Never --overrides="$overrides" >/dev/null
+  start_acceptance_pod operational-ledger "$COMPAT_IMAGE" "$overrides"
   local deadline=$((SECONDS + 60))
   while (( SECONDS < deadline )); do
     local logs
-    logs=$(kubectl -n "$NAMESPACE" logs operational-ledger 2>/dev/null || true)
+    logs=$(kubectl -n "$NAMESPACE" logs operational-ledger -c operational-ledger 2>/dev/null || true)
     if [[ "$logs" == *operational-ledger-ready* ]]; then
       return 0
     fi
@@ -237,28 +225,24 @@ run_default_lookup_bootstrap() {
   local overrides
   overrides=$(jq -cn --arg image "$COMPAT_IMAGE" --arg secret "$QUEUE-auth" \
     '{apiVersion:"v1",spec:{containers:[{name:"default-lookup-bootstrap",image:$image,imagePullPolicy:"Never",args:["lookup-default-bootstrap","queue-discovery:4161","queue-0.queue-brokers:4151","queue-2.queue-brokers:4151"],env:[{name:"RUSTQUEUE_ADMIN_TOKEN",valueFrom:{secretKeyRef:{name:$secret,key:"admin-token"}}}]}]}}')
-  kubectl -n "$NAMESPACE" delete pod default-lookup-bootstrap --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" run default-lookup-bootstrap --restart=Never --image="$COMPAT_IMAGE" \
-    --image-pull-policy=Never --overrides="$overrides" >/dev/null
+  start_acceptance_pod default-lookup-bootstrap "$COMPAT_IMAGE" "$overrides"
   if ! wait_pod_succeeded default-lookup-bootstrap 150; then
     kubectl -n "$NAMESPACE" logs default-lookup-bootstrap --all-containers || true
     return 1
   fi
-  kubectl -n "$NAMESPACE" logs default-lookup-bootstrap
+  kubectl -n "$NAMESPACE" logs default-lookup-bootstrap -c default-lookup-bootstrap
 }
 
 run_proxy_rotation() {
   local overrides
   overrides=$(jq -cn --arg image "$COMPAT_IMAGE" \
     '{apiVersion:"v1",spec:{containers:[{name:"proxy-rotation",image:$image,imagePullPolicy:"Never",args:["proxy-rotation","queue-proxy:4150","queue-discovery:4161"]}]}}')
-  kubectl -n "$NAMESPACE" delete pod proxy-rotation --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" run proxy-rotation --restart=Never --image="$COMPAT_IMAGE" \
-    --image-pull-policy=Never --overrides="$overrides" >/dev/null
+  start_acceptance_pod proxy-rotation "$COMPAT_IMAGE" "$overrides"
   if ! wait_pod_succeeded proxy-rotation 60; then
     kubectl -n "$NAMESPACE" logs proxy-rotation --all-containers || true
     return 1
   fi
-  kubectl -n "$NAMESPACE" logs proxy-rotation
+  kubectl -n "$NAMESPACE" logs proxy-rotation -c proxy-rotation
 }
 
 select_expandable_storage_class() {
@@ -331,11 +315,9 @@ complete_orbstack_local_path_resize() {
 
 probe_metric() {
   local name=$1 url=$2 metric=$3 output
-  kubectl -n "$NAMESPACE" delete pod "$name" --ignore-not-found >/dev/null
-  kubectl -n "$NAMESPACE" run "$name" --restart=Never --image="$BROKER_IMAGE_B" \
-    --image-pull-policy=Never --command -- curl -fsS "$url" >/dev/null
+  start_acceptance_pod "$name" "$BROKER_IMAGE_B" '{}' --command -- curl -fsS "$url"
   wait_pod_succeeded "$name" 120
-  output=$(kubectl -n "$NAMESPACE" logs "$name")
+  output=$(kubectl -n "$NAMESPACE" logs "$name" -c "$name")
   [[ "$output" == *"$metric"* ]]
 }
 
@@ -547,10 +529,10 @@ cat "$ROLLOUT_WATCH_FILE"
   exit 1
 }
 if ! wait_pod_succeeded operational-ledger 180; then
-  kubectl -n "$NAMESPACE" logs operational-ledger || true
+  kubectl -n "$NAMESPACE" logs operational-ledger --all-containers || true
   exit 1
 fi
-kubectl -n "$NAMESPACE" logs operational-ledger
+kubectl -n "$NAMESPACE" logs operational-ledger -c operational-ledger
 kubectl -n "$NAMESPACE" get pods -l app.kubernetes.io/instance="$QUEUE",app.kubernetes.io/component=broker -o json | \
   jq -e --arg image "$BROKER_IMAGE_B" \
     '.items | (length == 3) and all(.[]; all(.spec.containers[]; .image == $image))' >/dev/null

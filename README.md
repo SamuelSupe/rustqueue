@@ -626,6 +626,10 @@ make k8s-acceptance
 make k8s-multi-acceptance
 ```
 
+Each new test client Pod checks Broker reachability in its own network
+namespace before starting. The startup check retries a read-only health
+request, so transient network delays never cause it to replay a publish.
+
 The first acceptance validates the HA operator, StatefulSet/PVC attachment,
 discovery, proxy, official Go client behavior, Pod restart with the same PVC,
 durable backlog recovery, and the safety gate that refuses to roll the only
