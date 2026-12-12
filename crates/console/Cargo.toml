@@ -12,7 +12,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
-chrono.workspace = true
 crc32c.workspace = true
 futures.workspace = true
 hex.workspace = true
@@ -21,9 +20,9 @@ kube.workspace = true
 reqwest.workspace = true
 rand.workspace = true
 rustls.workspace = true
-rustqueue-operator = { path = "../operator" }
-rustqueue-protocol = { path = "../protocol" }
-rustqueue-queue = { path = "../queue" }
+rustqueue-operator.workspace = true
+rustqueue-protocol.workspace = true
+rustqueue-queue.workspace = true
 rustqueue-telemetry = { workspace = true, features = ["http"] }
 serde.workspace = true
 serde_json.workspace = true

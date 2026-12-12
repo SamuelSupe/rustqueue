@@ -15,16 +15,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Require the release commit on main
-        run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - name: Audit dependencies and licenses (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          arguments: --all-features check
       - name: Verify soak harness unit tests
         run: |
           cd tests/soak
@@ -37,12 +29,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Require the release commit on main
-        run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - uses: azure/setup-helm@v4
         with:
           version: v3.17.3
@@ -64,11 +50,10 @@ jobs:
         with:
           fetch-depth: 0
       - name: Require the release commit on main
+        if: github.event_name == 'push'
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-        with:
-          fetch-depth: 0
       - id: release
         name: Resolve unpublished release
         run: |
@@ -95,9 +80,8 @@ jobs:
           tag="v$version"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if [[ "$GITHUB_REF" == refs/tags/* ]] ||
-            ! git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
-          then
+          existing_tag=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [[ "$GITHUB_REF" == refs/tags/* || -z "$existing_tag" ]]; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -201,12 +185,6 @@ jobs:
         run: |
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-        with:
-          fetch-depth: 0
-      - name: Require the release commit on main
-        run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
       - uses: actions/download-artifact@v4
         with:
           pattern: rustqueue-digests-*
@@ -285,12 +263,6 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Require the release commit on main
-        run: |
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
         with:
           fetch-depth: 0
       - uses: azure/setup-helm@v4

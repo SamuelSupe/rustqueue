@@ -1,6 +1,6 @@
 use crate::crd::{OperationStatus, RustQueueCondition, RustQueueStatus};
 use crate::RustQueue;
-use chrono::{DateTime, Utc};
+use k8s_openapi::jiff::Timestamp;
 
 const HISTORY_LIMIT: usize = 20;
 
@@ -166,16 +166,13 @@ pub(super) fn operation_id(kind: &str, target: &str, revision: &str) -> String {
 }
 
 pub(super) fn elapsed_seconds(started_at: &str) -> Option<u64> {
-    let started = DateTime::parse_from_rfc3339(started_at).ok()?;
-    Utc::now()
-        .signed_duration_since(started)
-        .to_std()
-        .ok()
-        .map(|duration| duration.as_secs())
+    let started = started_at.parse::<Timestamp>().ok()?;
+    let elapsed = Timestamp::now().duration_since(started);
+    (!elapsed.is_negative()).then(|| elapsed.as_secs() as u64)
 }
 
 fn now() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    format!("{:.0}", Timestamp::now())
 }
 
 #[cfg(test)]

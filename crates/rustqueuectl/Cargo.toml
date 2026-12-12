@@ -14,7 +14,7 @@ kube.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 rustqueue-telemetry.workspace = true
-rustqueue-operator = { path = "../operator" }
+rustqueue-operator.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
