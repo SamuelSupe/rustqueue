@@ -1,133 +1,100 @@
-document.documentElement.classList.add("reveal-ready");
-
-const requestedTheme = new URLSearchParams(window.location.search).get("theme");
+const requestedTheme = new URLSearchParams(location.search).get("theme");
 if (requestedTheme === "light" || requestedTheme === "dark") {
   document.documentElement.dataset.theme = requestedTheme;
 }
 
 const menuButton = document.querySelector(".menu-button");
-const siteNav = document.querySelector(".site-nav");
+const masthead = document.querySelector(".masthead");
+const narrow = matchMedia("(max-width: 1023px)");
 
-if (menuButton && siteNav) {
-  menuButton.addEventListener("click", () => {
-    const isOpen = menuButton.getAttribute("aria-expanded") === "true";
-    menuButton.setAttribute("aria-expanded", String(!isOpen));
-    siteNav.classList.toggle("is-open", !isOpen);
-  });
-
-  siteNav.addEventListener("click", (event) => {
-    if (event.target instanceof HTMLAnchorElement) {
-      menuButton.setAttribute("aria-expanded", "false");
-      siteNav.classList.remove("is-open");
-    }
-  });
+function setMenu(open) {
+  menuButton.setAttribute("aria-expanded", String(open));
 }
 
-const tabs = [...document.querySelectorAll('[role="tab"]')];
+function updateNavigation() {
+  menuButton.hidden = !narrow.matches;
+  setMenu(false);
+}
 
-function activateTab(nextTab) {
+updateNavigation();
+narrow.addEventListener("change", updateNavigation);
+menuButton.addEventListener("click", () =>
+  setMenu(menuButton.getAttribute("aria-expanded") !== "true"),
+);
+masthead.addEventListener("click", (event) => {
+  if (event.target.closest("a")) setMenu(false);
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!masthead.contains(event.target)) setMenu(false);
+});
+masthead.addEventListener("focusout", (event) => {
+  if (!masthead.contains(event.relatedTarget)) setMenu(false);
+});
+masthead.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && menuButton.getAttribute("aria-expanded") === "true") {
+    setMenu(false);
+    menuButton.focus();
+  }
+});
+
+const modeTabs = document.querySelector(".mode-tabs");
+const tabs = Array.from(modeTabs.querySelectorAll('[role="tab"]'));
+
+function selectMode(selected) {
   for (const tab of tabs) {
-    const isActive = tab === nextTab;
-    tab.setAttribute("aria-selected", String(isActive));
-    tab.tabIndex = isActive ? 0 : -1;
-
-    const panelId = tab.getAttribute("aria-controls");
-    const panel = panelId ? document.getElementById(panelId) : null;
-    if (panel) {
-      panel.hidden = !isActive;
-    }
+    const active = tab === selected;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
   }
 }
 
-for (const tab of tabs) {
-  tab.addEventListener("click", () => activateTab(tab));
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => selectMode(tab));
   tab.addEventListener("keydown", (event) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) {
-      return;
-    }
-
+    const next = {
+      ArrowLeft: tabs[(index + tabs.length - 1) % tabs.length],
+      ArrowRight: tabs[(index + 1) % tabs.length],
+      Home: tabs[0],
+      End: tabs[tabs.length - 1],
+    }[event.key];
+    if (!next) return;
     event.preventDefault();
-    const index = tabs.indexOf(tab);
-    let nextIndex = index;
-
-    if (event.key === "ArrowLeft") {
-      nextIndex = (index - 1 + tabs.length) % tabs.length;
-    } else if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % tabs.length;
-    } else if (event.key === "Home") {
-      nextIndex = 0;
-    } else if (event.key === "End") {
-      nextIndex = tabs.length - 1;
-    }
-
-    const nextTab = tabs[nextIndex];
-    activateTab(nextTab);
-    nextTab.focus();
+    selectMode(next);
+    next.focus();
   });
 }
+selectMode(tabs[0]);
+modeTabs.hidden = false;
 
-const copyButton = document.querySelector(".copy-button");
+const copy = document.querySelector(".copy-button");
+const command = document.getElementById("helm-command");
 const copyStatus = document.querySelector(".copy-status");
-let copyStatusTimer;
+let resetFeedback;
 
-function showCopyStatus(message) {
-  if (!copyStatus) {
-    return;
+copy.hidden = false;
+copy.addEventListener("click", async () => {
+  const label = copy.querySelector("span");
+  const icon = copy.querySelector("use");
+  try {
+    await navigator.clipboard.writeText(command.textContent);
+    label.textContent = "Copied";
+    copyStatus.classList.add("sr-only");
+    icon.setAttribute("href", "./assets/icons.svg#check");
+    copyStatus.textContent = "Helm command copied.";
+  } catch {
+    const selection = window.getSelection();
+    selection?.selectAllChildren(command);
+    icon.setAttribute("href", "./assets/icons.svg#copy");
+    copyStatus.classList.remove("sr-only");
+    label.textContent = "Selected";
+    copyStatus.textContent = "Use your device’s Copy command to copy the selected text.";
   }
 
-  copyStatus.textContent = message;
-  copyStatus.classList.add("is-visible");
-  window.clearTimeout(copyStatusTimer);
-  copyStatusTimer = window.setTimeout(() => {
-    copyStatus.classList.remove("is-visible");
-  }, 2400);
-}
-
-if (copyButton) {
-  copyButton.addEventListener("click", async () => {
-    const targetId = copyButton.getAttribute("data-copy-target");
-    const target = targetId ? document.getElementById(targetId) : null;
-    const text = target?.textContent?.trim();
-
-    if (!text) {
-      showCopyStatus("Command unavailable.");
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(text);
-      copyButton.textContent = "Copied";
-      showCopyStatus("Helm command copied.");
-      window.setTimeout(() => {
-        copyButton.textContent = "Copy";
-      }, 1800);
-    } catch {
-      showCopyStatus("Copy failed. Select the command manually.");
-    }
-  });
-}
-
-const revealItems = document.querySelectorAll("[data-reveal]");
-const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-if (reduceMotion || !("IntersectionObserver" in window)) {
-  for (const item of revealItems) {
-    item.classList.add("is-visible");
-  }
-} else {
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (entry.isIntersecting) {
-          entry.target.classList.add("is-visible");
-          observer.unobserve(entry.target);
-        }
-      }
-    },
-    { rootMargin: "0px 0px -10% 0px", threshold: 0.12 },
-  );
-
-  for (const item of revealItems) {
-    observer.observe(item);
-  }
-}
+  clearTimeout(resetFeedback);
+  resetFeedback = setTimeout(() => {
+    label.textContent = "Copy";
+    icon.setAttribute("href", "./assets/icons.svg#copy");
+    copyStatus.textContent = "";
+  }, 3200);
+});
