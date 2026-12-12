@@ -35,11 +35,16 @@ notes live under [`docs/releases/`](docs/releases/).
 ### Changed
 - Removed unused `axum-server` workspace dependency and updated format-v7
   initialization error wording.
-- Source builds now require Rust 1.89 for the updated Kubernetes client.
+- Release builds, tests and benchmark comparisons use Rust 1.100.1.
+  Source builds require at least Rust 1.89 for the updated Kubernetes client.
   The Operator uses the Kubernetes library's timestamp type and the Broker
   reads PEM files with Rustls' built-in parser.
 
 ### Fixed
+- `rustqueue-bench` consumers complete the NSQ 1.3.0 shutdown handshake and
+  report incomplete responses during shutdown.
+- Fixed-rate `rustqueue-bench` publishers answer heartbeats while waiting for
+  a batch and stop waiting at the end of the measurement or warmup window.
 - `rustqueue-operator crd` emits the chart's dual-version RustQueue CRD,
   preserving upgrades from clusters with `v1alpha1` in `status.storedVersions`.
 - The Operator validates all active Broker PVC requests before resizing any

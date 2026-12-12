@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/SamuelSupe/rustqueue/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelSupe/rustqueue/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SamuelSupe/rustqueue)](https://github.com/SamuelSupe/rustqueue/releases/latest)
-[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![Kubernetes](https://img.shields.io/badge/kubernetes-1.28%2B-326CE5.svg)](https://kubernetes.io/)
 
 [Website](https://samuelsupe.github.io/rustqueue/) ·
@@ -346,8 +346,10 @@ consumer closes before increasing the limits.
 
 ## Local development
 
-The Makefile builds and tests inside Docker with Rust 1.89.0. Native source
-builds require Rust 1.89 or newer for the Kubernetes client.
+Release builds and Docker-based tests use Rust 1.100.1. The Makefile and
+performance comparison script read the version from [`rust-toolchain.toml`](rust-toolchain.toml).
+Native builds with rustup select the same toolchain by default. The minimum
+supported Rust version is 1.89 for the Kubernetes client.
 
 ```sh
 make check

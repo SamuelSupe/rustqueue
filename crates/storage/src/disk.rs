@@ -25,11 +25,11 @@ pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     let total = (stats.f_blocks as u128).saturating_mul(block_size);
     let available = (stats.f_bavail as u128).saturating_mul(block_size);
     let used = total.saturating_sub(available);
-    let used_percent = if total == 0 {
-        100
-    } else {
-        ((used.saturating_mul(100) / total).min(100)) as u8
-    };
+    let used_percent = used
+        .saturating_mul(100)
+        .checked_div(total)
+        .unwrap_or(100)
+        .min(100) as u8;
     Ok(DiskSpace {
         total_bytes: total.min(u64::MAX as u128) as u64,
         available_bytes: available.min(u64::MAX as u128) as u64,

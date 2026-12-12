@@ -213,6 +213,8 @@ if [[ "$QUALIFICATION_DEV" == 1 ]]; then
   tool_source="worktree"
 fi
 
+rust_version="$(awk -F'"' '/^channel[[:space:]]*=/ {print $2; exit}' "$ROOT/rust-toolchain.toml")"
+
 build_release() {
   local source=$1 target=$2 version=$3
   shift 3
@@ -221,7 +223,7 @@ build_release() {
     binary_args+=(--bin "$binary")
   done
   docker run --rm \
-    -e RUSTUP_TOOLCHAIN=1.89.0 \
+    -e "RUSTUP_TOOLCHAIN=$rust_version" \
     -e CARGO_BUILD_JOBS=2 \
     -e CARGO_INCREMENTAL=0 \
     -e CARGO_TARGET_DIR=/target \
@@ -229,9 +231,9 @@ build_release() {
     -v "$source:/work" \
     -v "$target:/target" \
     -v rustqueue-cargo-registry:/usr/local/cargo/registry \
-    -v rustqueue-rustup:/usr/local/rustup \
+    -v "rustqueue-rustup-$rust_version:/usr/local/rustup" \
     -w /work \
-    rust:1.89-bookworm \
+    "rust:$rust_version-bookworm" \
     cargo build --locked --release "${binary_args[@]}"
 }
 
@@ -698,8 +700,10 @@ jq -n \
   --arg macos_version "$macos_version" \
   --arg hardware_model "$hardware_model" \
   --arg tool_source "$tool_source" \
+  --arg rust_version "$rust_version" \
   '{
     platform: $platform,
+    rust_version: $rust_version,
     comparison_scope: "same-host relative only",
     rss_observer: $rss_observer,
     macos_version: $macos_version,

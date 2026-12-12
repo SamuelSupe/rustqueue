@@ -71,6 +71,12 @@ verify_lock() {
 }
 
 require_version "workspace" "$(read_workspace_version)"
+rust_version=$(awk -F'"' '/^channel[[:space:]]*=/ {print $2; exit}' "$ROOT/rust-toolchain.toml")
+if [[ ! "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+   ! grep -Fxq "ARG RUST_VERSION=$rust_version" "$ROOT/Dockerfile"; then
+  echo "Dockerfile and rust-toolchain.toml must pin the same Rust release" >&2
+  exit 1
+fi
 require_version "Helm Chart" "$(read_chart_field version)"
 require_version "Helm app" "$(read_chart_field appVersion)"
 require_version "Console UI" "$(read_ui_version)"

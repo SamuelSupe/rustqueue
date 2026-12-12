@@ -116,7 +116,8 @@ pub(super) fn read_page(
     let bytes = reference.read_range(offset, length)?;
     let mut messages = Vec::with_capacity(count);
     let path = Arc::new(reference.segment_path().to_path_buf());
-    for entry in bytes.chunks_exact(MESSAGE_LEN) {
+    let (entries, _) = bytes.as_chunks::<MESSAGE_LEN>();
+    for entry in entries {
         messages.push(decode_entry(
             Arc::clone(&path),
             reference.segment_len(),
