@@ -734,14 +734,14 @@ flow for administrative changes.
 
 Native broker endpoints:
 
-- `GET /v1/health`
+- `GET /v1/health` (Broker readiness, including storage and drain state)
 - `GET /v1/registry`
 - `GET /v1/registry/head`
 - `GET /v1/capabilities`
 - `GET /v1/ws/topics/{topic}` (WebSocket, only when enabled and only for
   `TTL_DISCARD` Topics; negotiate `rustqueue.live.v1`)
 - `GET|POST /v1/drain`
-- `GET /v1/stats`
+- `GET /v1/stats` (queue statistics, optionally filtered by `topic` and `channel`)
 - `GET /v1/observe` (console token, no message bodies)
 - `GET /v1/observe/head` (console token, lightweight runtime/revision head)
 - `POST /v1/manage/topics/{action}` (console token, only when enabled)
@@ -749,6 +749,10 @@ Native broker endpoints:
 - `POST /v1/manage/fences/sync` (console token, only when enabled)
 - `POST /v1/storage/scrub`
 - `GET /metrics`
+
+Queue statistics can wait for an in-progress disk sync while the Broker
+continues to answer readiness probes. See
+[When queue statistics are slow](docs/operations/kubernetes.md#when-queue-statistics-are-slow).
 
 Discovery serves `/lookup`, `/topics`, `/channels`, `/nodes`, `/ping`, `/info`,
 `/v1/publishers`, `/v1/publishers/head`, `/v1/health`, and `/metrics`. The

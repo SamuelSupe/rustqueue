@@ -73,6 +73,29 @@ generation matches the current generation, and every Broker is Ready at the
 new StatefulSet revision. If errors persist, check Secret propagation on each
 affected Broker.
 
+### When queue statistics are slow
+
+The Operator probes `GET /ping` for Broker liveness and `GET /v1/health` for
+readiness. A Broker can still answer both while a publish waits for disk
+sync. The NSQ `/stats` endpoint and native `/v1/stats` settle expired
+deliveries and read queue state. A snapshot can wait for a Topic commit.
+
+1. Check `/v1/health` on the affected Broker. For HTTP 503, inspect the
+   returned `reason`, such as `draining`, `disk_pressure` or `storage_fault`.
+2. For a ready Broker, compare `/v1/stats` with a narrower request such as
+   `/v1/stats?topic=events&channel=workers`. Substitute a Topic and Channel
+   on that Broker. The filter narrows the snapshot. Expiration checks can
+   still touch other Topics.
+3. Check the **Durable fsync & ACK Latency (p99)** panel in the
+   [Grafana dashboard](../../deploy/monitoring/grafana-dashboard.json).
+   Compare publish segment and Channel WAL sync times with ACK latency and
+   the affected volume's I/O latency. A slow disk can also delay `/metrics`,
+   so check scrape gaps and storage events for the same period.
+
+Treat a timed-out snapshot as missing data. Before declaring a Channel
+drained, confirm that `depth`, `in_flight_count` and `deferred_count` are all
+zero in a successful `/v1/stats` response on every Broker that owns the Topic.
+
 ## Topic delivery policy
 
 `RustQueueTopic.spec` persists the desired delivery boundary:
