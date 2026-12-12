@@ -72,3 +72,26 @@ func TestBoundedLedgerCountsDuplicatesMissingAndUnconfirmed(t *testing.T) {
 		t.Fatalf("expected 1 publish error, got %d", rep.PublishErrors)
 	}
 }
+
+func TestLedgerDoesNotRetainDeliveredSuffixBehindMissingMessage(t *testing.T) {
+	l := newLedger(4)
+	l.recordAck(1)
+	l.recordPublishError(2)
+	l.recordConsume(2)
+	for seq := uint64(3); seq <= 50_000; seq++ {
+		l.recordAck(seq)
+		l.recordConsume(seq)
+	}
+	l.recordConsume(10)
+	before := buildReport(l, "gap", time.Second)
+	if before.Missing != 1 || before.VerifiedFloor != 0 || before.ConsumedUnique != 49_998 ||
+		before.UnconfirmedConsumed != 1 || before.Duplicate != 1 || before.PeakPending > 8 {
+		t.Fatalf("a single delayed delivery must not retain the full run: %+v", before)
+	}
+	l.recordConsume(1)
+	after := buildReport(l, "gap", time.Second)
+	if after.Missing != 0 || after.VerifiedFloor != 50_000 || after.ConsumedUnique != 49_999 ||
+		after.UnconfirmedConsumed != 1 || after.Duplicate != 1 {
+		t.Fatalf("ledger did not close the gap correctly: %+v", after)
+	}
+}

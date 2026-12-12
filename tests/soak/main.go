@@ -17,14 +17,13 @@ import (
 	"github.com/nsqio/go-nsq"
 )
 
-// ledger tracks published and consumed message sequences with O(in-flight)
-// steady-state memory by compacting contiguous acknowledged+consumed prefixes
-// into verifiedFloor. This enables multi-day high-rate soak runs without
-// unbounded heap growth.
+// The single publisher records one outcome per sequence, in increasing order.
+// Below maxSequence, a sequence absent from both sets has already settled.
+// A slow Broker can hold back verifiedFloor without retaining later deliveries.
 type ledger struct {
 	sync.Mutex
 	verifiedFloor       uint64
-	compactedUnique     uint64
+	consumedUnique      uint64
 	acknowledgedTotal   uint64
 	duplicate           uint64
 	unconfirmedConsumed uint64
@@ -34,17 +33,16 @@ type ledger struct {
 	maxSequence         uint64
 	failedGraceWindow   uint64
 
-	// Sequences > verifiedFloor awaiting compaction.
-	pendingAck    map[uint64]struct{}
-	pendingSeen   map[uint64]uint64
+	missing       map[uint64]struct{}
+	early         map[uint64]uint64
 	failedPublish map[uint64]struct{}
 }
 
 func newLedger(failedGraceWindow uint64) *ledger {
 	return &ledger{
 		failedGraceWindow: failedGraceWindow,
-		pendingAck:        make(map[uint64]struct{}),
-		pendingSeen:       make(map[uint64]uint64),
+		missing:           make(map[uint64]struct{}),
+		early:             make(map[uint64]uint64),
 		failedPublish:     make(map[uint64]struct{}),
 	}
 }
@@ -52,31 +50,25 @@ func newLedger(failedGraceWindow uint64) *ledger {
 func (l *ledger) recordAck(seq uint64) {
 	l.Lock()
 	defer l.Unlock()
-	if seq > l.maxSequence {
-		l.maxSequence = seq
-	}
 	l.acknowledgedTotal++
-	if seq <= l.verifiedFloor {
-		return
+	if seen := l.early[seq]; seen > 0 {
+		l.consumedUnique++
+		l.duplicate += seen - 1
+		delete(l.early, seq)
+	} else {
+		l.missing[seq] = struct{}{}
 	}
-	l.pendingAck[seq] = struct{}{}
-	l.compactLocked()
-	l.updatePeakLocked()
+	l.advancePublishedLocked(seq)
 }
 
 func (l *ledger) recordPublishError(seq uint64) {
 	l.Lock()
 	defer l.Unlock()
-	if seq > l.maxSequence {
-		l.maxSequence = seq
-	}
 	l.publishErrs++
-	if seq <= l.verifiedFloor {
-		return
-	}
+	l.unconfirmedConsumed += l.early[seq]
+	delete(l.early, seq)
 	l.failedPublish[seq] = struct{}{}
-	l.compactLocked()
-	l.updatePeakLocked()
+	l.advancePublishedLocked(seq)
 }
 
 func (l *ledger) recordConsume(seq uint64) {
@@ -86,14 +78,17 @@ func (l *ledger) recordConsume(seq uint64) {
 		l.unexpected++
 		return
 	}
-	if seq <= l.verifiedFloor {
-		// Already compacted as acknowledged + consumed at least once.
+	if seq > l.maxSequence {
+		l.early[seq]++
+	} else if _, ok := l.missing[seq]; ok {
+		delete(l.missing, seq)
+		l.consumedUnique++
+	} else if _, ok := l.failedPublish[seq]; ok {
+		l.unconfirmedConsumed++
+	} else {
 		l.duplicate++
-		return
 	}
-	l.pendingSeen[seq]++
 	l.compactLocked()
-	l.updatePeakLocked()
 }
 
 func (l *ledger) recordUnexpected() {
@@ -102,62 +97,36 @@ func (l *ledger) recordUnexpected() {
 	l.Unlock()
 }
 
-func (l *ledger) compactLocked() {
-	for {
-		next := l.verifiedFloor + 1
-		if _, acked := l.pendingAck[next]; acked {
-			seen := l.pendingSeen[next]
-			if seen == 0 {
-				return
-			}
-			l.compactedUnique++
-			if seen > 1 {
-				l.duplicate += seen - 1
-			}
-			delete(l.pendingAck, next)
-			delete(l.pendingSeen, next)
-			l.verifiedFloor = next
-			continue
-		}
-		if _, failed := l.failedPublish[next]; failed {
-			// Hold failed publishes until the grace window passes so late
-			// ambiguous deliveries are counted as unconfirmed rather than duplicates.
-			if l.failedGraceWindow > 0 && l.maxSequence < next+l.failedGraceWindow {
-				return
-			}
-			if seen := l.pendingSeen[next]; seen > 0 {
-				l.unconfirmedConsumed += seen
-				delete(l.pendingSeen, next)
-			}
-			delete(l.failedPublish, next)
-			l.verifiedFloor = next
-			continue
-		}
-		return
+func (l *ledger) advancePublishedLocked(seq uint64) {
+	l.maxSequence = seq
+	// Expire ambiguous outcomes independently of any gaps on other Brokers.
+	if seq > l.failedGraceWindow {
+		delete(l.failedPublish, seq-l.failedGraceWindow)
 	}
+	l.compactLocked()
 }
 
-func (l *ledger) updatePeakLocked() {
-	size := uint64(len(l.pendingAck) + len(l.pendingSeen) + len(l.failedPublish))
+func (l *ledger) compactLocked() {
+	size := uint64(len(l.missing) + len(l.early) + len(l.failedPublish))
 	if size > l.peakPending {
 		l.peakPending = size
+	}
+	for l.verifiedFloor < l.maxSequence {
+		next := l.verifiedFloor + 1
+		if _, missing := l.missing[next]; missing {
+			return
+		}
+		if _, failed := l.failedPublish[next]; failed {
+			return
+		}
+		l.verifiedFloor = next
 	}
 }
 
 func (l *ledger) missingCount() uint64 {
 	l.Lock()
 	defer l.Unlock()
-	return l.missingLocked()
-}
-
-func (l *ledger) missingLocked() uint64 {
-	var missing uint64
-	for seq := range l.pendingAck {
-		if l.pendingSeen[seq] == 0 {
-			missing++
-		}
-	}
-	return missing
+	return uint64(len(l.missing))
 }
 
 type report struct {
@@ -180,9 +149,9 @@ func buildReport(state *ledger, topic string, duration time.Duration) report {
 	result := report{
 		Topic:               topic,
 		Acknowledged:        state.acknowledgedTotal,
-		ConsumedUnique:      state.compactedUnique,
+		ConsumedUnique:      state.consumedUnique,
 		Duplicate:           state.duplicate,
-		Missing:             state.missingLocked(),
+		Missing:             uint64(len(state.missing)),
 		UnconfirmedConsumed: state.unconfirmedConsumed,
 		PublishErrors:       state.publishErrs,
 		Unexpected:          state.unexpected,
@@ -190,15 +159,8 @@ func buildReport(state *ledger, topic string, duration time.Duration) report {
 		PeakPending:         state.peakPending,
 		DurationSeconds:     int64(duration.Seconds()),
 	}
-	for seq, count := range state.pendingSeen {
-		if _, acknowledged := state.pendingAck[seq]; acknowledged {
-			result.ConsumedUnique++
-			if count > 1 {
-				result.Duplicate += count - 1
-			}
-		} else {
-			result.UnconfirmedConsumed += count
-		}
+	for _, count := range state.early {
+		result.UnconfirmedConsumed += count
 	}
 	return result
 }

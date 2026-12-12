@@ -379,8 +379,16 @@ fn evaluate_doctor(
 ) -> DoctorReport {
     let mut checks = Vec::new();
     let status = cluster.status.as_ref();
+    let desired = status.map_or(0, |status| status.desired_brokers.max(0) as usize);
 
     let (ready_status, ready_detail) = match status {
+        Some(status) if status.observed_generation != cluster.metadata.generation => (
+            CheckSeverity::Fail,
+            format!(
+                "Operator has not reconciled generation {}",
+                cluster.metadata.generation.unwrap_or_default()
+            ),
+        ),
         Some(status) => {
             let ready_condition = status
                 .conditions
@@ -414,7 +422,12 @@ fn evaluate_doctor(
         detail: ready_detail,
     });
 
-    let ready_pods = pods.iter().filter(|pod| is_ready(pod)).count();
+    let ready_names: BTreeSet<_> = pods
+        .iter()
+        .filter(|pod| is_ready(pod) && pod.metadata.deletion_timestamp.is_none())
+        .map(ResourceExt::name_any)
+        .collect();
+    let ready_pods = ready_names.len();
     let revisions: BTreeSet<&str> = pods
         .iter()
         .filter_map(|pod| {
@@ -427,6 +440,13 @@ fn evaluate_doctor(
         .collect();
     let (pod_status, pod_detail) = if pods.is_empty() {
         (CheckSeverity::Fail, "no broker Pods found".into())
+    } else if let Some(ordinal) =
+        (0..desired).find(|ordinal| !ready_names.contains(&format!("{name}-{ordinal}")))
+    {
+        (
+            CheckSeverity::Fail,
+            format!("expected a Ready Pod for {name}-{ordinal} (desired={desired})"),
+        )
     } else if ready_pods < pods.len() {
         (
             CheckSeverity::Fail,
@@ -457,22 +477,40 @@ fn evaluate_doctor(
         detail: pod_detail,
     });
 
-    let bound_pvcs = pvcs
+    let bound_pvcs: BTreeSet<_> = pvcs
         .iter()
         .filter(|pvc| {
-            pvc.status
-                .as_ref()
-                .and_then(|status| status.phase.as_deref())
-                == Some("Bound")
+            pvc.metadata.deletion_timestamp.is_none()
+                && pvc
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.phase.as_deref())
+                    == Some("Bound")
         })
-        .count();
+        .map(ResourceExt::name_any)
+        .collect();
+    // Retained claims above the target replica count cannot cover an active ordinal.
+    let missing_claim = (0..desired)
+        .map(|ordinal| format!("data-{name}-{ordinal}"))
+        .find(|claim| !bound_pvcs.contains(claim));
+    checks.push(DoctorCheck {
+        name: "broker_pvcs",
+        status: if missing_claim.is_some() {
+            CheckSeverity::Fail
+        } else {
+            CheckSeverity::Ok
+        },
+        detail: match missing_claim {
+            Some(claim) => format!("expected a Bound PVC for {claim}"),
+            None => format!("{desired} required broker PVCs Bound"),
+        },
+    });
     let (sc_status, sc_detail) = match storage_class {
         Some(sc) if sc.allow_volume_expansion == Some(true) => (
             CheckSeverity::Ok,
             format!(
-                "StorageClass {} allows volume expansion ({bound_pvcs}/{} broker PVCs Bound)",
-                cluster.spec.storage_class_name,
-                pvcs.len()
+                "StorageClass {} allows volume expansion",
+                cluster.spec.storage_class_name
             ),
         ),
         Some(_) => (
@@ -627,9 +665,9 @@ mod tests {
         serde_json::from_value(json!({
             "apiVersion": "rustqueue.io/v1",
             "kind": "RustQueue",
-            "metadata": {"name": "rustqueue", "namespace": "rustqueue"},
+            "metadata": {"name": "rustqueue", "namespace": "rustqueue", "generation": 2},
             "spec": {
-                "image": "ghcr.io/samuelsupe/rustqueue:1.0.0",
+                "image": "ghcr.io/samuelsupe/rustqueue:0.12.0",
                 "storageClassName": "ssd-rwo",
                 "clientTlsSecretName": "broker-tls",
                 "clientTls": {"required": true, "requireClientCertificate": true},
@@ -639,6 +677,7 @@ mod tests {
                 }
             },
             "status": {
+                "observedGeneration": 2,
                 "desiredBrokers": desired,
                 "readyBrokers": ready,
                 "phase": phase,
@@ -692,12 +731,52 @@ mod tests {
         }))
         .unwrap();
 
-        let report = evaluate_doctor("rustqueue", "rustqueue", &cluster, &pods, &[], Some(&sc));
+        let pvcs = pods
+            .iter()
+            .map(|pod| {
+                serde_json::from_value(json!({
+                    "metadata": {"name": format!("data-{}", pod.name_any())},
+                    "status": {"phase": "Bound"}
+                }))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let report = evaluate_doctor("rustqueue", "rustqueue", &cluster, &pods, &pvcs, Some(&sc));
         assert!(report.healthy);
         assert!(report
             .checks
             .iter()
             .all(|check| check.status == CheckSeverity::Ok));
+    }
+
+    #[test]
+    fn doctor_checks_live_ordinals_and_observed_generation_before_reporting_ready() {
+        let mut cluster = sample_cluster("Ready", 2, 2);
+        let pods = [
+            sample_pod("rustqueue-0", true, "rev1"),
+            sample_pod("rustqueue-1", true, "rev1"),
+        ];
+        let mut pvcs: Vec<PersistentVolumeClaim> = (0..3)
+            .map(|ordinal| {
+                serde_json::from_value(json!({
+                    "metadata": {"name": format!("data-rustqueue-{ordinal}")},
+                    "status": {"phase": "Bound"}
+                }))
+                .unwrap()
+            })
+            .collect();
+        let diagnose = |cluster: &RustQueue, pods: &[Pod], claims: &[PersistentVolumeClaim]| {
+            evaluate_doctor("rustqueue", "rustqueue", cluster, pods, claims, None).healthy
+        };
+        assert!(diagnose(&cluster, &pods, &pvcs));
+        assert!(!diagnose(&cluster, &pods[..1], &pvcs));
+        // A retained scale-down claim cannot replace the missing claim for ordinal 0.
+        assert!(!diagnose(&cluster, &pods, &pvcs[1..]));
+        pvcs[0].status.as_mut().unwrap().phase = Some("Pending".into());
+        assert!(!diagnose(&cluster, &pods, &pvcs));
+        pvcs[0].status.as_mut().unwrap().phase = Some("Bound".into());
+        cluster.metadata.generation = Some(3);
+        assert!(!diagnose(&cluster, &pods, &pvcs));
     }
 
     #[test]
