@@ -226,7 +226,10 @@ run_default_lookup_bootstrap() {
   overrides=$(jq -cn --arg image "$COMPAT_IMAGE" --arg secret "$QUEUE-auth" \
     '{apiVersion:"v1",spec:{containers:[{name:"default-lookup-bootstrap",image:$image,imagePullPolicy:"Never",args:["lookup-default-bootstrap","queue-discovery:4161","queue-0.queue-brokers:4151","queue-2.queue-brokers:4151"],env:[{name:"RUSTQUEUE_ADMIN_TOKEN",valueFrom:{secretKeyRef:{name:$secret,key:"admin-token"}}}]}]}}')
   start_acceptance_pod default-lookup-bootstrap "$COMPAT_IMAGE" "$overrides"
-  if ! wait_pod_succeeded default-lookup-bootstrap 150; then
+  # Pod startup precedes two independent client deadlines. The first
+  # Discovery poll can miss the seed (90s to connect), then discovering
+  # the new owner can take another poll (95s to receive).
+  if ! wait_pod_succeeded default-lookup-bootstrap 300; then
     kubectl -n "$NAMESPACE" logs default-lookup-bootstrap --all-containers || true
     return 1
   fi

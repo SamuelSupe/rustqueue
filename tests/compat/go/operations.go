@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -77,6 +79,7 @@ func runOperationalLedger(proxyHTTP, lookupHTTP string, duration time.Duration, 
 		state.expected[body] = struct{}{}
 		state.Unlock()
 		if err := publishWithRetry(client, proxyHTTP, topic, body, 5*time.Second); err != nil {
+			log.Printf("operational-ledger publish failed sequence=%d: %v", sequence, err)
 			state.Lock()
 			delete(state.expected, body)
 			state.Unlock()
@@ -193,11 +196,14 @@ func createChannel(address, topic, channel string) error {
 
 func publishWithRetry(client *http.Client, address, topic, body string, timeout time.Duration) error {
 	endpoint := fmt.Sprintf("http://%s/pub?topic=%s", address, url.QueryEscape(topic))
-	deadline := time.Now().Add(timeout)
+	started := time.Now()
+	deadline := started.Add(timeout)
 	var lastErr error
-	for time.Now().Before(deadline) {
+	for attempt := 1; time.Now().Before(deadline); attempt++ {
 		response, err := client.Post(endpoint, "application/octet-stream", bytes.NewBufferString(body))
 		if err == nil {
+			// Drain the small /pub reply so the transport can reuse the connection.
+			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 			response.Body.Close()
 			if response.StatusCode/100 == 2 {
 				return nil
@@ -206,6 +212,8 @@ func publishWithRetry(client *http.Client, address, topic, body string, timeout 
 		} else {
 			lastErr = err
 		}
+		log.Printf("publish attempt=%d elapsed=%s topic=%s error=%v",
+			attempt, time.Since(started).Round(time.Millisecond), topic, lastErr)
 		time.Sleep(25 * time.Millisecond)
 	}
 	return lastErr

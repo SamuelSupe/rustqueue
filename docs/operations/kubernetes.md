@@ -57,6 +57,14 @@ finished. Every reconcile checks the current Pod, revision, readiness, drain
 state, PVC request/capacity and compatibility report before taking the next
 step.
 
+When rotating the admin token, Kubernetes can update the mounted Secret on
+different Brokers at different times. During that interval a drain request
+can return HTTP 401 and the Operator can report `ReconcileError`. It retries
+reconciliation. Verify that the queue returns to `Ready`, the observed
+generation matches the current generation, and every Broker is Ready at the
+new StatefulSet revision. If errors persist, check Secret propagation on each
+affected Broker.
+
 ## Topic delivery policy
 
 `RustQueueTopic.spec` persists the desired delivery boundary:
@@ -296,14 +304,30 @@ K8S_ACCEPTANCE=1 ./scripts/release-gate.sh
 The acceptance scripts apply the checked-in CRDs before installing the chart
 and use Helm's `--skip-crds` option. This keeps CRD field ownership with the
 explicit bootstrap step and avoids a conflicting second apply from Helm 4.
-Read-only health probes allow up to 60 seconds for Service routing to converge
-after Pod readiness; publishing and management requests are not retried by
-this probe policy.
+Read-only probes allow up to 60 seconds for Service routing to converge
+after Pod readiness. Each new client Pod also runs a health probe in its own
+network namespace with a 30-second retry budget. Neither probe retries
+publishing or management requests. The default Go lookup test allows 300
+seconds for Pod startup and both client waits. The client still has 90 seconds
+to connect and 95 seconds to receive from the new owner, with its default
+60-second polling interval and jitter.
+
 The multi-Broker rollout check starts a phase watch before canary approval and
 reads readiness and observed generation from the same API response. This
 captures short rolling phases without combining status from different updates.
 
-The second command is destructive only inside the dedicated OrbStack test
-namespaces. It validates real A/B binaries, canary pause, Lease failover,
-online PVC expansion, rollback fencing and a Go-client `missing=0` ledger. It
-does not claim multi-physical-node or 500-Broker scale evidence.
+The second command recreates dedicated test namespaces on OrbStack and
+applies cluster-wide CRDs. It can temporarily label the real node
+`rustqueue.io/eligible=true`, create two capacity-only Node objects and
+create an expandable test StorageClass. Use a disposable test cluster.
+
+Three real Broker Pods run on one physical node with separate RWO PVCs.
+The test checks different A/B binaries, canary pause, Lease failover, PVC
+expansion requests, rollback fencing and a Go-client `missing=0` ledger.
+The ledger also requires zero failed publishes. It reads the small HTTP
+replies to reuse connections, logs failed attempts with elapsed time, and
+reports duplicates separately because a retry can follow a lost response.
+OrbStack's local-path provisioner has no CSI resizer. On that provisioner
+the test simulates the capacity acknowledgement only after all three PVCs
+request the new size and the Operator reports `StorageResizing`. This leaves
+physical volume resizing, multi-node behavior and 500-Broker scale untested.

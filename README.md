@@ -629,20 +629,26 @@ make k8s-multi-acceptance
 Each new test client Pod checks Broker reachability in its own network
 namespace before starting. The startup check retries a read-only health
 request, so transient network delays never cause it to replay a publish.
+The default lookup test allows separate polling cycles for the initial
+connection and the new Topic owner, keeping the official client's 60-second
+poll interval and jitter.
 
 The first acceptance validates the HA operator, StatefulSet/PVC attachment,
 discovery, proxy, official Go client behavior, Pod restart with the same PVC,
 durable backlog recovery, and the safety gate that refuses to roll the only
 broker. The second runs three real broker Pods with three independent RWO PVCs
-and two genuinely different A/B broker binaries. It validates PDBs, online PVC
-growth, targeted maintenance, canary approval, Operator leader failover,
+and two genuinely different A/B broker binaries. It validates PDBs, PVC
+expansion requests, targeted maintenance, canary approval, Operator leader failover,
 durable operation history, two-step feature activation and rollback fencing
-while publishing and consuming through discovery. The acknowledged-message
-ledger must finish with `missing=0`. OrbStack has one
+while publishing through the Proxy and consuming through Discovery. The
+ledger requires `missing=0` and `publish_errors=0`. It reports duplicate
+deliveries separately. OrbStack has one
 physical node, so this test uses capacity-only Kubernetes Node objects and
-test-only direct Pod placement; production anti-affinity is unchanged. A unit
-fixture covers discovery indexing for 500 brokers. No 500-broker deployment or
-load test is part of the functional gate.
+test-only direct Pod placement. Production anti-affinity is unchanged.
+With the local-path provisioner, the test simulates the storage provider's
+[capacity acknowledgement](docs/operations/kubernetes.md#release-verification).
+A unit fixture covers discovery indexing for 500 brokers. No 500-broker
+deployment or load test is part of the functional gate.
 
 For a long-running message ledger, run the Go client in `tests/soak` with the
 Discovery HTTP endpoint and direct Broker TCP endpoints. It creates the new
@@ -848,6 +854,10 @@ delete boundaries. Reopened stores are checked against an acknowledged-message
 ledger; ambiguous pre-ACK writes may duplicate, but acknowledged entries may
 not be missing. Injection code is available only under the compile-time
 `crash-injection` test feature and is absent from normal release behavior.
+
+The Channel state-machine test replays saved regression seeds before generating
+new operations. It checks the number of in-flight messages and the delivery
+token for each one after every step, including requeue and checkpoint recovery.
 
 The fuzz smoke matrix covers protocol, compression, storage records, channel
 WAL/checkpoint replay, topic manifests, proxy HTTP metadata, and discovery

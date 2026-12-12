@@ -17,10 +17,10 @@ jobs:
       - uses: actions/checkout@v4
       - name: Audit dependencies and licenses (cargo-deny)
         uses: EmbarkStudios/cargo-deny-action@v2
-      - name: Verify soak harness unit tests
+      - name: Verify Go soak and compatibility harnesses
         run: |
-          cd tests/soak
-          go test -race -v ./...
+          (cd tests/soak && go test -race -v ./...)
+          (cd tests/compat/go && go test -mod=vendor -race -v ./...)
       - name: Validate Grafana dashboard JSON
         run: jq empty deploy/monitoring/grafana-dashboard.json
 
