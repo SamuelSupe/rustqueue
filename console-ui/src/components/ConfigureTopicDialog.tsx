@@ -2,6 +2,7 @@ import { Modal, Select, SelectItem, TextInput } from '@carbon/react';
 import { useEffect, useState } from 'react';
 import type { ManagementAction, Topic } from '../api/types';
 import { useI18n } from '../i18n';
+import { parsePositiveSafeInteger } from '../utils/format';
 
 interface Props {
   topic?: Topic;
@@ -20,8 +21,8 @@ export function ConfigureTopicDialog({ topic, onClose, onContinue }: Props) {
   }, [topic]);
 
   if (!topic) return null;
-  const ttl = Number(ttlSeconds);
-  const valid = deliveryMode === 'RELIABLE' || (Number.isInteger(ttl) && ttl > 0);
+  const ttl = parsePositiveSafeInteger(ttlSeconds);
+  const valid = deliveryMode === 'RELIABLE' || ttl !== undefined;
   const submit = () => onContinue({
     kind: 'topic',
     action: 'configure',
@@ -47,7 +48,7 @@ export function ConfigureTopicDialog({ topic, onClose, onContinue }: Props) {
           <SelectItem value="TTL_DISCARD" text={t('topics.mode.ttlDiscard')} />
         </Select>
         {deliveryMode === 'TTL_DISCARD' && (
-          <TextInput id="configure-topic-ttl" type="number" min={1} labelText={t('topics.messageTtlSeconds')} helperText={t('topics.ttlHint')} value={ttlSeconds} onChange={(event) => setTtlSeconds(event.target.value)} />
+          <TextInput id="configure-topic-ttl" type="number" min={1} max={Number.MAX_SAFE_INTEGER} labelText={t('topics.messageTtlSeconds')} helperText={t('topics.ttlHint')} value={ttlSeconds} onChange={(event) => setTtlSeconds(event.target.value)} />
         )}
       </div>
     </Modal>

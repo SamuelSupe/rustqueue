@@ -1,11 +1,15 @@
 use crate::app::AppState;
+use crate::management::authorize_read;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-pub async fn snapshot(State(state): State<AppState>) -> Response {
+pub async fn snapshot(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(error) = authorize_read(&state, &headers).await {
+        return error.into_response();
+    }
     match state.live.snapshot() {
         Some(snapshot) => Json(snapshot).into_response(),
         None => (

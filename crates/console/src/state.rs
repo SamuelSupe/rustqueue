@@ -1,10 +1,10 @@
 use crate::model::{RawCounters, Snapshot, TrendSample};
 use std::collections::VecDeque;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub struct LiveState {
-    latest: RwLock<Option<Snapshot>>,
+    latest: RwLock<Option<Arc<Snapshot>>>,
     history: Mutex<History>,
     last_success: Mutex<Option<Instant>>,
 }
@@ -66,11 +66,11 @@ impl LiveState {
             history.samples.pop_front();
         }
         snapshot.history = history.samples.iter().cloned().collect();
-        *self.latest.write().expect("snapshot lock poisoned") = Some(snapshot);
+        *self.latest.write().expect("snapshot lock poisoned") = Some(Arc::new(snapshot));
         *self.last_success.lock().expect("freshness lock poisoned") = Some(Instant::now());
     }
 
-    pub fn snapshot(&self) -> Option<Snapshot> {
+    pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.latest.read().expect("snapshot lock poisoned").clone()
     }
 
@@ -81,6 +81,7 @@ impl LiveState {
             .expect("snapshot lock poisoned")
             .as_mut()
         {
+            let snapshot = Arc::make_mut(snapshot);
             snapshot.complete = false;
             snapshot.errors = vec![detail];
         }

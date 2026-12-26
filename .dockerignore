@@ -4,6 +4,7 @@ fuzz/corpus
 fuzz/artifacts
 data
 certs
+deploy/dev-certs
 benchmarks/results
 console-ui/node_modules
 .DS_Store

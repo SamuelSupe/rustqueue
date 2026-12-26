@@ -1,10 +1,14 @@
 use rand::distributions::{Alphanumeric, DistString};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 1_024;
 const MAX_CHALLENGES_PER_SESSION: usize = 64;
+const UNLOCK_RATE_LIMIT_MAX: usize = 10;
+const UNLOCK_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_UNLOCK_IPS: usize = 4_096;
 
 #[derive(Clone, Debug)]
 pub struct SessionView {
@@ -32,6 +36,7 @@ pub struct ActionChallenge {
 pub struct SessionStore {
     ttl: Duration,
     inner: Mutex<HashMap<String, Session>>,
+    unlock_attempts: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
 }
 
 struct Session {
@@ -45,26 +50,64 @@ impl SessionStore {
         Self {
             ttl,
             inner: Mutex::new(HashMap::new()),
+            unlock_attempts: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn create(&self) -> (String, SessionView) {
+    pub fn check_unlock_rate_limit(&self, peer_ip: IpAddr) -> bool {
+        self.check_unlock_rate_limit_at(peer_ip, Instant::now())
+    }
+
+    fn check_unlock_rate_limit_at(&self, peer_ip: IpAddr, now: Instant) -> bool {
+        let mut attempts = self
+            .unlock_attempts
+            .lock()
+            .expect("unlock rate limiter lock poisoned");
+        if attempts.len() >= MAX_TRACKED_UNLOCK_IPS && !attempts.contains_key(&peer_ip) {
+            attempts.retain(|_, window| {
+                while window
+                    .front()
+                    .is_some_and(|at| now.saturating_duration_since(*at) >= UNLOCK_RATE_WINDOW)
+                {
+                    window.pop_front();
+                }
+                !window.is_empty()
+            });
+            if attempts.len() >= MAX_TRACKED_UNLOCK_IPS {
+                if let Some(oldest_ip) = attempts
+                    .iter()
+                    .min_by_key(|(_, window)| window.back().copied())
+                    .map(|(ip, _)| *ip)
+                {
+                    attempts.remove(&oldest_ip);
+                }
+            }
+        }
+        let window = attempts.entry(peer_ip).or_default();
+        while window
+            .front()
+            .is_some_and(|at| now.saturating_duration_since(*at) >= UNLOCK_RATE_WINDOW)
+        {
+            window.pop_front();
+        }
+        if window.len() >= UNLOCK_RATE_LIMIT_MAX {
+            return false;
+        }
+        window.push_back(now);
+        true
+    }
+
+    pub fn create(&self) -> Option<(String, SessionView)> {
+        let mut sessions = self.inner.lock().expect("session lock poisoned");
+        purge_expired(&mut sessions);
+        if sessions.len() >= MAX_SESSIONS {
+            return None;
+        }
         let id = random_token(48);
         let view = SessionView {
             csrf: random_token(48),
             expires_at_ms: now_ms().saturating_add(self.ttl.as_millis() as u64),
         };
-        let mut sessions = self.inner.lock().expect("session lock poisoned");
-        purge_expired(&mut sessions);
-        if sessions.len() >= MAX_SESSIONS {
-            if let Some(oldest) = sessions
-                .iter()
-                .min_by_key(|(_, session)| session.expires_at_ms)
-                .map(|(id, _)| id.clone())
-            {
-                sessions.remove(&oldest);
-            }
-        }
         sessions.insert(
             id.clone(),
             Session {
@@ -73,7 +116,7 @@ impl SessionStore {
                 challenges: HashMap::new(),
             },
         );
-        (id, view)
+        Some((id, view))
     }
 
     pub fn get(&self, id: &str) -> Option<SessionView> {
@@ -152,7 +195,7 @@ mod tests {
     #[test]
     fn session_expiry_is_not_extended_by_reads() {
         let store = SessionStore::new(Duration::from_secs(60));
-        let (id, original) = store.create();
+        let (id, original) = store.create().unwrap();
         assert_eq!(
             store.get(&id).unwrap().expires_at_ms,
             original.expires_at_ms
@@ -166,7 +209,7 @@ mod tests {
     #[test]
     fn challenges_are_single_use() {
         let store = SessionStore::new(Duration::from_secs(60));
-        let (id, _) = store.create();
+        let (id, _) = store.create().unwrap();
         let challenge = store
             .issue_challenge(
                 &id,
@@ -192,19 +235,31 @@ mod tests {
     }
 
     #[test]
-    fn sessions_and_challenges_are_bounded() {
+    fn sessions_and_challenges_are_bounded_without_evicting_active_sessions() {
         let store = SessionStore::new(Duration::from_secs(60));
-        for _ in 0..(MAX_SESSIONS + 32) {
-            store.create();
+        let (first_id, _) = store.create().unwrap();
+        for _ in 1..MAX_SESSIONS {
+            assert!(store.create().is_some());
+        }
+        for _ in 0..32 {
+            assert!(
+                store.create().is_none(),
+                "full session store must reject new sessions rather than evicting live ones"
+            );
         }
         assert_eq!(
             store.inner.lock().expect("session lock poisoned").len(),
             MAX_SESSIONS
         );
+        assert!(
+            store.get(&first_id).is_some(),
+            "first active session must not be evicted"
+        );
 
-        let (id, _) = store.create();
+        let challenge_store = SessionStore::new(Duration::from_secs(60));
+        let (id, _) = challenge_store.create().unwrap();
         for ordinal in 0..(MAX_CHALLENGES_PER_SESSION + 8) {
-            store
+            challenge_store
                 .issue_challenge(
                     &id,
                     ActionChallenge {
@@ -226,7 +281,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            store
+            challenge_store
                 .inner
                 .lock()
                 .expect("session lock poisoned")
@@ -236,5 +291,17 @@ mod tests {
                 .len(),
             MAX_CHALLENGES_PER_SESSION
         );
+    }
+
+    #[test]
+    fn unlock_rate_limiter_enforces_per_ip_window() {
+        let store = SessionStore::new(Duration::from_secs(60));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let start = Instant::now();
+        for _ in 0..UNLOCK_RATE_LIMIT_MAX {
+            assert!(store.check_unlock_rate_limit_at(ip, start));
+        }
+        assert!(!store.check_unlock_rate_limit_at(ip, start + Duration::from_secs(1)));
+        assert!(store.check_unlock_rate_limit_at(ip, start + UNLOCK_RATE_WINDOW));
     }
 }

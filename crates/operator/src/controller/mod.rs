@@ -132,6 +132,13 @@ async fn reconcile_inner(
     cluster: Arc<RustQueue>,
     context: Arc<ContextData>,
 ) -> anyhow::Result<Action> {
+    if is_terminating(&cluster) {
+        tracing::debug!(
+            cluster = %cluster.name_any(),
+            "RustQueue is terminating; skipping reconciliation"
+        );
+        return Ok(Action::await_change());
+    }
     let active_feature_floor = previous_feature_level(&cluster);
     validate(&cluster, active_feature_floor)?;
     let mut cluster = with_storage_feature_floor(cluster, active_feature_floor);
@@ -250,65 +257,130 @@ async fn reconcile_inner(
     }
 
     let mut active_feature_level = previous_feature_level(&cluster);
+    let mut broker_preflight_pending: Option<String> = None;
     if current > 0 {
         let broker_preflight =
             preflight::current_brokers(&context, &cluster, &namespace, &auth).await?;
-        if let preflight::Outcome::Ready {
-            active_feature_level: active,
-        } = &broker_preflight
-        {
-            let lifted = *active > active_feature_level;
-            active_feature_level = *active;
-            cluster = with_storage_feature_floor(cluster, active_feature_level);
-            validate(&cluster, active_feature_level)?;
-            if lifted {
-                // Re-verify the target image against the live PVC feature floor
-                // so a stale or reset status cannot bypass the rollback fence.
-                let recheck =
-                    preflight::target_image(&context, &cluster, &namespace, &effective_image)
-                        .await?;
+        match &broker_preflight {
+            preflight::Outcome::Ready {
+                active_feature_level: active,
+            } => {
+                let lifted = *active > active_feature_level;
+                active_feature_level = *active;
+                cluster = with_storage_feature_floor(cluster, active_feature_level);
+                validate(&cluster, active_feature_level)?;
+                if lifted {
+                    // Re-verify the target image against the live PVC feature floor
+                    // so a stale or reset status cannot bypass the rollback fence.
+                    let recheck =
+                        preflight::target_image(&context, &cluster, &namespace, &effective_image)
+                            .await?;
+                    if preflight_status(
+                        &context,
+                        &cluster,
+                        desired,
+                        current,
+                        &effective_image,
+                        &recheck,
+                    )
+                    .await?
+                    {
+                        return Ok(Action::requeue(Duration::from_secs(5)));
+                    }
+                }
+            }
+            preflight::Outcome::Partial {
+                active_feature_level: active,
+                reason,
+            } => {
+                let lifted = *active > active_feature_level;
+                active_feature_level = active_feature_level.max(*active);
+                cluster = with_storage_feature_floor(cluster, active_feature_level);
+                validate(&cluster, active_feature_level)?;
+                if lifted {
+                    let recheck =
+                        preflight::target_image(&context, &cluster, &namespace, &effective_image)
+                            .await?;
+                    if preflight_status(
+                        &context,
+                        &cluster,
+                        desired,
+                        current,
+                        &effective_image,
+                        &recheck,
+                    )
+                    .await?
+                    {
+                        return Ok(Action::requeue(Duration::from_secs(5)));
+                    }
+                }
+                if should_block_apply_on_partial_preflight(
+                    cluster.spec.storage_feature_level,
+                    active_feature_level,
+                ) {
+                    recover_active_runtime(
+                        &context,
+                        &cluster,
+                        &namespace,
+                        &auth,
+                        current_set.as_ref(),
+                        current_discovery.as_ref(),
+                        current_discovery_service.as_ref(),
+                        current_gateways_active,
+                    )
+                    .await?;
+                    let pending = preflight::Outcome::Pending(reason.clone());
+                    if preflight_status(
+                        &context,
+                        &cluster,
+                        desired,
+                        current,
+                        &effective_image,
+                        &pending,
+                    )
+                    .await?
+                    {
+                        return Ok(Action::requeue(Duration::from_secs(5)));
+                    }
+                }
+                tracing::warn!(
+                    cluster = %cluster.name_any(),
+                    %reason,
+                    "proceeding with resource reconciliation while some Brokers are unreachable; disruptive rollouts remain gated"
+                );
+                broker_preflight_pending = Some(reason.clone());
+            }
+            preflight::Outcome::Pending(_) | preflight::Outcome::Blocked(_) => {
+                recover_active_runtime(
+                    &context,
+                    &cluster,
+                    &namespace,
+                    &auth,
+                    current_set.as_ref(),
+                    current_discovery.as_ref(),
+                    current_discovery_service.as_ref(),
+                    current_gateways_active,
+                )
+                .await?;
                 if preflight_status(
                     &context,
                     &cluster,
                     desired,
                     current,
                     &effective_image,
-                    &recheck,
+                    &broker_preflight,
                 )
                 .await?
                 {
                     return Ok(Action::requeue(Duration::from_secs(5)));
                 }
             }
-        } else {
-            recover_active_runtime(
-                &context,
-                &cluster,
-                &namespace,
-                &auth,
-                current_set.as_ref(),
-                current_discovery.as_ref(),
-                current_discovery_service.as_ref(),
-                current_gateways_active,
-            )
-            .await?;
-            if preflight_status(
-                &context,
-                &cluster,
-                desired,
-                current,
-                &effective_image,
-                &broker_preflight,
-            )
-            .await?
-            {
-                return Ok(Action::requeue(Duration::from_secs(5)));
-            }
         }
     }
     preflight::cleanup_old_probes(&context, &cluster, &namespace, &effective_image).await?;
 
-    let storage = storage::reconcile(&context.client, &cluster, &namespace, desired).await?;
+    let storage =
+        storage::reconcile(&context.client, &cluster, &namespace, current.max(desired)).await?;
     if storage.state != storage::StorageState::Ready {
         if current > 0 {
             recover_active_runtime(
@@ -520,6 +592,7 @@ async fn reconcile_inner(
         &revision,
         &effective_image,
         disruptions_allowed,
+        broker_preflight_pending,
     )
     .await?;
     let broker_health =
@@ -893,7 +966,7 @@ async fn preflight_status(
     outcome: &preflight::Outcome,
 ) -> anyhow::Result<bool> {
     let (phase, message, blocked) = match outcome {
-        preflight::Outcome::Ready { .. } => return Ok(false),
+        preflight::Outcome::Ready { .. } | preflight::Outcome::Partial { .. } => return Ok(false),
         preflight::Outcome::Pending(message) => ("Preflight", message, false),
         preflight::Outcome::Blocked(message) => ("PreflightBlocked", message, true),
     };
@@ -958,6 +1031,17 @@ async fn preflight_status(
     .build();
     apply::status(&context.client, cluster, status).await?;
     Ok(true)
+}
+
+fn is_terminating(cluster: &RustQueue) -> bool {
+    cluster.metadata.deletion_timestamp.is_some()
+}
+
+fn should_block_apply_on_partial_preflight(
+    requested_feature_level: u32,
+    active_feature_level: u32,
+) -> bool {
+    requested_feature_level > active_feature_level
 }
 
 fn previous_feature_level(cluster: &RustQueue) -> u32 {
@@ -1674,5 +1758,29 @@ mod tests {
         assert_eq!(ordinary_desired_brokers(7, 3, 10), 7);
         assert_eq!(ordinary_desired_brokers(12, 3, 10), 10);
         assert_eq!(ordinary_desired_brokers(usize::MAX, 3, 10), 10);
+    }
+
+    #[test]
+    fn terminating_clusters_short_circuit_reconciliation() {
+        let mut cluster: RustQueue = serde_json::from_value(serde_json::json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {"image": "rustqueue:test"}
+        }))
+        .unwrap();
+        assert!(!is_terminating(&cluster));
+        cluster.metadata.deletion_timestamp =
+            Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                k8s_openapi::jiff::Timestamp::now(),
+            ));
+        assert!(is_terminating(&cluster));
+    }
+
+    #[test]
+    fn partial_preflight_blocks_feature_upgrades_but_allows_repair_and_rollback() {
+        assert!(!should_block_apply_on_partial_preflight(1, 1));
+        assert!(!should_block_apply_on_partial_preflight(2, 2));
+        assert!(should_block_apply_on_partial_preflight(2, 1));
     }
 }

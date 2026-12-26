@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const MAX_BROKER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Parser)]
 #[command(version, about = "Operate a Kubernetes RustQueue cluster")]
 struct Cli {
@@ -237,9 +239,8 @@ async fn fanout(
                 .bearer_auth(token)
                 .send()
                 .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await?;
+                .error_for_status()?;
+            let response = read_json_bounded(response, MAX_BROKER_RESPONSE_BYTES).await?;
             Ok::<_, anyhow::Error>((pod_name, response))
         }
     }))
@@ -294,6 +295,26 @@ fn is_ready(pod: &Pod) -> bool {
 
 fn origin(ip: &str) -> String {
     rustqueue_telemetry::http_origin(ip, 4151)
+}
+
+async fn read_json_bounded(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Value> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        bail!("broker response exceeded {max_bytes} byte limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("broker response exceeded {max_bytes} byte limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).context("parse broker JSON response")
 }
 
 fn unix_nanos() -> u128 {
@@ -609,10 +630,10 @@ fn evaluate_doctor(
             cluster.spec.auth_http_addresses.len()
         )
     };
-    let netpol_summary = if cluster.spec.network_policy.restrict_ingress
-        || cluster.spec.kodo_compatibility.enabled
-    {
+    let netpol_summary = if cluster.spec.network_policy.restrict_ingress {
         "ingress=restricted"
+    } else if cluster.spec.kodo_compatibility.enabled {
+        "ingress=partial(kodo-gateway-only; broker-http/discovery/proxy cluster-wide)"
     } else {
         "ingress=cluster-wide"
     };
@@ -621,7 +642,6 @@ fn evaluate_doctor(
         status: if cluster.spec.client_tls_secret_name.is_none()
             && cluster.spec.auth_http_addresses.is_empty()
             && !cluster.spec.network_policy.restrict_ingress
-            && !cluster.spec.kodo_compatibility.enabled
         {
             CheckSeverity::Warn
         } else {
@@ -824,5 +844,54 @@ mod tests {
                 .status,
             CheckSeverity::Warn
         );
+    }
+
+    #[test]
+    fn doctor_warns_when_kodo_enabled_without_restrict_ingress_tls_or_auth() {
+        let mut cluster = sample_cluster("Ready", 3, 3);
+        cluster.spec.client_tls_secret_name = None;
+        cluster.spec.client_tls.required = false;
+        cluster.spec.client_tls.require_client_certificate = false;
+        cluster.spec.network_policy.restrict_ingress = false;
+        cluster.spec.kodo_compatibility.enabled = true;
+
+        let report = evaluate_doctor("rustqueue", "rustqueue", &cluster, &[], &[], None);
+        let security = report
+            .checks
+            .iter()
+            .find(|c| c.name == "security_posture")
+            .unwrap();
+        assert_eq!(security.status, CheckSeverity::Warn);
+        assert!(security.detail.contains("ingress=partial"));
+    }
+
+    #[tokio::test]
+    async fn read_json_bounded_rejects_oversized_broker_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let payload = format!("{{\"blob\":\"{}\"}}", "a".repeat(2048));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/v1/stats"))
+            .send()
+            .await
+            .unwrap();
+        let err = read_json_bounded(resp, 512).await.unwrap_err();
+        assert!(err.to_string().contains("byte limit"));
+        let _ = server.await;
     }
 }

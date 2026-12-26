@@ -83,7 +83,7 @@ export interface BrokerObservation {
       rejected_workers?: number;
     };
     latency: Record<string, Histogram>;
-    topics: TopicStats[];
+    topics?: TopicStats[];
   };
   limits: {
     max_message_bytes: number;
@@ -111,6 +111,7 @@ export interface Broker {
   image_id: string;
   started_at?: string;
   pvc?: Pvc;
+  stored_messages?: number;
   observation?: BrokerObservation;
   error?: string;
 }
@@ -256,6 +257,7 @@ export interface Snapshot {
 export interface ManagementStatus {
   enabled: boolean;
   unlocked: boolean;
+  auth_required?: boolean;
   expires_at_ms?: number;
   csrf_token?: string;
   confirmation: string;

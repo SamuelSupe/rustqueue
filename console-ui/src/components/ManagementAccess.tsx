@@ -8,7 +8,7 @@ interface Props {
   status?: ManagementStatus;
   busy: boolean;
   error?: string;
-  onUnlock: (confirmation: string) => Promise<void>;
+  onUnlock: (confirmation: string, authToken?: string) => Promise<void>;
   onLock: () => Promise<void>;
 }
 
@@ -16,11 +16,22 @@ export function ManagementAccess({ status, busy, error, onUnlock, onLock }: Prop
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [confirmation, setConfirmation] = useState('');
+  const [authToken, setAuthToken] = useState('');
   const expected = status?.confirmation || '';
-  const submit = async () => {
-    await onUnlock(confirmation);
-    setConfirmation('');
+  const authRequired = Boolean(status?.auth_required);
+  const close = () => {
+    setAuthToken('');
     setOpen(false);
+  };
+  const submit = async () => {
+    try {
+      await onUnlock(confirmation, authRequired ? authToken : undefined);
+      setConfirmation('');
+      setAuthToken('');
+      setOpen(false);
+    } catch {
+      // Error feedback is already tracked via management error state.
+    }
   };
 
   if (!status?.enabled) {
@@ -37,22 +48,23 @@ export function ManagementAccess({ status, busy, error, onUnlock, onLock }: Prop
           </div>
         </div>
         {status.unlocked ? (
-          <Button size="sm" kind="ghost" disabled={busy} onClick={() => void onLock()}>{t('management.lock')}</Button>
+          <Button size="sm" kind="ghost" disabled={busy} onClick={() => void onLock().catch(() => {})}>{t('management.lock')}</Button>
         ) : (
           <Button size="sm" kind="primary" disabled={busy} onClick={() => setOpen(true)}>{t('management.unlock')}</Button>
         )}
       </div>
-      {error && <InlineNotification className="management-notice" kind="error" lowContrast hideCloseButton title={t('management.failed')} subtitle={error} />}
+      {!open && error && <InlineNotification className="management-notice" kind="error" lowContrast hideCloseButton title={t('management.failed')} subtitle={error} />}
       <Modal
         open={open}
         modalHeading={t('management.unlockTitle')}
         primaryButtonText={t('management.unlock')}
         secondaryButtonText={t('action.cancel')}
-        primaryButtonDisabled={busy || confirmation !== expected}
-        onRequestClose={() => setOpen(false)}
+        primaryButtonDisabled={busy || confirmation !== expected || (authRequired && !authToken)}
+        onRequestClose={close}
         onRequestSubmit={() => void submit()}
       >
         <p className="modal-copy">{t('management.unlockHint')}</p>
+        {open && error && <InlineNotification className="management-notice" kind="error" lowContrast hideCloseButton title={t('management.failed')} subtitle={error} />}
         <TextInput
           id="management-unlock-confirmation"
           labelText={t('management.typeScope')}
@@ -61,6 +73,17 @@ export function ManagementAccess({ status, busy, error, onUnlock, onLock }: Prop
           autoComplete="off"
           onChange={(event) => setConfirmation(event.target.value)}
         />
+        {authRequired && (
+          <TextInput
+            id="management-unlock-auth-token"
+            type="password"
+            labelText={t('management.authToken')}
+            helperText={t('management.authTokenHint')}
+            value={authToken}
+            autoComplete="off"
+            onChange={(event) => setAuthToken(event.target.value)}
+          />
+        )}
       </Modal>
     </>
   );

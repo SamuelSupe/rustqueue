@@ -175,6 +175,9 @@ pub(super) async fn status(
     cluster: &RustQueue,
     status: RustQueueStatus,
 ) -> anyhow::Result<()> {
+    if !status_changed(cluster, &status) {
+        return Ok(());
+    }
     let namespace = cluster.namespace().expect("validated namespace");
     Api::<RustQueue>::namespaced(client.clone(), &namespace)
         .patch_status(
@@ -184,6 +187,10 @@ pub(super) async fn status(
         )
         .await?;
     Ok(())
+}
+
+fn status_changed(cluster: &RustQueue, next: &RustQueueStatus) -> bool {
+    cluster.status.as_ref() != Some(next)
 }
 
 #[cfg(test)]
@@ -207,5 +214,32 @@ mod tests {
         assert!(controlled_by(&metadata, Some("queue-uid")));
         assert!(!controlled_by(&metadata, Some("other-uid")));
         assert!(!controlled_by(&metadata, None));
+    }
+
+    #[test]
+    fn unchanged_status_does_not_trigger_patch() {
+        let status = RustQueueStatus {
+            observed_generation: Some(2),
+            desired_brokers: 3,
+            ready_brokers: 3,
+            phase: "Ready".into(),
+            message: "ok".into(),
+            active_storage_feature_level: 1,
+            ..Default::default()
+        };
+        let mut cluster: RustQueue = serde_json::from_value(json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {"image": "rustqueue:test"}
+        }))
+        .unwrap();
+        assert!(status_changed(&cluster, &status));
+        cluster.status = Some(status.clone());
+        assert!(!status_changed(&cluster, &status));
+
+        let mut updated = status;
+        updated.ready_brokers = 2;
+        assert!(status_changed(&cluster, &updated));
     }
 }

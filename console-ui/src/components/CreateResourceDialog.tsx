@@ -2,6 +2,7 @@ import { Modal, Select, SelectItem, TextInput } from '@carbon/react';
 import { useEffect, useState } from 'react';
 import type { ManagementAction } from '../api/types';
 import { useI18n } from '../i18n';
+import { parsePositiveSafeInteger } from '../utils/format';
 
 interface Props {
   open: boolean;
@@ -23,8 +24,8 @@ export function CreateResourceDialog({ open, kind, topic, onClose, onContinue }:
       setTtlSeconds('');
     }
   }, [open]);
-  const ttl = Number(ttlSeconds);
-  const policyValid = kind !== 'topic' || deliveryMode === 'RELIABLE' || (Number.isInteger(ttl) && ttl > 0);
+  const ttl = parsePositiveSafeInteger(ttlSeconds);
+  const policyValid = kind !== 'topic' || deliveryMode === 'RELIABLE' || ttl !== undefined;
   const valid = /^[.A-Za-z0-9_-]{1,64}$/.test(name) && !name.endsWith('#ephemeral') && policyValid;
   const submit = () => {
     onContinue(kind === 'topic'
@@ -62,7 +63,7 @@ export function CreateResourceDialog({ open, kind, topic, onClose, onContinue }:
             <SelectItem value="TTL_DISCARD" text={t('topics.mode.ttlDiscard')} />
           </Select>
           {deliveryMode === 'TTL_DISCARD' && (
-            <TextInput id="create-topic-ttl" type="number" min={1} labelText={t('topics.messageTtlSeconds')} helperText={t('topics.ttlHint')} value={ttlSeconds} onChange={(event) => setTtlSeconds(event.target.value)} />
+            <TextInput id="create-topic-ttl" type="number" min={1} max={Number.MAX_SAFE_INTEGER} labelText={t('topics.messageTtlSeconds')} helperText={t('topics.ttlHint')} value={ttlSeconds} onChange={(event) => setTtlSeconds(event.target.value)} />
           )}
         </div>
       )}

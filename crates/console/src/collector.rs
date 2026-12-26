@@ -130,7 +130,7 @@ impl Collector {
 
 fn build_snapshot(
     cluster: &RustQueue,
-    brokers: Vec<BrokerView>,
+    mut brokers: Vec<BrokerView>,
     events: Vec<Event>,
 ) -> (Snapshot, RawCounters) {
     let status = cluster.status.clone().unwrap_or_default();
@@ -143,7 +143,7 @@ fn build_snapshot(
     let mut errors = Vec::new();
     let mut topics = BTreeMap::<String, TopicAggregate>::new();
 
-    for broker in &brokers {
+    for broker in &mut brokers {
         let Some(observation) = &broker.observation else {
             errors.push(format!(
                 "{}: {}",
@@ -155,6 +155,12 @@ fn build_snapshot(
         counters.membership = counters.membership.rotate_left(7) ^ observation.node.id;
         accumulate_runtime(&mut summary, &mut counters, &observation.runtime);
         accumulate_storage(&mut storage, &broker.name, observation);
+        broker.stored_messages = observation
+            .queue
+            .topics
+            .iter()
+            .map(|topic| topic.message_count)
+            .fold(0u64, u64::saturating_add);
         for topic in &observation.queue.topics {
             topics
                 .entry(topic.name.clone())
@@ -451,3 +457,55 @@ fn anomalies(cluster: &RustQueue, brokers: &[BrokerView], errors: &[String]) -> 
 }
 
 use crate::session::now_ms;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_serialization_omits_duplicate_per_broker_topic_catalog_and_exposes_stored_messages()
+    {
+        let cluster: RustQueue = serde_json::from_value(serde_json::json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "default"},
+            "spec": {"image": "rustqueue:test"}
+        }))
+        .unwrap();
+        let mut observation = BrokerObservation::default();
+        Arc::make_mut(&mut observation.queue)
+            .topics
+            .push(rustqueue_queue::TopicStats {
+                name: "orders".into(),
+                paused: false,
+                delivery_mode: Default::default(),
+                message_ttl_seconds: None,
+                ttl_discarded_messages: 0,
+                published_count: 42,
+                message_count: 42,
+                segment_count: 1,
+                segment_bytes: 1024,
+                last_durable_position: 42,
+                unsynced_messages: 0,
+                unsynced_bytes: 0,
+                sync_lag_ms: 0,
+                channels: Vec::new(),
+            });
+        let broker = BrokerView {
+            name: "queue-0".into(),
+            observation: Some(observation),
+            ..Default::default()
+        };
+        let (snapshot, _) = build_snapshot(&cluster, vec![broker], Vec::new());
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["brokers"][0]["stored_messages"], 42);
+        assert!(
+            json["brokers"][0]["observation"]["queue"]
+                .get("topics")
+                .is_none(),
+            "broker observation summary must not duplicate the topic catalog"
+        );
+        assert_eq!(json["topics"][0]["name"], "orders");
+        assert_eq!(json["topics"][0]["stored_messages"], 42);
+    }
+}

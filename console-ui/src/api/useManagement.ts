@@ -6,12 +6,12 @@ export function useManagement() {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
 
-  const refreshStatus = useCallback(async () => {
+  const refreshStatus = useCallback(async (preserveError = false) => {
     try {
       setStatus(await request<ManagementStatus>('/api/v1/management'));
-      setError(undefined);
+      if (!preserveError) setError(undefined);
     } catch (value) {
-      setError(message(value));
+      if (!preserveError) setError(message(value));
     }
   }, []);
 
@@ -23,10 +23,11 @@ export function useManagement() {
     return () => window.clearTimeout(timer);
   }, [status?.expires_at_ms, refreshStatus]);
 
-  const unlock = useCallback(async (confirmation: string) => {
+  const unlock = useCallback(async (confirmation: string, authToken?: string) => {
     setBusy(true);
     try {
-      const next = await request<ManagementStatus>('/api/v1/management/unlock', { confirmation });
+      const payload = authToken ? { confirmation, auth_token: authToken } : { confirmation };
+      const next = await request<ManagementStatus>('/api/v1/management/unlock', payload);
       setStatus({ ...next, confirmation: status?.confirmation || confirmation });
       setError(undefined);
     } catch (value) {
@@ -43,6 +44,9 @@ export function useManagement() {
     try {
       await request('/api/v1/management/lock', {}, status.csrf_token);
       await refreshStatus();
+    } catch (value) {
+      setError(message(value));
+      await refreshStatus(true);
     } finally {
       setBusy(false);
     }
@@ -57,11 +61,12 @@ export function useManagement() {
       return value;
     } catch (value) {
       setError(message(value));
+      if (isUnauthorized(value)) await refreshStatus(true);
       throw value;
     } finally {
       setBusy(false);
     }
-  }, [status?.csrf_token]);
+  }, [refreshStatus, status?.csrf_token]);
 
   const apply = useCallback(async (action: ManagementAction, actionToken: string, confirmation: string) => {
     if (!status?.csrf_token) throw new Error('Management session is locked');
@@ -76,13 +81,29 @@ export function useManagement() {
       return value;
     } catch (value) {
       setError(message(value));
+      if (isUnauthorized(value)) await refreshStatus(true);
       throw value;
     } finally {
       setBusy(false);
     }
-  }, [status?.csrf_token]);
+  }, [refreshStatus, status?.csrf_token]);
 
   return { status, error, busy, unlock, lock, preview, apply, refreshStatus };
+}
+
+class ManagementRequestError extends Error {
+  status: number;
+  code?: string;
+
+  constructor(status: number, messageText: string, code?: string) {
+    super(messageText);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function isUnauthorized(value: unknown): boolean {
+  return value instanceof ManagementRequestError && (value.status === 401 || value.code === 'E_MANAGEMENT_LOCKED');
 }
 
 async function request<T = unknown>(path: string, body?: unknown, csrf?: string): Promise<T> {
@@ -97,7 +118,7 @@ async function request<T = unknown>(path: string, body?: unknown, csrf?: string)
   });
   if (!response.ok) {
     const value = await response.json().catch(() => ({ detail: response.statusText })) as { detail?: string; code?: string };
-    throw new Error(value.detail || value.code || `HTTP ${response.status}`);
+    throw new ManagementRequestError(response.status, value.detail || value.code || `HTTP ${response.status}`, value.code);
   }
   return response.json() as Promise<T>;
 }

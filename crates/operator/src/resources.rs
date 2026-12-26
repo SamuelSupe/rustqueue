@@ -178,7 +178,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                     "annotations": {"rustqueue.io/revision": revision}
                 },
                 "spec": {
-                    "serviceAccountName": service_account_name,
+                    "automountServiceAccountToken": false,
                     "terminationGracePeriodSeconds": 45,
                     "securityContext": hardened_pod_security_context(broker_seccomp, Some(65532)),
                     "nodeSelector": node_selector,
@@ -354,6 +354,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             "template": {
                 "metadata": {"labels": labels_for(&labels, "proxy"), "annotations": {"rustqueue.io/revision": revision}},
                 "spec": {
+                    "automountServiceAccountToken": false,
                     "nodeSelector": cluster.spec.proxy_node_selector,
                     "terminationGracePeriodSeconds": 45,
                     "securityContext": hardened_pod_security_context(json!({"type": "RuntimeDefault"}), None),
@@ -390,7 +391,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                 owner: owner.clone(),
                 labels: &labels,
                 discovery_name: &discovery_name,
-                service_account_name: &service_account_name,
+                secret_name: input.secret_name,
             })
         })
         .transpose()?;
@@ -409,22 +410,11 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             Some(resources.network_policy),
         )
     });
-    let broker_ingress = if cluster.spec.kodo_compatibility.enabled {
-        vec![
-            json!({
-                "from": [
-                    {"podSelector": {"matchLabels": {"app.kubernetes.io/instance": name}}},
-                    kodo::allowed_peer(cluster)
-                ],
-                "ports": [{"protocol": "TCP", "port": 4150}]
-            }),
-            json!({
-                "from": [{"namespaceSelector": {}}],
-                "ports": [{"protocol": "TCP", "port": 4151}]
-            }),
-        ]
-    } else if cluster.spec.network_policy.restrict_ingress {
+    let broker_ingress = if cluster.spec.network_policy.restrict_ingress {
         let mut peers = internal_control_peers(&name);
+        if cluster.spec.kodo_compatibility.enabled {
+            peers.push(kodo::allowed_peer(cluster));
+        }
         if let Some(peer) = configured_client_peer(&cluster.spec.network_policy) {
             peers.push(peer);
         }
@@ -451,6 +441,38 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             }));
         }
         rules
+    } else if cluster.spec.kodo_compatibility.enabled {
+        let mut rules = vec![json!({
+            "from": [
+                {"podSelector": {"matchLabels": {"app.kubernetes.io/instance": name}}},
+                kodo::allowed_peer(cluster)
+            ],
+            "ports": [{"protocol": "TCP", "port": 4150}]
+        })];
+        if !cluster
+            .spec
+            .network_policy
+            .metrics_namespace_selector
+            .is_empty()
+        {
+            let mut http_peers = internal_control_peers(&name);
+            http_peers.push(kodo::allowed_peer(cluster));
+            http_peers.push(json!({
+                "namespaceSelector": {
+                    "matchLabels": cluster.spec.network_policy.metrics_namespace_selector
+                }
+            }));
+            rules.push(json!({
+                "from": http_peers,
+                "ports": [{"protocol": "TCP", "port": 4151}]
+            }));
+        } else {
+            rules.push(json!({
+                "from": [{"namespaceSelector": {}}],
+                "ports": [{"protocol": "TCP", "port": 4151}]
+            }));
+        }
+        rules
     } else {
         vec![json!({
             "from": [{"namespaceSelector": {}}],
@@ -469,10 +491,11 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
             "ingress": broker_ingress
         }
     }))?;
-    let runtime_ingress = if !cluster.spec.kodo_compatibility.enabled
-        && cluster.spec.network_policy.restrict_ingress
-    {
+    let runtime_ingress = if cluster.spec.network_policy.restrict_ingress {
         let mut peers = internal_control_peers(&name);
+        if cluster.spec.kodo_compatibility.enabled {
+            peers.push(kodo::allowed_peer(cluster));
+        }
         if let Some(peer) = configured_client_peer(&cluster.spec.network_policy) {
             peers.push(peer);
         }
@@ -632,8 +655,13 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
         cluster.spec.console_management_enabled,
     );
     if cluster.spec.client_tls_secret_name.is_some() {
+        let client_ca = if cluster.spec.client_tls.require_client_certificate {
+            "client_ca_file = \"/run/tls/rustqueue/ca.crt\"\n"
+        } else {
+            ""
+        };
         output.push_str(&format!(
-            "\n[security.tls]\ncertificate_file = \"/run/tls/rustqueue/tls.crt\"\nprivate_key_file = \"/run/tls/rustqueue/tls.key\"\nclient_ca_file = \"/run/tls/rustqueue/ca.crt\"\nrequire_client_certificate = {}\nrequired = {}\n",
+            "\n[security.tls]\ncertificate_file = \"/run/tls/rustqueue/tls.crt\"\nprivate_key_file = \"/run/tls/rustqueue/tls.key\"\n{client_ca}require_client_certificate = {}\nrequired = {}\n",
             cluster.spec.client_tls.require_client_certificate,
             cluster.spec.client_tls.required,
         ));
@@ -641,7 +669,7 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
     output
 }
 
-fn internal_control_peers(instance_name: &str) -> Vec<Value> {
+pub(crate) fn internal_control_peers(instance_name: &str) -> Vec<Value> {
     vec![
         json!({"podSelector": {"matchLabels": {"app.kubernetes.io/instance": instance_name}}}),
         json!({"podSelector": {"matchLabels": {
@@ -1280,10 +1308,31 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|variable| {
-                    variable["name"] != "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE"
-                        && variable["name"] != "RUSTQUEUE_REGISTRY_TOKEN_FILE"
+                .all(|variable| variable["name"] != "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE")
+        );
+        assert!(
+            gateway_value["spec"]["template"]["spec"]["containers"][0]["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|variable| {
+                    variable["name"] == "RUSTQUEUE_REGISTRY_TOKEN_FILE"
+                        && variable["value"] == "/run/secrets/rustqueue/registry-token"
                 })
+        );
+        assert_eq!(
+            gateway_value["spec"]["template"]["spec"]["containers"][0]["volumeMounts"],
+            json!([{"name": "auth", "mountPath": "/run/secrets/rustqueue", "readOnly": true}])
+        );
+        assert_eq!(
+            gateway_value["spec"]["template"]["spec"]["volumes"],
+            json!([{
+                "name": "auth",
+                "secret": {
+                    "secretName": "queue-auth",
+                    "items": [{"key": "registry-token", "path": "registry-token"}]
+                }
+            }])
         );
         assert_eq!(
             resources
@@ -1381,12 +1430,28 @@ mod tests {
         let gateway = resources.kodo_gateway.take().unwrap();
         assert_eq!(gateway.spec.as_ref().unwrap().replicas, Some(0));
         let pod = gateway.spec.unwrap().template.spec.unwrap();
-        assert!(pod.volumes.unwrap().is_empty());
+        let volumes = pod.volumes.unwrap();
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].name, "auth");
+        let secret_volume = volumes[0].secret.as_ref().unwrap();
+        assert_eq!(secret_volume.secret_name.as_deref(), Some("queue-auth"));
+        let items = secret_volume.items.as_ref().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "registry-token");
+        assert_eq!(items[0].path, "registry-token");
         let container = pod.containers.first().unwrap();
-        assert!(container.volume_mounts.as_ref().unwrap().is_empty());
-        assert!(container.env.as_ref().unwrap().iter().all(|variable| {
-            variable.name != "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE"
-                && variable.name != "RUSTQUEUE_REGISTRY_TOKEN_FILE"
+        let mounts = container.volume_mounts.as_ref().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].name, "auth");
+        assert_eq!(mounts[0].mount_path, "/run/secrets/rustqueue");
+        assert_eq!(mounts[0].read_only, Some(true));
+        let env = container.env.as_ref().unwrap();
+        assert!(env
+            .iter()
+            .all(|variable| variable.name != "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE"));
+        assert!(env.iter().any(|variable| {
+            variable.name == "RUSTQUEUE_REGISTRY_TOKEN_FILE"
+                && variable.value.as_deref() == Some("/run/secrets/rustqueue/registry-token")
         }));
         assert_eq!(
             resources
@@ -1482,7 +1547,7 @@ mod tests {
                 .and_then(|spec| spec.replicas),
             Some(3)
         );
-        let gateway_env = resources
+        let gateway_pod = resources
             .kodo_gateway
             .as_ref()
             .unwrap()
@@ -1492,15 +1557,26 @@ mod tests {
             .template
             .spec
             .as_ref()
+            .unwrap();
+        let gateway_env = gateway_pod.containers[0].env.as_ref().unwrap();
+        assert!(gateway_env
+            .iter()
+            .all(|variable| variable.name != "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE"));
+        assert!(gateway_env.iter().any(|variable| {
+            variable.name == "RUSTQUEUE_REGISTRY_TOKEN_FILE"
+                && variable.value.as_deref() == Some("/run/secrets/rustqueue/registry-token")
+        }));
+        let gateway_volumes = gateway_pod.volumes.as_ref().unwrap();
+        assert_eq!(gateway_volumes.len(), 1);
+        let gateway_items = gateway_volumes[0]
+            .secret
+            .as_ref()
             .unwrap()
-            .containers[0]
-            .env
+            .items
             .as_ref()
             .unwrap();
-        assert!(gateway_env.iter().all(|variable| {
-            variable.name != "RUSTQUEUE_KODO_CLEANUP_TOKEN_FILE"
-                && variable.name != "RUSTQUEUE_REGISTRY_TOKEN_FILE"
-        }));
+        assert_eq!(gateway_items.len(), 1);
+        assert_eq!(gateway_items[0].key, "registry-token");
         assert!(resources.retain_existing_kodo_resources);
         assert_eq!(
             resources.discovery.spec.as_ref().unwrap().min_ready_seconds,
@@ -1702,5 +1778,113 @@ mod tests {
             runtime_policy["spec"]["ingress"].as_array().unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn kodo_with_restrict_ingress_never_emits_wildcard_namespace_rules() {
+        let mut cluster = cluster();
+        enable_kodo(&mut cluster, false);
+        cluster.spec.network_policy.restrict_ingress = true;
+        cluster
+            .spec
+            .network_policy
+            .allowed_pod_selector
+            .insert("app".into(), "payments".into());
+        cluster
+            .spec
+            .network_policy
+            .metrics_namespace_selector
+            .insert("kubernetes.io/metadata.name".into(), "monitoring".into());
+
+        let resources = build(BuildInput {
+            cluster: &cluster,
+            replicas: 3,
+            kodo_gateway_replicas: 3,
+            advertise_kodo_gateways: true,
+            discovery_service_kodo: Some(true),
+            activate_kodo_cleanup: false,
+            retain_existing_kodo_resources: false,
+            image: "rustqueue:test",
+            claim_template_size: "100Gi",
+            secret_name: "queue-auth",
+            mounted_secret_revision: "1",
+        })
+        .unwrap();
+
+        for policy in [
+            serde_json::to_value(&resources.broker_network_policy).unwrap(),
+            serde_json::to_value(&resources.network_policy).unwrap(),
+            serde_json::to_value(resources.kodo_gateway_network_policy.as_ref().unwrap()).unwrap(),
+        ] {
+            let rendered = policy.to_string();
+            assert!(
+                !rendered.contains(r#"{"namespaceSelector":{}}"#),
+                "restricted policy must not allow wildcard namespaceSelector: {rendered}"
+            );
+        }
+        let gateway_policy =
+            serde_json::to_value(resources.kodo_gateway_network_policy.as_ref().unwrap()).unwrap();
+        assert_eq!(
+            gateway_policy["spec"]["ingress"][1]["from"][0]["namespaceSelector"]["matchLabels"]
+                ["kubernetes.io/metadata.name"],
+            "monitoring"
+        );
+    }
+
+    #[test]
+    fn only_discovery_mounts_runtime_service_account_and_server_only_tls_omits_client_ca() {
+        let mut cluster = cluster();
+        enable_kodo(&mut cluster, false);
+        cluster.spec.client_tls_secret_name = Some("broker-tls".into());
+        cluster.spec.client_tls.required = true;
+        cluster.spec.client_tls.require_client_certificate = false;
+
+        let resources = build(BuildInput {
+            cluster: &cluster,
+            replicas: 3,
+            kodo_gateway_replicas: 3,
+            advertise_kodo_gateways: true,
+            discovery_service_kodo: Some(true),
+            activate_kodo_cleanup: false,
+            retain_existing_kodo_resources: false,
+            image: "rustqueue:test",
+            claim_template_size: "100Gi",
+            secret_name: "queue-auth",
+            mounted_secret_revision: "1",
+        })
+        .unwrap();
+
+        let broker_pod = resources.brokers.spec.unwrap().template.spec.unwrap();
+        assert_eq!(broker_pod.service_account_name, None);
+        assert_eq!(broker_pod.automount_service_account_token, Some(false));
+
+        let proxy_pod = resources.proxy.spec.unwrap().template.spec.unwrap();
+        assert_eq!(proxy_pod.service_account_name, None);
+        assert_eq!(proxy_pod.automount_service_account_token, Some(false));
+
+        let kodo_pod = resources
+            .kodo_gateway
+            .unwrap()
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        assert_eq!(kodo_pod.service_account_name, None);
+        assert_eq!(kodo_pod.automount_service_account_token, Some(false));
+
+        let discovery_pod = resources.discovery.spec.unwrap().template.spec.unwrap();
+        assert_eq!(
+            discovery_pod.service_account_name.as_deref(),
+            Some("queue-runtime")
+        );
+
+        let config = resources
+            .config
+            .data
+            .as_ref()
+            .and_then(|data| data.get("rustqueue.toml"))
+            .unwrap();
+        assert!(!config.contains("client_ca_file"));
     }
 }

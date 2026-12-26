@@ -125,7 +125,7 @@ impl Reconciler {
         let tombstone_until_ms = *owned.tombstone_mut();
         let result: Result<bool, ManagementError> = async {
             if check_policy_owner {
-                ensure_policy_owner_stable(snapshot, topic, &owners)?;
+                ensure_policy_owner_stable(snapshot, topic, &owners, operation.action)?;
             }
             ensure_owners_healthy(snapshot, &owners)?;
             if matches!(
@@ -205,17 +205,43 @@ fn next_owner<'a>(owners: &'a [String], completed: &[String]) -> Option<&'a str>
         .map(String::as_str)
 }
 
-fn ensure_policy_owner_stable(
+pub(super) fn ensure_policy_owner_stable(
     snapshot: &crate::model::Snapshot,
     topic: &str,
     expected_owners: &[String],
+    action: ManagedResourceAction,
 ) -> Result<(), ManagementError> {
+    if expected_owners.len() != 1 {
+        return Err(ManagementError::conflict(
+            "E_MIGRATION_IN_PROGRESS",
+            "topic delivery policy cannot change while ownership is migrating",
+        ));
+    }
     let observed = snapshot
         .topics
         .iter()
-        .find(|candidate| candidate.name == topic)
+        .find(|candidate| candidate.name == topic);
+    if action == ManagedResourceAction::Create {
+        let Some(observed) = observed else {
+            // Brand-new topic before the next collector tick merges the Preparing CRD.
+            return Ok(());
+        };
+        let live_owners: Vec<&String> = observed
+            .owners
+            .iter()
+            .filter(|owner| snapshot.brokers.iter().any(|broker| &broker.name == *owner))
+            .collect();
+        if !live_owners.is_empty() && live_owners != [&expected_owners[0]] {
+            return Err(ManagementError::conflict(
+                "E_MIGRATION_IN_PROGRESS",
+                "topic delivery policy cannot change while ownership is migrating",
+            ));
+        }
+        return Ok(());
+    }
+    let observed = observed
         .ok_or_else(|| ManagementError::unavailable("policy target topic is not observable"))?;
-    if expected_owners.len() != 1 || observed.owners != expected_owners {
+    if observed.owners != expected_owners {
         return Err(ManagementError::conflict(
             "E_MIGRATION_IN_PROGRESS",
             "topic delivery policy cannot change while ownership is migrating",
@@ -243,10 +269,28 @@ mod tests {
             owners: vec!["one".into()],
             ..Default::default()
         });
-        assert!(ensure_policy_owner_stable(&snapshot, "events", &["one".into()]).is_ok());
+        assert!(ensure_policy_owner_stable(
+            &snapshot,
+            "events",
+            &["one".into()],
+            ManagedResourceAction::Configure,
+        )
+        .is_ok());
 
         snapshot.topics[0].owners.push("two".into());
-        assert!(ensure_policy_owner_stable(&snapshot, "events", &["one".into()]).is_err());
-        assert!(ensure_policy_owner_stable(&snapshot, "events", &["two".into()]).is_err());
+        assert!(ensure_policy_owner_stable(
+            &snapshot,
+            "events",
+            &["one".into()],
+            ManagedResourceAction::Configure,
+        )
+        .is_err());
+        assert!(ensure_policy_owner_stable(
+            &snapshot,
+            "events",
+            &["two".into()],
+            ManagedResourceAction::Configure,
+        )
+        .is_err());
     }
 }

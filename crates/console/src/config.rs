@@ -19,6 +19,9 @@ pub struct Config {
     pub management_unlock: Duration,
     pub tombstone_ttl: Duration,
     pub secure_cookie: bool,
+    pub auth_token_file: Option<PathBuf>,
+    pub require_auth_for_reads: bool,
+    pub allow_unauthenticated_proxy: bool,
 }
 
 impl Config {
@@ -44,7 +47,12 @@ impl Config {
         if !(60..=86_400).contains(&tombstone_seconds) {
             bail!("RUSTQUEUE_CONSOLE_TOMBSTONE_SECONDS must be in 60..=86400");
         }
-        Ok(Self {
+        let auth_token_file = env::var("RUSTQUEUE_CONSOLE_AUTH_TOKEN_FILE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let config = Self {
             address: env::var("RUSTQUEUE_CONSOLE_ADDRESS")
                 .unwrap_or_else(|_| "0.0.0.0:4180".into())
                 .parse()
@@ -65,7 +73,33 @@ impl Config {
             management_unlock: Duration::from_secs(management_unlock_seconds),
             tombstone_ttl: Duration::from_secs(tombstone_seconds),
             secure_cookie: parse("RUSTQUEUE_CONSOLE_SECURE_COOKIE", false)?,
-        })
+            auth_token_file,
+            require_auth_for_reads: parse("RUSTQUEUE_CONSOLE_REQUIRE_AUTH_FOR_READS", false)?,
+            allow_unauthenticated_proxy: parse(
+                "RUSTQUEUE_CONSOLE_ALLOW_UNAUTHENTICATED_PROXY",
+                false,
+            )?,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.require_auth_for_reads && self.auth_token_file.is_none() {
+            bail!(
+                "RUSTQUEUE_CONSOLE_REQUIRE_AUTH_FOR_READS=true requires RUSTQUEUE_CONSOLE_AUTH_TOKEN_FILE"
+            );
+        }
+        if self.management_enabled
+            && self.auth_token_file.is_none()
+            && !self.allow_unauthenticated_proxy
+        {
+            bail!(
+                "RUSTQUEUE_CONSOLE_MANAGEMENT_ENABLED=true requires RUSTQUEUE_CONSOLE_AUTH_TOKEN_FILE \
+                 unless RUSTQUEUE_CONSOLE_ALLOW_UNAUTHENTICATED_PROXY=true is explicitly set for an authenticating proxy"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -77,5 +111,50 @@ where
     match env::var(name) {
         Ok(value) => value.parse().with_context(|| format!("parse {name}")),
         Err(_) => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> Config {
+        Config {
+            address: "127.0.0.1:4180".parse().unwrap(),
+            namespace: "default".into(),
+            queue_name: "rustqueue".into(),
+            console_token_file: "/run/secrets/rustqueue/console-token".into(),
+            static_dir: "/usr/share/rustqueue-console".into(),
+            poll_interval: Duration::from_secs(2),
+            catalog_refresh_interval: Duration::from_secs(30),
+            history_capacity: 450,
+            broker_http_port: 4151,
+            management_enabled: false,
+            management_unlock: Duration::from_secs(1800),
+            tombstone_ttl: Duration::from_secs(600),
+            secure_cookie: false,
+            auth_token_file: None,
+            require_auth_for_reads: false,
+            allow_unauthenticated_proxy: false,
+        }
+    }
+
+    #[test]
+    fn management_enabled_fails_closed_without_auth_or_explicit_proxy_opt_out() {
+        let mut config = sample_config();
+        assert!(config.validate().is_ok());
+
+        config.management_enabled = true;
+        assert!(config.validate().is_err());
+
+        config.auth_token_file = Some("/run/secrets/console-auth".into());
+        assert!(config.validate().is_ok());
+
+        config.auth_token_file = None;
+        config.allow_unauthenticated_proxy = true;
+        assert!(config.validate().is_ok());
+
+        config.require_auth_for_reads = true;
+        assert!(config.validate().is_err());
     }
 }

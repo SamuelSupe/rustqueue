@@ -40,7 +40,7 @@ spec:
                 storageSize: {type: string, default: 100Gi}
                 storageFeatureLevel: {type: integer, format: int32, minimum: 1, default: 1}
                 ioUringEnabled: {type: boolean, default: false}
-                brokerSeccompProfilePath: {type: string, minLength: 1}
+                brokerSeccompProfilePath: {type: string, minLength: 1, nullable: true}
                 messageIndexCacheBytes: {type: integer, format: int64, minimum: 1, default: 67108864}
                 entryCacheBytes: {type: integer, format: int64, minimum: 1, default: 67108864}
                 scrubBytesPerSecond: {type: integer, format: int64, minimum: 1, default: 67108864}

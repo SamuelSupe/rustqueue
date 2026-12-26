@@ -98,6 +98,21 @@ impl<'a> StatusBuilder<'a> {
             .filter(|operation| !resume_resets_operation_clock(&operation.phase, update.phase))
             .map(|operation| operation.started_at.clone())
             .unwrap_or_else(|| timestamp.clone());
+        let unchanged_operation = current.as_ref().is_some_and(|operation| {
+            operation.id == update.id
+                && operation.kind == update.kind
+                && operation.phase == update.phase
+                && operation.target == update.target
+                && operation.revision == update.revision
+                && operation.message == update.message
+                && operation.previous_image == update.previous_image
+                && operation.current_broker == update.current_broker
+        });
+        let updated_at = current
+            .as_ref()
+            .filter(|_| unchanged_operation)
+            .map(|operation| operation.updated_at.clone())
+            .unwrap_or_else(|| timestamp.clone());
         if let Some(previous) = current.filter(|operation| operation.id != update.id) {
             if self
                 .status
@@ -124,7 +139,7 @@ impl<'a> StatusBuilder<'a> {
             revision: update.revision.into(),
             message: update.message.into(),
             started_at,
-            updated_at: timestamp,
+            updated_at,
             completed_at,
             previous_image: update.previous_image,
             current_broker: update.current_broker,
@@ -237,6 +252,60 @@ mod tests {
             })
             .build();
         assert_eq!(status.current_operation.unwrap().id, "rollout-1");
+    }
+
+    #[test]
+    fn unchanged_operation_preserves_updated_at_and_status_equality() {
+        let mut resource = cluster();
+        let update = |message: &'static str| OperationUpdate {
+            id: "rollout-1",
+            kind: "Rollout",
+            phase: "Completed",
+            target: "queue:v2",
+            revision: "r2",
+            message,
+            previous_image: Some("queue:v1".into()),
+            current_broker: None,
+        };
+        let mut first = StatusBuilder::new(&resource, 3, 3, 1)
+            .summary("Ready", "all 3 broker Pods are current and Ready")
+            .condition(
+                "Ready",
+                true,
+                "Ready",
+                "all 3 broker Pods are current and Ready",
+            )
+            .operation(update("all 3 broker Pods are current and Ready"))
+            .build();
+        first.current_operation.as_mut().unwrap().updated_at = "2000-01-01T00:00:00Z".into();
+        first.current_operation.as_mut().unwrap().completed_at =
+            Some("2000-01-01T00:00:00Z".into());
+        resource.status = Some(first.clone());
+
+        let second = StatusBuilder::new(&resource, 3, 3, 1)
+            .summary("Ready", "all 3 broker Pods are current and Ready")
+            .condition(
+                "Ready",
+                true,
+                "Ready",
+                "all 3 broker Pods are current and Ready",
+            )
+            .operation(update("all 3 broker Pods are current and Ready"))
+            .build();
+        assert_eq!(second, first);
+        assert_eq!(
+            second.current_operation.as_ref().unwrap().updated_at,
+            "2000-01-01T00:00:00Z"
+        );
+
+        let changed = StatusBuilder::new(&resource, 3, 3, 1)
+            .summary("Ready", "updated detail")
+            .operation(update("updated detail"))
+            .build();
+        assert_ne!(
+            changed.current_operation.as_ref().unwrap().updated_at,
+            "2000-01-01T00:00:00Z"
+        );
     }
 
     #[test]

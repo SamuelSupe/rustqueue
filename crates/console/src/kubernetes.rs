@@ -55,6 +55,7 @@ pub fn broker_from_pod(pod: Pod, pvcs: &BTreeMap<String, PvcView>) -> BrokerView
             .and_then(|status| status.start_time.as_ref())
             .map(|time| time.0.to_string()),
         name,
+        stored_messages: 0,
         observation: None,
         error: None,
     }

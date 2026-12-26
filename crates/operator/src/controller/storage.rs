@@ -23,9 +23,8 @@ pub(super) async fn reconcile(
     client: &kube::Client,
     cluster: &RustQueue,
     namespace: &str,
-    desired_replicas: i32,
+    active_replicas: i32,
 ) -> anyhow::Result<StorageReport> {
-    let desired = parse_quantity(&cluster.spec.storage_size)?;
     let queue = cluster.name_any();
     let selector = format!("app.kubernetes.io/instance={queue},app.kubernetes.io/component=broker");
     let api = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
@@ -37,67 +36,14 @@ pub(super) async fn reconcile(
         .get(&cluster.spec.storage_class_name)
         .await?;
     let expansion_supported = storage_class.allow_volume_expansion == Some(true);
-    let mut expansions = Vec::new();
-    let mut resizing = Vec::new();
-    let mut orphaned = Vec::new();
-
-    for claim in claims {
-        let name = claim.name_any();
-        let Some(ordinal) = claim_ordinal(&name, &queue) else {
-            continue;
-        };
-        if ordinal >= desired_replicas.max(0) as u32 {
-            orphaned.push(name);
-            continue;
-        }
-        let actual_class = claim
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.storage_class_name.as_deref());
-        if actual_class != Some(cluster.spec.storage_class_name.as_str()) {
-            return Ok(blocked(
-                orphaned,
-                format!(
-                    "PVC {name} uses StorageClass {:?}, expected {}",
-                    actual_class, cluster.spec.storage_class_name
-                ),
-            ));
-        }
-        let requested_text = claim_request(&claim).unwrap_or("0");
-        let requested = parse_quantity(requested_text)?;
-        if desired < requested {
-            return Ok(blocked(
-                orphaned,
-                format!(
-                    "PVC {name} requests {requested_text}; storage shrink to {} is forbidden",
-                    cluster.spec.storage_size
-                ),
-            ));
-        }
-        if desired > requested {
-            if !expansion_supported {
-                return Ok(blocked(
-                    orphaned,
-                    format!(
-                        "StorageClass {} does not allow volume expansion",
-                        cluster.spec.storage_class_name
-                    ),
-                ));
-            }
-            expansions.push((name, claim.metadata.resource_version));
-            continue;
-        }
-        let capacity = claim_capacity(&claim)
-            .map(parse_quantity)
-            .transpose()?
-            .unwrap_or(0);
-        if capacity < desired {
-            resizing.push(name);
-        }
+    let plan = evaluate_claims(cluster, claims, expansion_supported, active_replicas)?;
+    if let Some(blocked_report) = plan.blocked {
+        return Ok(blocked_report);
     }
+    let mut resizing = plan.resizing;
     // Growth cannot be undone. Validate the entire set before the first
     // patch, and let a conflicting change trigger a fresh reconciliation.
-    for (name, version) in expansions {
+    for (name, version) in plan.expansions {
         api.patch(
             &name,
             &PatchParams::default(),
@@ -109,6 +55,7 @@ pub(super) async fn reconcile(
         .await?;
         resizing.push(name);
     }
+    let mut orphaned = plan.orphaned;
     orphaned.sort();
     if resizing.is_empty() {
         Ok(StorageReport {
@@ -131,6 +78,113 @@ pub(super) async fn reconcile(
             orphaned_pvcs: orphaned,
         })
     }
+}
+
+struct ClaimPlan {
+    blocked: Option<StorageReport>,
+    expansions: Vec<(String, Option<String>)>,
+    resizing: Vec<String>,
+    orphaned: Vec<String>,
+}
+
+fn evaluate_claims(
+    cluster: &RustQueue,
+    claims: Vec<PersistentVolumeClaim>,
+    expansion_supported: bool,
+    active_replicas: i32,
+) -> anyhow::Result<ClaimPlan> {
+    let desired = parse_quantity(&cluster.spec.storage_size)?;
+    let queue = cluster.name_any();
+    let mut expansions = Vec::new();
+    let mut resizing = Vec::new();
+    let mut orphaned = Vec::new();
+
+    for claim in claims {
+        let name = claim.name_any();
+        let Some(ordinal) = claim_ordinal(&name, &queue) else {
+            continue;
+        };
+        if ordinal >= active_replicas.max(0) as u32 {
+            orphaned.push(name);
+            continue;
+        }
+        let actual_class = claim
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.storage_class_name.as_deref());
+        if actual_class != Some(cluster.spec.storage_class_name.as_str()) {
+            return Ok(ClaimPlan {
+                blocked: Some(blocked(
+                    orphaned,
+                    format!(
+                        "PVC {name} uses StorageClass {:?}, expected {}",
+                        actual_class, cluster.spec.storage_class_name
+                    ),
+                )),
+                expansions,
+                resizing,
+                orphaned: Vec::new(),
+            });
+        }
+        let requested_text = claim_request(&claim).unwrap_or("0");
+        let requested = parse_quantity(requested_text)?;
+        if desired < requested {
+            return Ok(ClaimPlan {
+                blocked: Some(blocked(
+                    orphaned,
+                    format!(
+                        "PVC {name} requests {requested_text}; storage shrink to {} is forbidden",
+                        cluster.spec.storage_size
+                    ),
+                )),
+                expansions,
+                resizing,
+                orphaned: Vec::new(),
+            });
+        }
+        if desired > requested {
+            if !expansion_supported {
+                return Ok(ClaimPlan {
+                    blocked: Some(blocked(
+                        orphaned,
+                        format!(
+                            "StorageClass {} does not allow volume expansion",
+                            cluster.spec.storage_class_name
+                        ),
+                    )),
+                    expansions,
+                    resizing,
+                    orphaned: Vec::new(),
+                });
+            }
+            expansions.push((name, claim.metadata.resource_version));
+            continue;
+        }
+        // Only treat already-Bound PVCs whose capacity lags behind the requested size as resizing.
+        // Unbound WaitForFirstConsumer PVCs report no capacity while waiting for Pod scheduling and
+        // must not block StatefulSet reconciliation.
+        let bound = claim
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            == Some("Bound");
+        if bound {
+            let capacity = claim_capacity(&claim)
+                .map(parse_quantity)
+                .transpose()?
+                .unwrap_or(0);
+            if capacity < requested {
+                resizing.push(name);
+            }
+        }
+    }
+
+    Ok(ClaimPlan {
+        blocked: None,
+        expansions,
+        resizing,
+        orphaned,
+    })
 }
 
 pub(super) fn claim_template_size(set: Option<&StatefulSet>, fallback: &str) -> String {
@@ -232,6 +286,82 @@ mod tests {
         assert_eq!(claim_ordinal("data-queue-12", "queue"), Some(12));
         assert_eq!(claim_ordinal("data-queue-01", "queue"), None);
         assert_eq!(claim_ordinal("data-other-12", "queue"), None);
+    }
+
+    #[test]
+    fn pending_wait_for_first_consumer_pvc_does_not_block_as_resizing() {
+        let cluster: RustQueue = serde_json::from_value(json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {"image": "rustqueue:test", "storageClassName": "local-path", "storageSize": "100Gi"}
+        }))
+        .unwrap();
+        let pending_pvc: PersistentVolumeClaim = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data-queue-0"},
+            "spec": {
+                "storageClassName": "local-path",
+                "resources": {"requests": {"storage": "100Gi"}}
+            },
+            "status": {"phase": "Pending"}
+        }))
+        .unwrap();
+        let bound_resizing_pvc: PersistentVolumeClaim = serde_json::from_value(json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {"name": "data-queue-1"},
+            "spec": {
+                "storageClassName": "local-path",
+                "resources": {"requests": {"storage": "100Gi"}}
+            },
+            "status": {
+                "phase": "Bound",
+                "capacity": {"storage": "50Gi"}
+            }
+        }))
+        .unwrap();
+
+        let pending_plan = evaluate_claims(&cluster, vec![pending_pvc], true, 1).unwrap();
+        assert!(pending_plan.blocked.is_none());
+        assert!(pending_plan.resizing.is_empty());
+
+        let resizing_plan = evaluate_claims(&cluster, vec![bound_resizing_pvc], true, 2).unwrap();
+        assert!(resizing_plan.blocked.is_none());
+        assert_eq!(resizing_plan.resizing, vec!["data-queue-1"]);
+    }
+
+    #[test]
+    fn scale_down_active_pvcs_are_not_marked_orphaned() {
+        let cluster: RustQueue = serde_json::from_value(json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {"image": "rustqueue:test", "storageClassName": "local-path", "storageSize": "100Gi"}
+        }))
+        .unwrap();
+        let claims: Vec<PersistentVolumeClaim> = (0..6)
+            .map(|ordinal| {
+                serde_json::from_value(json!({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {"name": format!("data-queue-{ordinal}")},
+                    "spec": {
+                        "storageClassName": "local-path",
+                        "resources": {"requests": {"storage": "100Gi"}}
+                    },
+                    "status": {"phase": "Bound", "capacity": {"storage": "100Gi"}}
+                }))
+                .unwrap()
+            })
+            .collect();
+        // current=5, desired=3 => active_replicas = current.max(desired) = 5.
+        // Ordinals 0..=4 are active (draining or running); only ordinal 5 is orphaned.
+        let plan = evaluate_claims(&cluster, claims, true, 5).unwrap();
+        assert!(plan.blocked.is_none());
+        assert!(plan.resizing.is_empty());
+        assert_eq!(plan.orphaned, vec!["data-queue-5"]);
     }
 
     proptest::proptest! {

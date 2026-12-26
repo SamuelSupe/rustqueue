@@ -135,11 +135,11 @@ pub(super) async fn mounted_secret_revision(
         .data
         .as_ref()
         .context("client TLS Secret has no data")?;
-    for key in ["tls.crt", "tls.key"] {
-        if data.get(key).is_none_or(|value| value.0.is_empty()) {
-            bail!("client TLS Secret {name} is missing {key}");
-        }
-    }
+    validate_tls_secret_data(
+        name,
+        data,
+        cluster.spec.client_tls.require_client_certificate,
+    )?;
     Ok(format!(
         "{}:{}",
         auth.revision,
@@ -147,9 +147,44 @@ pub(super) async fn mounted_secret_revision(
     ))
 }
 
+fn validate_tls_secret_data(
+    name: &str,
+    data: &BTreeMap<String, k8s_openapi::ByteString>,
+    require_client_certificate: bool,
+) -> anyhow::Result<()> {
+    for key in ["tls.crt", "tls.key"] {
+        if data.get(key).is_none_or(|value| value.0.is_empty()) {
+            bail!("client TLS Secret {name} is missing {key}");
+        }
+    }
+    if require_client_certificate && data.get("ca.crt").is_none_or(|value| value.0.is_empty()) {
+        bail!("client TLS Secret {name} is missing ca.crt required for mTLS");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_distinct_tokens;
+    use super::{validate_distinct_tokens, validate_tls_secret_data};
+    use k8s_openapi::ByteString;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn mtls_secret_requires_non_empty_ca_cert() {
+        let mut data = BTreeMap::from([
+            ("tls.crt".into(), ByteString(b"cert".to_vec())),
+            ("tls.key".into(), ByteString(b"key".to_vec())),
+        ]);
+        assert!(validate_tls_secret_data("broker-tls", &data, false).is_ok());
+        let error = validate_tls_secret_data("broker-tls", &data, true).unwrap_err();
+        assert!(error.to_string().contains("ca.crt"));
+
+        data.insert("ca.crt".into(), ByteString(Vec::new()));
+        assert!(validate_tls_secret_data("broker-tls", &data, true).is_err());
+
+        data.insert("ca.crt".into(), ByteString(b"ca".to_vec()));
+        assert!(validate_tls_secret_data("broker-tls", &data, true).is_ok());
+    }
 
     #[test]
     fn auth_roles_require_pairwise_distinct_tokens() {

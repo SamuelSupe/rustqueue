@@ -11,8 +11,15 @@ use sha2::{Digest, Sha256};
 
 const DATA_FORMAT: u32 = 7;
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
-    Ready { active_feature_level: u32 },
+    Ready {
+        active_feature_level: u32,
+    },
+    Partial {
+        active_feature_level: u32,
+        reason: String,
+    },
     Pending(String),
     Blocked(String),
 }
@@ -77,43 +84,7 @@ pub(super) async fn target_image(
         }
         Some(pod) => pod,
         None => {
-            let owner = cluster
-                .controller_owner_ref(&())
-                .ok_or_else(|| anyhow::anyhow!("RustQueue owner reference is unavailable"))?;
-            let pod: Pod = serde_json::from_value(json!({
-                "apiVersion": "v1", "kind": "Pod",
-                "metadata": {
-                    "name": name, "namespace": namespace,
-                    "annotations": {
-                        "rustqueue.io/preflight-contract": fingerprint
-                    },
-                    "labels": {
-                        "app.kubernetes.io/instance": cluster.name_any(),
-                        "app.kubernetes.io/component": "capability-preflight",
-                        "app.kubernetes.io/managed-by": "rustqueue-operator"
-                    },
-                    "ownerReferences": [owner]
-                },
-                "spec": {
-                    "restartPolicy": "Never",
-                    "securityContext": {
-                        "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
-                        "seccompProfile": {"type": "RuntimeDefault"}
-                    },
-                    "containers": [{
-                        "name": "probe", "image": target_image,
-                        "imagePullPolicy": cluster.spec.image_pull_policy,
-                        "command": ["rustqueued"],
-                        "args": ["--capabilities-output", "/dev/termination-log"],
-                        "securityContext": {
-                            "allowPrivilegeEscalation": false,
-                            "readOnlyRootFilesystem": true,
-                            "capabilities": {"drop": ["ALL"]}
-                        },
-                        "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}}
-                    }]
-                }
-            }))?;
+            let pod = build_probe_pod(cluster, namespace, &name, target_image, &fingerprint)?;
             api.create(&PostParams::default(), &pod).await?;
             return Ok(Outcome::Pending(format!(
                 "waiting for target image capability probe {name}"
@@ -180,7 +151,10 @@ pub(super) async fn current_brokers(
         .await?
         .items;
     if pods.is_empty() {
-        return Ok(Outcome::Pending("waiting for broker Pods".into()));
+        return Ok(Outcome::Partial {
+            active_feature_level: 1,
+            reason: "waiting for broker Pods".into(),
+        });
     }
     let desired = cluster.spec.storage_feature_level;
     let token = auth.registry_token.clone();
@@ -208,34 +182,107 @@ pub(super) async fn current_brokers(
     .collect::<Vec<_>>()
     .await;
 
+    let results: Vec<Result<(String, Option<CompatibilityReport>), String>> = checks
+        .into_iter()
+        .map(|check| check.map_err(|error| error.to_string()))
+        .collect();
+    Ok(evaluate_broker_checks(
+        results,
+        desired,
+        cluster.spec.max_message_bytes,
+        required_batch_bytes(cluster),
+    ))
+}
+
+fn evaluate_broker_checks(
+    checks: Vec<Result<(String, Option<CompatibilityReport>), String>>,
+    desired: u32,
+    message_bytes: usize,
+    batch_bytes: usize,
+) -> Outcome {
     let mut maximum_active = 1;
+    let mut pending_reasons = Vec::new();
     for check in checks {
         let (name, report) = match check {
             Ok(value) => value,
             Err(error) => {
-                return Ok(Outcome::Pending(format!(
-                    "broker capability preflight is waiting: {error}"
-                )))
+                pending_reasons.push(format!("broker capability preflight is waiting: {error}"));
+                continue;
             }
         };
         let Some(report) = report else {
-            return Ok(Outcome::Pending(format!(
-                "broker capability preflight is waiting for {name}"
-            )));
+            pending_reasons.push(format!("broker capability preflight is waiting for {name}"));
+            continue;
         };
-        if let Err(message) = validate_report(
-            &report,
-            desired,
-            cluster.spec.max_message_bytes,
-            required_batch_bytes(cluster),
-        ) {
-            return Ok(Outcome::Blocked(format!("broker {name}: {message}")));
+        if let Err(message) = validate_report(&report, desired, message_bytes, batch_bytes) {
+            return Outcome::Blocked(format!("broker {name}: {message}"));
         }
         maximum_active = maximum_active.max(report.storage.active_writer_feature_level);
     }
-    Ok(Outcome::Ready {
+    if let Some(reason) = pending_reasons.into_iter().next() {
+        return Outcome::Partial {
+            active_feature_level: maximum_active,
+            reason,
+        };
+    }
+    Outcome::Ready {
         active_feature_level: maximum_active,
-    })
+    }
+}
+
+fn build_probe_pod(
+    cluster: &RustQueue,
+    namespace: &str,
+    name: &str,
+    target_image: &str,
+    fingerprint: &str,
+) -> anyhow::Result<Pod> {
+    let owner = cluster
+        .controller_owner_ref(&())
+        .ok_or_else(|| anyhow::anyhow!("RustQueue owner reference is unavailable"))?;
+    let tolerations: Vec<_> = cluster
+        .spec
+        .broker_scheduling
+        .tolerations
+        .iter()
+        .map(|item| serde_json::to_value(item).expect("serializable toleration"))
+        .collect();
+    Ok(serde_json::from_value(json!({
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {
+            "name": name, "namespace": namespace,
+            "annotations": {
+                "rustqueue.io/preflight-contract": fingerprint
+            },
+            "labels": {
+                "app.kubernetes.io/instance": cluster.name_any(),
+                "app.kubernetes.io/component": "capability-preflight",
+                "app.kubernetes.io/managed-by": "rustqueue-operator"
+            },
+            "ownerReferences": [owner]
+        },
+        "spec": {
+            "automountServiceAccountToken": false,
+            "restartPolicy": "Never",
+            "tolerations": tolerations,
+            "securityContext": {
+                "runAsNonRoot": true, "runAsUser": 65532, "runAsGroup": 65532,
+                "seccompProfile": {"type": "RuntimeDefault"}
+            },
+            "containers": [{
+                "name": "probe", "image": target_image,
+                "imagePullPolicy": cluster.spec.image_pull_policy,
+                "command": ["rustqueued"],
+                "args": ["--capabilities-output", "/dev/termination-log"],
+                "securityContext": {
+                    "allowPrivilegeEscalation": false,
+                    "readOnlyRootFilesystem": true,
+                    "capabilities": {"drop": ["ALL"]}
+                },
+                "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}}
+            }]
+        }
+    }))?)
 }
 
 pub(super) async fn cleanup_old_probes(
@@ -348,8 +395,10 @@ fn legacy_maximum_batch_bytes() -> usize {
 }
 
 fn probe_contract(cluster: &RustQueue, image: &str) -> String {
+    let tolerations =
+        serde_json::to_string(&cluster.spec.broker_scheduling.tolerations).unwrap_or_default();
     format!(
-        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
+        "{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}\0{}",
         cluster.metadata.uid.as_deref().unwrap_or_default(),
         image,
         cluster.spec.image_pull_policy,
@@ -358,6 +407,7 @@ fn probe_contract(cluster: &RustQueue, image: &str) -> String {
         required_batch_bytes(cluster),
         cluster.spec.websocket.enabled,
         cluster.spec.rollout.retry_nonce,
+        tolerations,
     )
 }
 
@@ -580,5 +630,88 @@ mod tests {
         assert!(probe_matches(&pod, &image, "IfNotPresent", "deadbeef"));
         assert!(validate_probe_image(&pod).is_ok());
         assert!(!probe_matches(&pod, &image, "IfNotPresent", "stale"));
+    }
+
+    #[test]
+    fn probe_pod_disables_sa_token_automount_and_propagates_tolerations() {
+        let cluster: RustQueue = serde_json::from_value(json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test", "uid": "uid-1"},
+            "spec": {
+                "image": "rustqueue:test",
+                "brokerScheduling": {
+                    "tolerations": [{
+                        "key": "dedicated",
+                        "operator": "Equal",
+                        "value": "rustqueue",
+                        "effect": "NoSchedule"
+                    }]
+                }
+            }
+        }))
+        .unwrap();
+        let contract = probe_contract(&cluster, "rustqueue:test");
+        let pod = build_probe_pod(
+            &cluster,
+            "test",
+            "queue-preflight-1",
+            "rustqueue:test",
+            &probe_fingerprint(&contract),
+        )
+        .unwrap();
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        let tolerations = spec.tolerations.unwrap();
+        assert_eq!(tolerations.len(), 1);
+        assert_eq!(tolerations[0].key.as_deref(), Some("dedicated"));
+        assert_eq!(tolerations[0].effect.as_deref(), Some("NoSchedule"));
+    }
+
+    #[test]
+    fn partial_broker_reachability_still_checks_reachable_brokers_and_surfaces_blocks() {
+        let ok_report = CompatibilityReport {
+            binary: binary(2),
+            storage: CompatibilityState {
+                data_format: 7,
+                active_writer_feature_level: 2,
+                minimum_reader_feature_level: 1,
+            },
+        };
+        let outcome = evaluate_broker_checks(
+            vec![
+                Ok(("queue-0".into(), Some(ok_report.clone()))),
+                Ok(("queue-1".into(), None)),
+            ],
+            2,
+            20 * 1024 * 1024,
+            64 * 1024 * 1024,
+        );
+        assert!(matches!(
+            outcome,
+            Outcome::Partial {
+                active_feature_level: 2,
+                ..
+            }
+        ));
+
+        let bad_report = CompatibilityReport {
+            binary: binary(1),
+            storage: CompatibilityState {
+                data_format: 7,
+                active_writer_feature_level: 2,
+                minimum_reader_feature_level: 2,
+            },
+        };
+        let blocked = evaluate_broker_checks(
+            vec![
+                Err("connection refused".into()),
+                Ok(("queue-1".into(), Some(bad_report))),
+            ],
+            2,
+            20 * 1024 * 1024,
+            64 * 1024 * 1024,
+        );
+        assert!(matches!(blocked, Outcome::Blocked(_)));
     }
 }

@@ -94,4 +94,62 @@ describe('useManagement session lifecycle', () => {
     await act(async () => { await api.lock(); });
     expect(screen.getByTestId('unlocked').textContent).toBe('false');
   });
+
+  it('handles lock failure and 401 session expiry by syncing locked status while preserving error', async () => {
+    let unlockedOnServer = true;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === '/api/v1/management') {
+        return Promise.resolve(okJson({
+          enabled: true,
+          unlocked: unlockedOnServer,
+          csrf_token: unlockedOnServer ? 'csrf-secret' : undefined,
+          confirmation: 'rustqueue/rustqueue',
+        }));
+      }
+      if (url === '/api/v1/management/lock' || url === '/api/v1/management/preview') {
+        unlockedOnServer = false;
+        return Promise.resolve({
+          ok: false,
+          status: 401,
+          statusText: 'Unauthorized',
+          json: vi.fn().mockResolvedValue({ code: 'E_MANAGEMENT_LOCKED', detail: 'session expired' }),
+        } as unknown as Response);
+      }
+      return Promise.reject(new Error(`unexpected URL ${url}`));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let api!: ReturnType<typeof useManagement>;
+    function Harness() {
+      api = useManagement();
+      return (
+        <div>
+          <span data-testid="unlocked">{String(Boolean(api.status?.unlocked))}</span>
+          <span data-testid="error">{api.error || ''}</span>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByTestId('unlocked').textContent).toBe('true');
+
+    // Lock returns 401: should not throw unhandled rejection, should sync status to locked & keep error.
+    await act(async () => { await api.lock(); });
+    expect(screen.getByTestId('unlocked').textContent).toBe('false');
+    expect(screen.getByTestId('error').textContent).toBe('session expired');
+
+    // Re-unlock server state and verify preview 401 also resets stale unlocked state.
+    unlockedOnServer = true;
+    await act(async () => { await api.refreshStatus(); });
+    expect(screen.getByTestId('unlocked').textContent).toBe('true');
+
+    const action: ManagementAction = { kind: 'topic', action: 'pause', topic: 'events' };
+    await act(async () => {
+      await expect(api.preview(action)).rejects.toThrow('session expired');
+    });
+    expect(screen.getByTestId('unlocked').textContent).toBe('false');
+    expect(screen.getByTestId('error').textContent).toBe('session expired');
+  });
 });

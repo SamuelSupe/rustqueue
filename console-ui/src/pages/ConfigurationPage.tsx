@@ -47,10 +47,17 @@ export function ConfigurationPage({ snapshot }: { snapshot: Snapshot }) {
   );
 }
 
-function flatten(value: Record<string, unknown>, prefix = ''): Array<[string, string]> {
+export function flatten(value: Record<string, unknown>, prefix = ''): Array<[string, string]> {
   return Object.entries(value).flatMap(([key, item]) => {
     const path = prefix ? `${prefix}.${key}` : key;
     if (item && typeof item === 'object' && !Array.isArray(item)) return flatten(item as Record<string, unknown>, path);
-    return [[path, Array.isArray(item) ? item.map(String).join(', ') : String(item)]] as Array<[string, string]>;
+    return [[path, Array.isArray(item) ? item.map(formatArrayItem).join(', ') : String(item)]] as Array<[string, string]>;
   });
+}
+
+function formatArrayItem(entry: unknown): string {
+  if (entry !== null && typeof entry === 'object') {
+    return JSON.stringify(entry);
+  }
+  return String(entry);
 }
