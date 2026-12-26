@@ -59,6 +59,15 @@ pub(super) fn visit_segment_records<T>(
     Ok(results)
 }
 
+#[cfg(test)]
+pub(super) fn visit_record_from_reader_for_test<R: Read, T>(
+    source: &mut R,
+    location: &RecordLocation,
+    visitor: impl FnOnce(RecordHeader, usize, &mut dyn Read) -> io::Result<T>,
+) -> Result<T, StorageError> {
+    visit_record_from_reader(source, location, visitor)
+}
+
 fn visit_record_from_reader<R: Read, T>(
     source: &mut R,
     location: &RecordLocation,
@@ -97,7 +106,10 @@ fn visit_record_from_reader<R: Read, T>(
     })?;
     let mut buffer = [0u8; 64 * 1024];
     while reader.bytes_read < payload_len {
-        let read = reader.read(&mut buffer).map_err(StorageError::Io)?;
+        let read = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result.map_err(StorageError::Io)?,
+        };
         if read == 0 {
             return Err(corrupt(
                 location.segment.as_ref(),

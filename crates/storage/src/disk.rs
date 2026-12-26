@@ -21,9 +21,26 @@ pub fn disk_space(path: &Path) -> io::Result<DiskSpace> {
     }
     // SAFETY: statvfs returned success and initialized the output structure.
     let stats = unsafe { stats.assume_init() };
-    let block_size = stats.f_frsize as u128;
-    let total = (stats.f_blocks as u128).saturating_mul(block_size);
-    let available = (stats.f_bavail as u128).saturating_mul(block_size);
+    disk_space_from_counts(
+        u128::from(stats.f_frsize),
+        u128::from(stats.f_bsize),
+        u128::from(stats.f_blocks),
+        u128::from(stats.f_bavail),
+    )
+}
+
+fn disk_space_from_counts(
+    f_frsize: u128,
+    f_bsize: u128,
+    f_blocks: u128,
+    f_bavail: u128,
+) -> io::Result<DiskSpace> {
+    let block_size = if f_frsize > 0 { f_frsize } else { f_bsize };
+    let total = f_blocks.saturating_mul(block_size);
+    if total == 0 {
+        return Err(io::Error::other("statvfs reported zero filesystem size"));
+    }
+    let available = f_bavail.saturating_mul(block_size);
     let used = total.saturating_sub(available);
     let used_percent = used
         .saturating_mul(100)
@@ -48,5 +65,19 @@ mod tests {
         assert!(space.total_bytes > 0);
         assert!(space.available_bytes <= space.total_bytes);
         assert!(space.used_percent <= 100);
+    }
+
+    #[test]
+    fn falls_back_to_f_bsize_when_f_frsize_is_zero() {
+        let space = disk_space_from_counts(0, 4096, 1000, 400).unwrap();
+        assert_eq!(space.total_bytes, 4_096_000);
+        assert_eq!(space.available_bytes, 1_638_400);
+        assert_eq!(space.used_percent, 60);
+    }
+
+    #[test]
+    fn rejects_zero_total_filesystem_size() {
+        assert!(disk_space_from_counts(0, 0, 1000, 400).is_err());
+        assert!(disk_space_from_counts(4096, 4096, 0, 0).is_err());
     }
 }

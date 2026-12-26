@@ -8,13 +8,21 @@ pub enum FrameType {
     Message = 2,
 }
 
-pub fn encode_frame(frame_type: FrameType, body: &[u8]) -> BytesMut {
-    let size = 4usize.saturating_add(body.len());
-    let mut frame = BytesMut::with_capacity(4 + size);
-    frame.put_u32(size as u32);
+pub fn try_encode_frame(frame_type: FrameType, body: &[u8]) -> Option<BytesMut> {
+    let size = 4usize
+        .checked_add(body.len())
+        .and_then(|value| u32::try_from(value).ok())?;
+    let capacity = 4usize.checked_add(size as usize)?;
+    let mut frame = BytesMut::with_capacity(capacity);
+    frame.put_u32(size);
     frame.put_i32(frame_type as i32);
     frame.extend_from_slice(body);
-    frame
+    Some(frame)
+}
+
+pub fn encode_frame(frame_type: FrameType, body: &[u8]) -> BytesMut {
+    try_encode_frame(frame_type, body)
+        .expect("protocol frame body exceeds 32-bit wire length limit")
 }
 
 pub fn encode_message(timestamp_ns: i64, attempts: u16, id: u64, body: &[u8]) -> BytesMut {
@@ -25,21 +33,33 @@ pub fn encode_message(timestamp_ns: i64, attempts: u16, id: u64, body: &[u8]) ->
     frame
 }
 
+pub fn try_encode_message_header(
+    timestamp_ns: i64,
+    attempts: u16,
+    id: u64,
+    body_len: usize,
+) -> Option<[u8; 34]> {
+    const MESSAGE_HEADER_BYTES: usize = 26;
+    let frame_size = (4usize + MESSAGE_HEADER_BYTES)
+        .checked_add(body_len)
+        .and_then(|value| u32::try_from(value).ok())?;
+    let mut header = [0u8; 34];
+    header[..4].copy_from_slice(&frame_size.to_be_bytes());
+    header[4..8].copy_from_slice(&(FrameType::Message as i32).to_be_bytes());
+    header[8..16].copy_from_slice(&timestamp_ns.to_be_bytes());
+    header[16..18].copy_from_slice(&attempts.to_be_bytes());
+    encode_hex_id(id, &mut header[18..34]);
+    Some(header)
+}
+
 pub fn encode_message_header(
     timestamp_ns: i64,
     attempts: u16,
     id: u64,
     body_len: usize,
 ) -> [u8; 34] {
-    const MESSAGE_HEADER_BYTES: usize = 26;
-    let mut header = [0u8; 34];
-    let frame_body_bytes = MESSAGE_HEADER_BYTES.saturating_add(body_len);
-    header[..4].copy_from_slice(&((4 + frame_body_bytes) as u32).to_be_bytes());
-    header[4..8].copy_from_slice(&(FrameType::Message as i32).to_be_bytes());
-    header[8..16].copy_from_slice(&timestamp_ns.to_be_bytes());
-    header[16..18].copy_from_slice(&attempts.to_be_bytes());
-    encode_hex_id(id, &mut header[18..34]);
-    header
+    try_encode_message_header(timestamp_ns, attempts, id, body_len)
+        .expect("message body exceeds 32-bit wire length limit")
 }
 
 fn encode_hex_id(mut id: u64, output: &mut [u8]) {
@@ -74,5 +94,17 @@ mod tests {
         let header = encode_message_header(7, 2, 0x0123_abcd, 4);
         assert_eq!(u32::from_be_bytes(header[..4].try_into().unwrap()), 34);
         assert_eq!(&header[18..34], b"000000000123abcd");
+    }
+
+    #[test]
+    fn rejects_message_lengths_that_would_truncate_32bit_wire_size() {
+        assert!(try_encode_message_header(7, 1, 1, usize::MAX).is_none());
+        assert!(try_encode_message_header(7, 1, 1, u32::MAX as usize).is_none());
+        assert!(try_encode_message_header(7, 1, 1, u32::MAX as usize - 29).is_none());
+        let max_valid = try_encode_message_header(7, 1, 1, u32::MAX as usize - 30).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(max_valid[..4].try_into().unwrap()),
+            u32::MAX
+        );
     }
 }
