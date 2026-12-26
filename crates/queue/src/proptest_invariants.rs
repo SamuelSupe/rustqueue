@@ -280,7 +280,17 @@ proptest! {
                     let before_acks = state.acknowledged.clone();
                     let before_req = state.requeued_until.clone();
                     let before_paused = state.paused;
+                    let before_live_attempts: Vec<_> = live
+                        .iter()
+                        .map(|&(pos, _, _)| (pos, state.delivery_attempts(pos)))
+                        .collect();
                     let cp = state.checkpoint();
+                    for &(pos, attempts) in &before_live_attempts {
+                        prop_assert_eq!(
+                            cp.attempts.get(&pos).copied().unwrap_or(0),
+                            attempts.saturating_sub(1)
+                        );
+                    }
                     state = ChannelState::from_checkpoint(cp, max_ack_gap).unwrap();
                     state.set_absent_ranges(Arc::from(absent.clone()));
                     stale_tokens.append(&mut live); // restart releases volatile in-flight leases
@@ -328,6 +338,43 @@ proptest! {
             }
             assert_channel_invariants(&state, &absent, last_position, now_ms, &live);
         }
+
+        // Q-1 liveness invariant: once unpaused, all in-flight leases released, and time
+        // advanced past every deferred/requeued deadline, every surviving message up to
+        // last_position must be deliverable and drainable to ack_floor >= last_position.
+        state.apply(&ChannelCommand::Pause { paused: false });
+        state.release_all();
+        live.clear();
+        let mut drain_now = now_ms;
+        if let Some(&max_avail) = msg_available.values().max() {
+            drain_now = drain_now.max(max_avail);
+        }
+        if let Some(&max_req) = state.requeued_until.values().max() {
+            drain_now = drain_now.max(max_req);
+        }
+        for _ in 0..last_position.saturating_add(64) {
+            match state.next_candidate::<u64, ()>(drain_now, last_position, |p| {
+                if absent.iter().any(|&(s, e)| p >= s && p <= e) {
+                    MessageAvailability::Absent
+                } else if let Some(&avail) = msg_available.get(&p) {
+                    MessageAvailability::Ready(avail, p)
+                } else {
+                    MessageAvailability::Absent
+                }
+            }) {
+                NextCandidate::Ready(pos) => {
+                    let id = pos * 10;
+                    state.reserve(pos, id, Duration::from_secs(30));
+                    state.apply(&ChannelCommand::Finish {
+                        position: pos,
+                        message_id: id,
+                    });
+                }
+                NextCandidate::None | NextCandidate::Load(()) => break,
+            }
+        }
+        prop_assert!(state.ack_floor_position >= last_position);
+        prop_assert_eq!(state.stats(last_position, 0, drain_now).depth, 0);
     }
 
     /// BUG-6 & v0.10.1: Streaming WAL recovery handles arbitrarily large WAL histories past

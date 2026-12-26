@@ -41,12 +41,13 @@ impl Broker {
     ) -> Result<ManagementResult, BrokerError> {
         validate_name(topic).map_err(|_| BrokerError::InvalidTopic)?;
         let policy = match action {
-            TopicManagementAction::Create => Some(
-                policy
-                    .unwrap_or_default()
-                    .validate()
-                    .map_err(|error| BrokerError::InvalidTopicPolicy(error.into()))?,
-            ),
+            TopicManagementAction::Create => policy
+                .map(|value| {
+                    value
+                        .validate()
+                        .map_err(|error| BrokerError::InvalidTopicPolicy(error.into()))
+                })
+                .transpose()?,
             TopicManagementAction::Configure => Some(
                 policy
                     .ok_or_else(|| {
@@ -122,23 +123,25 @@ impl Broker {
                     match action {
                         TopicManagementAction::Create => {
                             let existed = broker.inner.topics.read().contains_key(&topic);
-                            let handle = broker.get_or_create_topic_locked_with_policy(
-                                &topic,
-                                (!existed).then_some(policy.expect("create policy validated")),
-                            )?;
+                            let create_policy = (!existed).then(|| policy.unwrap_or_default());
+                            let handle = broker
+                                .get_or_create_topic_locked_with_policy(&topic, create_policy)?;
                             changed = !existed;
                             let _commit_gate = handle.commit_gate.lock();
                             let _channel_commit_gate = handle.channel_commit_gate.lock();
                             let mut state = handle.state.lock();
-                            changed |= handle
-                                .set_policy(&mut state, policy.expect("create policy validated"))?;
+                            if let Some(explicit_policy) = policy {
+                                changed |= handle.set_policy(&mut state, explicit_policy)?;
+                            }
                             broker.replace_expiration_schedule_locked(&topic, &state)?;
                             drop(state);
                             let mut fences = broker.inner.fences.lock();
-                            if fences.clear_topic(&topic) {
+                            let pruned = fences.prune_expired(now_ms());
+                            let cleared = fences.clear_topic(&topic);
+                            if pruned || cleared {
                                 fences.store(&broker.inner.fences_path)?;
-                                changed = true;
                             }
+                            changed |= cleared;
                         }
                         TopicManagementAction::Configure => {
                             let handle = broker.topic(&topic)?;
@@ -171,10 +174,12 @@ impl Broker {
                         TopicManagementAction::Delete | TopicManagementAction::Tombstone => {
                             let until = valid_tombstone(tombstone_until_ms, replayed)?;
                             let mut fences = broker.inner.fences.lock();
-                            if fences.set_topic(&topic, until) {
+                            let pruned = fences.prune_expired(now_ms());
+                            let set = fences.set_topic(&topic, until);
+                            if pruned || set {
                                 fences.store(&broker.inner.fences_path)?;
-                                changed = true;
                             }
+                            changed |= set;
                             drop(fences);
                             if action == TopicManagementAction::Delete {
                                 changed |= broker.delete_topic_locked(&topic)?;
@@ -331,10 +336,12 @@ impl Broker {
                             .lock()
                             .create_channel(&channel, broker.inner.config.bootstrap_retention)?;
                         let mut fences = broker.inner.fences.lock();
-                        if fences.clear_channel(&topic, &channel) {
+                        let pruned = fences.prune_expired(now_ms());
+                        let cleared = fences.clear_channel(&topic, &channel);
+                        if pruned || cleared {
                             fences.store(&broker.inner.fences_path)?;
-                            changed = true;
                         }
+                        changed |= cleared;
                         handle.signal();
                     }
                     ChannelManagementAction::Pause | ChannelManagementAction::Unpause => {
@@ -358,12 +365,12 @@ impl Broker {
                     ChannelManagementAction::Delete | ChannelManagementAction::Tombstone => {
                         let until = valid_tombstone(tombstone_until_ms, replayed)?;
                         let apply_fence = |fences: &mut crate::management::FenceCatalog| -> Result<bool, BrokerError> {
-                            if set_channel_fence(fences, &topic, &channel, until, require_idle) {
+                            let pruned = fences.prune_expired(now_ms());
+                            let set = set_channel_fence(fences, &topic, &channel, until, require_idle);
+                            if pruned || set {
                                 fences.store(&broker.inner.fences_path)?;
-                                Ok(true)
-                            } else {
-                                Ok(false)
                             }
+                            Ok(set)
                         };
                         let delete_from_state = |topic_state: &mut crate::topic::Topic| -> Result<bool, BrokerError> {
                             if action == ChannelManagementAction::Delete
@@ -410,13 +417,16 @@ impl Broker {
             return Err(BrokerError::ManagementUnavailable);
         }
         if self.inner.active_fences.load(Ordering::Acquire) {
-            let fences = self.inner.fences.lock();
+            let mut fences = self.inner.fences.lock();
             let now = now_ms();
             if fences.topic_blocked(topic, now) {
                 return Err(BrokerError::TopicTombstoned);
             }
             if channel.is_some_and(|channel| fences.channel_blocked(topic, channel, now)) {
                 return Err(BrokerError::ChannelTombstoned);
+            }
+            if !fences.has_active(now) {
+                fences.prune_expired(now);
             }
         }
         Ok(())

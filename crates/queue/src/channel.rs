@@ -232,7 +232,14 @@ impl ChannelState {
             attempts: self
                 .attempts
                 .iter()
-                .map(|(position, attempts)| (*position, *attempts))
+                .filter_map(|(&position, &attempts)| {
+                    let durable_attempts = if self.in_flight.contains_key(&position) {
+                        attempts.saturating_sub(1)
+                    } else {
+                        attempts
+                    };
+                    (durable_attempts > 0).then_some((position, durable_attempts))
+                })
                 .collect(),
             message_count_origin_position: Some(self.message_count_origin_position),
             requeue_count: self.requeue_count,
@@ -306,6 +313,7 @@ impl ChannelState {
                     .is_some_and(|(first, _)| first <= through_position)
                 {
                     self.deferred_scan = None;
+                    self.next_position = self.ack_floor_position.saturating_add(1);
                 }
                 self.advance_ack_floor();
             }
@@ -489,7 +497,7 @@ impl ChannelState {
         let token = NEXT_DELIVERY_TOKEN.fetch_add(1, Ordering::Relaxed);
         let attempts = self.attempts.entry(position).or_insert(0);
         *attempts = attempts.saturating_add(1);
-        let deadline = Instant::now() + timeout;
+        let deadline = saturating_instant_add(Instant::now(), timeout);
         self.in_flight.insert(
             position,
             InFlight {
@@ -564,7 +572,7 @@ impl ChannelState {
     }
 
     pub fn touch(&mut self, position: u64, timeout: Duration) -> bool {
-        self.touch_until(position, Instant::now() + timeout)
+        self.touch_until(position, saturating_instant_add(Instant::now(), timeout))
     }
 
     pub fn touch_until(&mut self, position: u64, deadline: Instant) -> bool {
@@ -795,6 +803,23 @@ impl ChannelState {
         self.in_flight_ids.remove(&delivery.id);
         true
     }
+}
+
+pub(crate) fn saturating_instant_add(base: Instant, duration: Duration) -> Instant {
+    if let Some(deadline) = base.checked_add(duration) {
+        return deadline;
+    }
+    let mut low = 0u64;
+    let mut high = duration.as_secs();
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if base.checked_add(Duration::from_secs(mid)).is_some() {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    base.checked_add(Duration::from_secs(low)).unwrap_or(base)
 }
 
 fn position_in_ranges(ranges: &[(u64, u64)], position: u64) -> bool {
@@ -1148,5 +1173,89 @@ mod tests {
             through_position: 7,
         });
         assert_eq!(state.stats(7, 0, i64::MAX).message_count, 2);
+    }
+
+    #[test]
+    fn partial_evict_rewinds_deferred_scan_and_delivers_surviving_dpubs() {
+        let max_ack_gap = 4;
+        let mut channel = ChannelState::new("workers".into(), 0, false, max_ack_gap);
+        let availability = |position| match position {
+            1 | 2 => Availability::Ready(500, position),
+            _ => Availability::Ready(0, position),
+        };
+        assert!(matches!(
+            channel.next_candidate(100, 3, availability),
+            NextCandidate::Ready(3)
+        ));
+        channel.reserve(3, 30, Duration::from_secs(30));
+        channel.apply(&ChannelCommand::Finish {
+            position: 3,
+            message_id: 30,
+        });
+
+        // Partial eviction clears pos 1 while pos 2 remains deferred inside (ack_floor, next_position).
+        channel.apply(&ChannelCommand::Evict {
+            through_position: 1,
+        });
+        assert!(matches!(
+            channel.next_candidate(500, 3, availability),
+            NextCandidate::Ready(2)
+        ));
+        channel.reserve(2, 20, Duration::from_secs(30));
+        channel.apply(&ChannelCommand::Finish {
+            position: 2,
+            message_id: 20,
+        });
+        assert_eq!(channel.ack_floor_position, 3);
+
+        // Channel continues making progress well past max_ack_gap.
+        for pos in 4..=(4 + max_ack_gap as u64 + 4) {
+            assert!(matches!(
+                channel.next_candidate(500, pos, availability),
+                NextCandidate::Ready(candidate) if candidate == pos
+            ));
+            channel.reserve(pos, pos * 10, Duration::from_secs(30));
+            channel.apply(&ChannelCommand::Finish {
+                position: pos,
+                message_id: pos * 10,
+            });
+        }
+    }
+
+    #[test]
+    fn checkpoint_excludes_volatile_in_flight_attempts() {
+        let mut channel = ChannelState::new("workers".into(), 0, false, 16);
+        let (_, attempts_1) = channel.reserve(1, 10, Duration::from_secs(30));
+        assert_eq!(attempts_1, 1);
+
+        let (_, attempts_2) = channel.reserve(2, 20, Duration::from_secs(30));
+        assert_eq!(attempts_2, 1);
+        channel.apply(&ChannelCommand::Requeue {
+            position: 2,
+            message_id: 20,
+            available_at_ms: 0,
+            attempts: 1,
+            cumulative_count: Some(1),
+        });
+        let (_, attempts_2_second) = channel.reserve(2, 20, Duration::from_secs(30));
+        assert_eq!(attempts_2_second, 2);
+
+        let checkpoint = channel.checkpoint();
+        assert!(!checkpoint.attempts.contains_key(&1));
+        assert_eq!(checkpoint.attempts.get(&2), Some(&1));
+
+        let mut recovered = ChannelState::from_checkpoint(checkpoint, 16).unwrap();
+        assert_eq!(recovered.reserve(1, 10, Duration::from_secs(30)).1, 1);
+        assert_eq!(recovered.reserve(2, 20, Duration::from_secs(30)).1, 2);
+    }
+
+    #[test]
+    fn saturating_instant_add_handles_duration_max_without_panicking() {
+        let mut channel = ChannelState::new("workers".into(), 0, false, 16);
+        let now = Instant::now();
+        assert!(saturating_instant_add(now, Duration::MAX) >= now);
+        channel.reserve(1, 10, Duration::MAX);
+        assert!(channel.touch(1, Duration::MAX));
+        assert!(!channel.has_expired_in_flight(Instant::now()));
     }
 }

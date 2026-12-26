@@ -96,14 +96,14 @@ impl Default for FenceCatalog {
 impl FenceCatalog {
     pub(crate) fn load(data_path: &Path) -> io::Result<(PathBuf, Self)> {
         let path = data_path.join("management-fences.json");
-        let catalog = load_optional::<Self>(&path)?.unwrap_or_default();
+        let mut catalog = load_optional::<Self>(&path)?.unwrap_or_default();
         if catalog.format != FENCE_FORMAT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported management fence format",
             ));
         }
-        catalog.sync_active_flag();
+        catalog.prune_expired(unix_millis());
         Ok((path, catalog))
     }
 
@@ -123,6 +123,22 @@ impl FenceCatalog {
         self.topics.is_empty() && self.channels.is_empty() && self.local_channels.is_empty()
     }
 
+    pub(crate) fn has_active(&self, now_ms: i64) -> bool {
+        self.topics.values().any(|until| *until > now_ms)
+            || self.channels.values().any(|until| *until > now_ms)
+            || self.local_channels.values().any(|until| *until > now_ms)
+    }
+
+    pub(crate) fn prune_expired(&mut self, now_ms: i64) -> bool {
+        let before = self.topics.len() + self.channels.len() + self.local_channels.len();
+        self.topics.retain(|_, until_ms| *until_ms > now_ms);
+        self.channels.retain(|_, until_ms| *until_ms > now_ms);
+        self.local_channels.retain(|_, until_ms| *until_ms > now_ms);
+        let changed = self.topics.len() + self.channels.len() + self.local_channels.len() != before;
+        self.sync_active_flag();
+        changed
+    }
+
     pub(crate) fn topic_blocked(&self, topic: &str, now_ms: i64) -> bool {
         self.topics.get(topic).is_some_and(|until| *until > now_ms)
     }
@@ -137,33 +153,52 @@ impl FenceCatalog {
     }
 
     pub(crate) fn set_topic(&mut self, topic: &str, until_ms: i64) -> bool {
-        let changed = self.topics.insert(topic.into(), until_ms) != Some(until_ms);
+        let now_ms = unix_millis();
+        self.prune_expired(now_ms);
+        let changed = if until_ms > now_ms {
+            self.topics.insert(topic.into(), until_ms) != Some(until_ms)
+        } else {
+            self.topics.remove(topic).is_some()
+        };
         self.sync_active_flag();
         changed
     }
 
     pub(crate) fn clear_topic(&mut self, topic: &str) -> bool {
+        self.prune_expired(unix_millis());
         let changed = self.topics.remove(topic).is_some();
         self.sync_active_flag();
         changed
     }
 
     pub(crate) fn set_channel(&mut self, topic: &str, channel: &str, until_ms: i64) -> bool {
-        let changed = self.channels.insert(channel_key(topic, channel), until_ms) != Some(until_ms);
+        let now_ms = unix_millis();
+        self.prune_expired(now_ms);
+        let key = channel_key(topic, channel);
+        let changed = if until_ms > now_ms {
+            self.channels.insert(key, until_ms) != Some(until_ms)
+        } else {
+            self.channels.remove(&key).is_some()
+        };
         self.sync_active_flag();
         changed
     }
 
     pub(crate) fn set_local_channel(&mut self, topic: &str, channel: &str, until_ms: i64) -> bool {
-        let changed = self
-            .local_channels
-            .insert(channel_key(topic, channel), until_ms)
-            != Some(until_ms);
+        let now_ms = unix_millis();
+        self.prune_expired(now_ms);
+        let key = channel_key(topic, channel);
+        let changed = if until_ms > now_ms {
+            self.local_channels.insert(key, until_ms) != Some(until_ms)
+        } else {
+            self.local_channels.remove(&key).is_some()
+        };
         self.sync_active_flag();
         changed
     }
 
     pub(crate) fn clear_channel(&mut self, topic: &str, channel: &str) -> bool {
+        self.prune_expired(unix_millis());
         let key = channel_key(topic, channel);
         let removed_global = self.channels.remove(&key).is_some();
         let removed_local = self.local_channels.remove(&key).is_some();
@@ -175,10 +210,15 @@ impl FenceCatalog {
         let now_ms = unix_millis();
         self.local_channels.retain(|_, until_ms| *until_ms > now_ms);
         self.revision = snapshot.revision;
-        self.topics = snapshot.topics;
+        self.topics = snapshot
+            .topics
+            .into_iter()
+            .filter(|(_, until_ms)| *until_ms > now_ms)
+            .collect();
         self.channels = snapshot
             .channels
             .into_iter()
+            .filter(|fence| fence.until_ms > now_ms)
             .map(|fence| (channel_key(&fence.topic, &fence.channel), fence.until_ms))
             .collect();
         self.sync_active_flag();
@@ -239,5 +279,37 @@ mod tests {
 
         let (_, reopened) = FenceCatalog::load(root.path()).unwrap();
         assert!(reopened.channel_blocked("events", "workers", unix_millis()));
+    }
+
+    #[test]
+    fn expired_fences_are_pruned_on_mutation_and_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, mut catalog) = FenceCatalog::load(root.path()).unwrap();
+        let expired = unix_millis().saturating_sub(10);
+        catalog.topics.insert("old-topic".into(), expired);
+        catalog
+            .channels
+            .insert(channel_key("old-topic", "old-chan"), expired);
+        catalog
+            .local_channels
+            .insert(channel_key("old-topic", "old-local"), expired);
+        catalog.sync_active_flag();
+        assert!(catalog.active_flag().load(Ordering::Acquire));
+        catalog.store(&path).unwrap();
+
+        let (_, reopened) = FenceCatalog::load(root.path()).unwrap();
+        assert!(reopened.is_empty());
+        assert!(!reopened.active_flag().load(Ordering::Acquire));
+
+        let mut mutating = catalog;
+        mutating.set_topic("fresh-topic", unix_millis() + 60_000);
+        assert_eq!(mutating.topics.len(), 1);
+        assert!(mutating.channels.is_empty());
+        assert!(mutating.local_channels.is_empty());
+        assert!(mutating.active_flag().load(Ordering::Acquire));
+
+        assert!(mutating.prune_expired(unix_millis() + 120_000));
+        assert!(mutating.is_empty());
+        assert!(!mutating.active_flag().load(Ordering::Acquire));
     }
 }

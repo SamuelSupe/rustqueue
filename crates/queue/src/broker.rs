@@ -299,8 +299,22 @@ impl Broker {
                 "broker timeouts exceed the platform timer range".into(),
             ));
         }
+        let active_record_bytes = if config.storage_feature_level >= 2 {
+            rustqueue_storage::MAX_RECORD_BYTES
+        } else {
+            rustqueue_storage::LEGACY_MAX_RECORD_BYTES
+        };
+        let max_single_message_bytes = active_record_bytes.saturating_sub(24);
+        if config.max_message_bytes == 0 || config.max_message_bytes > max_single_message_bytes {
+            return Err(BrokerError::InvalidRecord(format!(
+                "max_message_bytes must fit 1..={max_single_message_bytes} at storage feature level {}",
+                config.storage_feature_level
+            )));
+        }
         let readable_message_bytes = if config.storage_feature_level >= 2 {
-            FEATURE_LEVEL_2_MAX_MESSAGE_BYTES
+            config
+                .max_message_bytes
+                .max(FEATURE_LEVEL_2_MAX_MESSAGE_BYTES)
         } else {
             config.max_message_bytes
         };

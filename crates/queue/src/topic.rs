@@ -633,7 +633,14 @@ impl Topic {
         }
     }
 
+    pub fn is_deleted(&self) -> bool {
+        self.manifest.deleted
+    }
+
     pub fn set_policy(&mut self, policy: TopicPolicy) -> Result<bool, BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let policy = policy
             .validate()
             .map_err(|error| BrokerError::InvalidTopicPolicy(error.into()))?;
@@ -677,6 +684,9 @@ impl Topic {
     }
 
     pub fn set_paused(&mut self, paused: bool) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         self.manifest.paused = paused;
         store_atomic(&self.manifest_path, &self.manifest)?;
         Ok(())
@@ -740,6 +750,9 @@ impl Topic {
     }
 
     pub fn delete_channel(&mut self, name: &str) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let state = &self
             .channels
             .get(name)
@@ -773,9 +786,9 @@ impl Topic {
         names
     }
 
-    pub fn channel_counts(&mut self, channel: &str) -> Result<(u64, u64, u64), BrokerError> {
+    pub fn channel_counts(&self, channel: &str) -> Result<(u64, u64, u64), BrokerError> {
         let now_ms = now_ms();
-        let last_position = self.deliverable_position;
+        let last_position = self.last_position();
         let channel = self
             .channels
             .get(channel)

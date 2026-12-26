@@ -126,21 +126,29 @@ impl Broker {
         topic: &str,
         policy: TopicPolicy,
     ) -> Result<bool, BrokerError> {
+        validate_name(topic).map_err(|_| BrokerError::InvalidTopic)?;
         let policy = policy
             .validate()
             .map_err(|error| BrokerError::InvalidTopicPolicy(error.into()))?;
+        self.ensure_management_access(topic, None)?;
         let _outbox_guard = self.inner.outbox_moves.lock().await;
         let broker = self.clone();
         let topic = topic.to_owned();
         let topic_for_update = topic.clone();
         let changed = self
             .storage_task(move || {
+                let _lifecycle = broker.inner.topic_lifecycle.lock();
+                broker.ensure_management_access(&topic_for_update, None)?;
                 let handle = broker.topic(&topic_for_update)?;
                 let _commit_gate = handle.commit_gate.lock();
                 let _channel_commit_gate = handle.channel_commit_gate.lock();
                 let mut state = handle.state.lock();
                 let changed = handle.set_policy(&mut state, policy)?;
                 broker.replace_expiration_schedule_locked(&topic_for_update, &state)?;
+                drop(state);
+                if changed {
+                    broker.bump_registry()?;
+                }
                 Ok(changed)
             })
             .await?;
