@@ -8,9 +8,23 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::future::Future;
+use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::timeout::RequestBodyTimeoutLayer;
+
+const MAX_HTTP_CONNECTIONS: usize = 1024;
+const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const HTTP_BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 struct TopicQuery {
@@ -57,6 +71,7 @@ pub fn router_with_origins(directory: Directory, allowed_origins: &[String]) -> 
         .route("/v1/health", get(health))
         .route("/metrics", get(prometheus))
         .layer(middleware::from_fn(nsq_content_negotiation))
+        .layer(RequestBodyTimeoutLayer::new(HTTP_BODY_TIMEOUT))
         .with_state(directory)
 }
 
@@ -108,10 +123,271 @@ pub async fn serve(
     directory: Directory,
     allowed_origins: Vec<String>,
 ) -> anyhow::Result<()> {
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    serve_with_shutdown(
+        address,
+        directory,
+        allowed_origins,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+pub async fn serve_with_shutdown<F>(
+    address: SocketAddr,
+    directory: Directory,
+    allowed_origins: Vec<String>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind(address).await?;
     tracing::info!(%address, "RustQueue discovery API listening");
-    axum::serve(listener, router_with_origins(directory, &allowed_origins)).await?;
+    let bounded = BoundedHttpListener::new(
+        listener,
+        MAX_HTTP_CONNECTIONS,
+        HTTP_HEADER_TIMEOUT,
+        HTTP_IDLE_TIMEOUT,
+    );
+    axum::serve(bounded, router_with_origins(directory, &allowed_origins))
+        .with_graceful_shutdown(shutdown)
+        .await?;
     Ok(())
+}
+
+struct BoundedHttpListener {
+    listener: TcpListener,
+    permits: Arc<Semaphore>,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+}
+
+impl BoundedHttpListener {
+    fn new(
+        listener: TcpListener,
+        max_connections: usize,
+        header_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            listener,
+            permits: Arc::new(Semaphore::new(max_connections.max(1))),
+            header_timeout,
+            idle_timeout,
+        }
+    }
+}
+
+impl axum::serve::Listener for BoundedHttpListener {
+    type Io = BoundedHttpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, addr)) => {
+                    let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() else {
+                        tracing::warn!(
+                            %addr,
+                            "rejecting discovery HTTP connection because limit is reached"
+                        );
+                        continue;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    return (
+                        BoundedHttpStream::new(
+                            stream,
+                            permit,
+                            self.header_timeout,
+                            self.idle_timeout,
+                        ),
+                        addr,
+                    );
+                }
+                Err(error) => handle_accept_error(&error).await,
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
+}
+
+async fn handle_accept_error(error: &io::Error) {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    ) {
+        return;
+    }
+    tracing::warn!(%error, "discovery HTTP accept error; retrying");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+enum HttpReadPhase {
+    ReadingHeaders {
+        deadline: Pin<Box<tokio::time::Sleep>>,
+        tail: [u8; 4],
+        tail_len: usize,
+    },
+    Active,
+    Idle {
+        deadline: Pin<Box<tokio::time::Sleep>>,
+    },
+}
+
+struct BoundedHttpStream {
+    inner: TcpStream,
+    _permit: OwnedSemaphorePermit,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    phase: HttpReadPhase,
+}
+
+impl BoundedHttpStream {
+    fn new(
+        inner: TcpStream,
+        permit: OwnedSemaphorePermit,
+        header_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> Self {
+        Self {
+            inner,
+            _permit: permit,
+            header_timeout,
+            idle_timeout,
+            phase: HttpReadPhase::ReadingHeaders {
+                deadline: Box::pin(tokio::time::sleep(header_timeout)),
+                tail: [0; 4],
+                tail_len: 0,
+            },
+        }
+    }
+
+    fn advance_header_scan(&mut self, bytes: &[u8]) {
+        if matches!(self.phase, HttpReadPhase::Idle { .. }) {
+            self.phase = HttpReadPhase::ReadingHeaders {
+                deadline: Box::pin(tokio::time::sleep(self.header_timeout)),
+                tail: [0; 4],
+                tail_len: 0,
+            };
+        }
+        if let HttpReadPhase::ReadingHeaders { tail, tail_len, .. } = &mut self.phase {
+            if scan_header_end(tail, tail_len, bytes) {
+                self.phase = HttpReadPhase::Active;
+            }
+        }
+    }
+}
+
+fn scan_header_end(tail: &mut [u8; 4], tail_len: &mut usize, bytes: &[u8]) -> bool {
+    for &byte in bytes {
+        if *tail_len < 4 {
+            tail[*tail_len] = byte;
+            *tail_len += 1;
+        } else {
+            tail.copy_within(1..4, 0);
+            tail[3] = byte;
+        }
+        let len = *tail_len;
+        if (len >= 4 && &tail[..4] == b"\r\n\r\n") || (len >= 2 && &tail[len - 2..len] == b"\n\n") {
+            return true;
+        }
+    }
+    false
+}
+
+impl AsyncRead for BoundedHttpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        match &mut this.phase {
+            HttpReadPhase::ReadingHeaders { deadline, .. } => {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP header read timed out",
+                    )));
+                }
+            }
+            HttpReadPhase::Idle { deadline } => {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "HTTP keep-alive idle timed out",
+                    )));
+                }
+            }
+            HttpReadPhase::Active => {}
+        }
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(())) => {
+                let filled = buf.filled();
+                if filled.len() > before {
+                    this.advance_header_scan(&filled[before..]);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for BoundedHttpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.as_mut().get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    let chunk = &buf[..written];
+                    match &mut this.phase {
+                        HttpReadPhase::Active | HttpReadPhase::ReadingHeaders { .. } => {
+                            if chunk.starts_with(b"HTTP/1.")
+                                && !chunk.starts_with(b"HTTP/1.1 100 ")
+                                && !chunk.starts_with(b"HTTP/1.1 101 ")
+                            {
+                                let mut deadline = Box::pin(tokio::time::sleep(this.idle_timeout));
+                                let _ = deadline.as_mut().poll(cx);
+                                this.phase = HttpReadPhase::Idle { deadline };
+                            }
+                        }
+                        HttpReadPhase::Idle { deadline } => {
+                            deadline
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + this.idle_timeout);
+                            let _ = deadline.as_mut().poll(cx);
+                        }
+                    }
+                }
+                Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.as_mut().get_mut();
+        if let HttpReadPhase::Idle { deadline } = &mut this.phase {
+            let _ = deadline.as_mut().poll(cx);
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.as_mut().get_mut().inner).poll_shutdown(cx)
+    }
 }
 
 async fn info(State(directory): State<Directory>) -> Json<Value> {
@@ -521,5 +797,55 @@ mod tests {
         let body = String::from_utf8(body.to_vec()).unwrap();
         assert!(body.contains("rustqueue_discovery_source_ready 1\n"));
         assert!(body.contains("rustqueue_discovery_lookup_ready 1\n"));
+    }
+
+    #[tokio::test]
+    async fn slowloris_incomplete_headers_time_out_and_connection_cap_enforced() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bounded = BoundedHttpListener::new(
+            listener,
+            1,
+            Duration::from_millis(80),
+            Duration::from_secs(5),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(bounded, router(Directory::default()))
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /ping HTTP/1.1\r\nX-Slow: ")
+            .await
+            .unwrap();
+
+        // While the single permit is held, a second connection is dropped immediately.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let mut rejected = TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 16];
+        let rejected_read =
+            tokio::time::timeout(Duration::from_millis(200), rejected.read(&mut buf))
+                .await
+                .unwrap();
+        assert!(matches!(rejected_read, Ok(0) | Err(_)));
+
+        // The slowloris client is closed once header_timeout fires.
+        let slow_read = tokio::time::timeout(Duration::from_millis(500), slow.read(&mut buf))
+            .await
+            .unwrap();
+        assert!(matches!(slow_read, Ok(0) | Err(_)));
+
+        let _ = shutdown_tx.send(());
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

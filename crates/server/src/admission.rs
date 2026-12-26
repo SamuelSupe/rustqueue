@@ -27,8 +27,93 @@ pub struct PublishReservation {
     bytes: usize,
     publish_metrics: bool,
     metrics: Arc<Metrics>,
-    _node: OwnedSemaphorePermit,
-    _connection: Option<OwnedSemaphorePermit>,
+    node: OwnedSemaphorePermit,
+    connection: Option<OwnedSemaphorePermit>,
+}
+
+impl PublishReservation {
+    pub fn shrink(&mut self, new_bytes: usize) {
+        if new_bytes >= self.bytes {
+            return;
+        }
+        let target_units = units(new_bytes);
+        let current_node = self.node.num_permits();
+        if current_node > target_units {
+            let _ = self.node.split(current_node - target_units);
+        }
+        if let Some(conn) = &mut self.connection {
+            let current_conn = conn.num_permits();
+            if current_conn > target_units {
+                let _ = conn.split(current_conn - target_units);
+            }
+        }
+        if self.publish_metrics {
+            self.metrics
+                .publish_inflight_bytes
+                .fetch_sub((self.bytes - new_bytes) as i64, Ordering::Relaxed);
+        }
+        self.bytes = new_bytes;
+    }
+
+    pub fn try_grow(
+        &mut self,
+        admission: &PublishAdmission,
+        connection: Option<&ConnectionBudget>,
+        new_total_bytes: usize,
+    ) -> bool {
+        if new_total_bytes <= self.bytes {
+            return true;
+        }
+        let target_units = units(new_total_bytes);
+        let current_units = self.node.num_permits();
+        let extra_units = target_units.saturating_sub(current_units);
+        if extra_units > 0 {
+            if self.publish_metrics && !admission.storage_ready() {
+                admission.record_rejected(new_total_bytes - self.bytes);
+                return false;
+            }
+            let Ok(extra_u32) = u32::try_from(extra_units) else {
+                if self.publish_metrics {
+                    admission.record_rejected(new_total_bytes - self.bytes);
+                }
+                return false;
+            };
+            let extra_conn = match connection {
+                Some(budget) => match Arc::clone(&budget.permits).try_acquire_many_owned(extra_u32)
+                {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        if self.publish_metrics {
+                            admission.record_rejected(new_total_bytes - self.bytes);
+                        }
+                        return false;
+                    }
+                },
+                None => None,
+            };
+            let extra_node = match Arc::clone(&admission.permits).try_acquire_many_owned(extra_u32)
+            {
+                Ok(permit) => permit,
+                Err(_) => {
+                    if self.publish_metrics {
+                        admission.record_rejected(new_total_bytes - self.bytes);
+                    }
+                    return false;
+                }
+            };
+            self.node.merge(extra_node);
+            if let (Some(existing), Some(extra)) = (&mut self.connection, extra_conn) {
+                existing.merge(extra);
+            }
+        }
+        if self.publish_metrics {
+            self.metrics
+                .publish_inflight_bytes
+                .fetch_add((new_total_bytes - self.bytes) as i64, Ordering::Relaxed);
+        }
+        self.bytes = new_total_bytes;
+        true
+    }
 }
 
 impl std::fmt::Debug for PublishReservation {
@@ -61,14 +146,6 @@ impl PublishAdmission {
         self.try_reserve_inner(bytes, None, true)
     }
 
-    pub fn try_reserve_publish(
-        &self,
-        bytes: usize,
-        shape: PublishShape,
-    ) -> Option<PublishReservation> {
-        self.try_reserve(working_set_bytes(bytes, shape))
-    }
-
     pub fn try_reserve_connection(
         &self,
         bytes: usize,
@@ -82,15 +159,6 @@ impl PublishAdmission {
             }
         };
         self.try_reserve_inner(bytes, connection, true)
-    }
-
-    pub fn try_reserve_connection_publish(
-        &self,
-        bytes: usize,
-        shape: PublishShape,
-        connection: &ConnectionBudget,
-    ) -> Option<PublishReservation> {
-        self.try_reserve_connection(working_set_bytes(bytes, shape), connection)
     }
 
     pub fn try_reserve_control(
@@ -132,8 +200,8 @@ impl PublishAdmission {
             bytes,
             publish_metrics,
             metrics: Arc::clone(&self.metrics),
-            _node: node,
-            _connection: connection,
+            node,
+            connection,
         })
     }
 
@@ -247,5 +315,28 @@ mod tests {
         assert!(admission
             .try_reserve_control(4096, &second_connection)
             .is_some());
+    }
+
+    #[test]
+    fn reservation_grow_and_shrink_keep_permits_and_metrics_exact() {
+        let metrics = Arc::new(Metrics::default());
+        let admission = PublishAdmission::new(16 * 1024, Arc::clone(&metrics));
+        let connection = ConnectionBudget::new(16 * 1024);
+        let mut res = admission.try_reserve_connection(4096, &connection).unwrap();
+        assert_eq!(metrics.publish_inflight_bytes.load(Ordering::Relaxed), 4096);
+        assert!(res.try_grow(&admission, Some(&connection), 12 * 1024));
+        assert_eq!(
+            metrics.publish_inflight_bytes.load(Ordering::Relaxed),
+            12 * 1024
+        );
+        assert!(!res.try_grow(&admission, Some(&connection), 20 * 1024));
+        res.shrink(4096);
+        assert_eq!(metrics.publish_inflight_bytes.load(Ordering::Relaxed), 4096);
+        // 12 KiB is free again after shrinking from 12 KiB to 4 KiB
+        assert!(admission
+            .try_reserve_connection(12 * 1024, &connection)
+            .is_some());
+        drop(res);
+        assert_eq!(metrics.publish_inflight_bytes.load(Ordering::Relaxed), 0);
     }
 }

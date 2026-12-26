@@ -131,6 +131,8 @@ struct InFlightDelivery {
     _lease: Option<rustqueue_queue::DeliveryLease>,
 }
 
+const MAX_NOOPS_PER_SECOND: u32 = 256;
+
 struct SessionState {
     identified: bool,
     encrypted: bool,
@@ -151,9 +153,22 @@ struct SessionState {
     pending_channel_ops: HashSet<u64>,
     closing: bool,
     client_identity: ClientIdentity,
+    noop_window_start: Instant,
+    noop_count: u32,
 }
 
 impl SessionState {
+    fn observe_noop(&mut self) -> bool {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.noop_window_start) >= Duration::from_secs(1) {
+            self.noop_window_start = now;
+            self.noop_count = 1;
+            return true;
+        }
+        self.noop_count = self.noop_count.saturating_add(1);
+        self.noop_count <= MAX_NOOPS_PER_SECOND
+    }
+
     fn accept_sample(&mut self) -> bool {
         if self.sample_rate == 0 {
             return true;
@@ -239,7 +254,13 @@ pub async fn serve(
     let mut sessions = JoinSet::new();
     loop {
         let accepted = tokio::select! {
-            result = listener.accept() => Some(result?),
+            result = listener.accept() => match result {
+                Ok(pair) => Some(pair),
+                Err(error) => {
+                    handle_accept_error(&error).await;
+                    None
+                }
+            },
             result = sessions.join_next(), if !sessions.is_empty() => {
                 log_session_result(result);
                 None
@@ -269,6 +290,7 @@ pub async fn serve(
         let delivering = Arc::clone(&delivering);
         let publish_admission = Arc::clone(&publish_admission);
         let subscriptions = subscriptions.clone();
+        let session_shutdown = shutdown.clone();
         sessions.spawn(async move {
             let _permit = permit;
             metrics.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -285,6 +307,7 @@ pub async fn serve(
                 delivering,
                 publish_admission,
                 subscriptions,
+                session_shutdown,
             )
             .await
             {
@@ -320,6 +343,53 @@ fn log_session_result(result: Option<Result<(), tokio::task::JoinError>>) {
     }
 }
 
+fn is_per_connection_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+async fn handle_accept_error(error: &std::io::Error) {
+    if is_per_connection_accept_error(error) {
+        return;
+    }
+    warn!(%error, "NSQ TCP accept error; backing off");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+async fn write_frame_handshake<W>(
+    writer: &mut W,
+    frame_type: FrameType,
+    body: &[u8],
+    timeout: Duration,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, write_frame(writer, frame_type, body))
+        .await
+        .context("handshake frame write timed out")??;
+    Ok(())
+}
+
+async fn write_error_handshake<W>(
+    writer: &mut W,
+    code: &str,
+    detail: &str,
+    timeout: Duration,
+) -> anyhow::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, write_error(writer, code, detail))
+        .await
+        .context("handshake error write timed out")??;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: TcpStream,
@@ -334,13 +404,18 @@ async fn handle_connection(
     delivering: Arc<AtomicBool>,
     publish_admission: Arc<PublishAdmission>,
     subscriptions: SubscriptionRegistry,
+    mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     stream.set_nodelay(true)?;
     let handshake_timeout = Duration::from_millis(config.limits.client_handshake_timeout_ms);
     let mut magic = [0u8; 4];
-    tokio::time::timeout(handshake_timeout, stream.read_exact(&mut magic))
-        .await
-        .context("client magic timeout")??;
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+        result = tokio::time::timeout(handshake_timeout, stream.read_exact(&mut magic)) => {
+            result.context("client magic timeout")??;
+        }
+    }
     if &magic != MAGIC_V2 {
         anyhow::bail!("unsupported protocol magic");
     }
@@ -348,20 +423,30 @@ async fn handle_connection(
     let connection_budget = Arc::new(ConnectionBudget::new(
         config.limits.connection_publish_inflight_bytes,
     ));
-    let first =
-        match read_initial_command(&mut stream, config, &publish_admission, &connection_budget)
-            .await
-        {
+    let auth_required = authenticator.is_some();
+    let authed = Arc::new(AtomicBool::new(false));
+    let first = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+        result = read_initial_command(
+            &mut stream,
+            config,
+            &publish_admission,
+            &connection_budget,
+            auth_required,
+            &authed,
+        ) => match result {
             Ok(command) => command,
             Err(CommandReadError::Io(error)) => return Err(error.into()),
             Err(CommandReadError::Protocol { code, detail }) => {
                 if disconnect_on_retriable_protocol_error(config, code) {
                     return Ok(());
                 }
-                write_error(&mut stream, code, &detail).await?;
+                write_error_handshake(&mut stream, code, &detail, handshake_timeout).await?;
                 return Ok(());
             }
-        };
+        }
+    };
     let mut state = SessionState {
         identified: false,
         encrypted: false,
@@ -387,6 +472,8 @@ async fn handle_connection(
             remote_address: peer.to_string(),
             ..ClientIdentity::default()
         },
+        noop_window_start: Instant::now(),
+        noop_count: 0,
     };
 
     let (mut io, pending, negotiated): (BoxIo, Option<ParsedCommand>, Option<Compression>) =
@@ -394,7 +481,13 @@ async fn handle_connection(
             let identify = match parse_identify(first.body.as_deref().unwrap_or_default(), config) {
                 Ok(identify) => identify,
                 Err(error) => {
-                    write_error(&mut stream, "E_BAD_BODY", &error.to_string()).await?;
+                    write_error_handshake(
+                        &mut stream,
+                        "E_BAD_BODY",
+                        &error.to_string(),
+                        handshake_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 }
             };
@@ -410,7 +503,13 @@ async fn handle_connection(
             let (heartbeat, message_timeout, output, sample_rate) = match delivery_settings {
                 Ok(settings) => settings,
                 Err(error) => {
-                    write_error(&mut stream, "E_BAD_BODY", &error.to_string()).await?;
+                    write_error_handshake(
+                        &mut stream,
+                        "E_BAD_BODY",
+                        &error.to_string(),
+                        handshake_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 }
             };
@@ -424,23 +523,41 @@ async fn handle_connection(
             state.client_identity.user_agent = identify.user_agent.clone();
             state.client_identity.sample_rate = sample_rate;
             let use_tls = identify.feature_negotiation && identify.tls_v1 && tls_acceptor.is_some();
+            if config.security.tls.as_ref().is_some_and(|tls| tls.required) && !use_tls {
+                write_frame_handshake(
+                    &mut stream,
+                    FrameType::Error,
+                    b"E_TLS_REQUIRED TLS is required",
+                    handshake_timeout,
+                )
+                .await?;
+                return Ok(());
+            }
             let negotiated = match negotiate_compression(&identify, config) {
                 Ok(compression) => compression,
                 Err(error) => {
-                    write_error(&mut stream, "E_IDENTIFY_FAILED", &error.to_string()).await?;
+                    write_error_handshake(
+                        &mut stream,
+                        "E_IDENTIFY_FAILED",
+                        &error.to_string(),
+                        handshake_timeout,
+                    )
+                    .await?;
                     return Ok(());
                 }
             };
             let response = identify_response(config, use_tls, negotiated, &state);
             if identify.feature_negotiation {
-                write_frame(
+                write_frame_handshake(
                     &mut stream,
                     FrameType::Response,
                     &serde_json::to_vec(&response)?,
+                    handshake_timeout,
                 )
                 .await?;
             } else {
-                write_frame(&mut stream, FrameType::Response, OK).await?;
+                write_frame_handshake(&mut stream, FrameType::Response, OK, handshake_timeout)
+                    .await?;
             }
             if use_tls {
                 let acceptor = tls_acceptor.expect("TLS availability was checked");
@@ -450,7 +567,7 @@ async fn handle_connection(
                     .context("TLS handshake")?;
                 state.tls_common_name = tls::peer_common_name(&tls_stream);
                 let mut io: BoxIo = Box::new(tls_stream);
-                write_frame(&mut io, FrameType::Response, OK).await?;
+                write_frame_handshake(&mut io, FrameType::Response, OK, handshake_timeout).await?;
                 state.encrypted = true;
                 state.client_identity.tls = true;
                 (io, None, negotiated)
@@ -462,7 +579,13 @@ async fn handle_connection(
         };
 
     if config.security.tls.as_ref().is_some_and(|tls| tls.required) && !state.encrypted {
-        write_frame(&mut io, FrameType::Error, b"E_TLS_REQUIRED TLS is required").await?;
+        write_frame_handshake(
+            &mut io,
+            FrameType::Error,
+            b"E_TLS_REQUIRED TLS is required",
+            handshake_timeout,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -473,7 +596,7 @@ async fn handle_connection(
             Compression::Snappy => compression::snappy(io),
             Compression::Deflate(level) => compression::deflate(io, level),
         };
-        write_frame(&mut io, FrameType::Response, OK).await?;
+        write_frame_handshake(&mut io, FrameType::Response, OK, handshake_timeout).await?;
     }
 
     run_session(
@@ -484,15 +607,28 @@ async fn handle_connection(
         broker,
         metrics,
         authenticator,
+        authed,
         ephemeral_consumers,
         accepting,
         delivering,
         publish_admission,
         connection_budget,
         subscriptions,
+        shutdown,
         state,
     )
     .await
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    if *shutdown.borrow() {
+        return;
+    }
+    while shutdown.changed().await.is_ok() {
+        if *shutdown.borrow() {
+            return;
+        }
+    }
 }
 
 fn disconnect_on_retriable_protocol_error(config: &Config, code: &str) -> bool {

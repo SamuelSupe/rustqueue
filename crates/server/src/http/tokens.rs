@@ -50,11 +50,11 @@ impl TokenSource {
         }
     }
 
-    fn refresh(&self) {
+    async fn refresh(&self) {
         let Some(path) = self.path.as_deref() else {
             return;
         };
-        match read_token(path) {
+        match read_token_async(path).await {
             Ok(token) => {
                 let mut state = self.state.write();
                 let changed = !matches!(&*state, TokenState::Ready(current) if current.as_ref() == token.as_ref());
@@ -141,11 +141,11 @@ impl TokenSet {
                     }
                 }
                 _ = interval.tick() => {
-                    self.admin.refresh();
-                    self.publish.refresh();
-                    self.registry.refresh();
-                    self.console.refresh();
-                    self.kodo_cleanup.refresh();
+                    self.admin.refresh().await;
+                    self.publish.refresh().await;
+                    self.registry.refresh().await;
+                    self.console.refresh().await;
+                    self.kodo_cleanup.refresh().await;
                 }
             }
         }
@@ -159,12 +159,19 @@ fn read_token(path: &Path) -> anyhow::Result<Arc<str>> {
     Ok(Arc::from(token))
 }
 
+async fn read_token_async(path: &Path) -> anyhow::Result<Arc<str>> {
+    let token = tokio::fs::read_to_string(path).await?;
+    let token = token.trim();
+    anyhow::ensure!(!token.is_empty(), "token file {} is empty", path.display());
+    Ok(Arc::from(token))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn configured_tokens_reload_and_fail_closed() {
+    #[tokio::test]
+    async fn configured_tokens_reload_and_fail_closed() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("token");
         std::fs::write(&path, "first\n").unwrap();
@@ -172,11 +179,11 @@ mod tests {
         assert_eq!(source.expected().unwrap().unwrap().as_ref(), "first");
 
         std::fs::write(&path, "second\n").unwrap();
-        source.refresh();
+        source.refresh().await;
         assert_eq!(source.expected().unwrap().unwrap().as_ref(), "second");
 
         std::fs::write(&path, "\n").unwrap();
-        source.refresh();
+        source.refresh().await;
         assert_eq!(source.expected(), Err("registry"));
     }
 

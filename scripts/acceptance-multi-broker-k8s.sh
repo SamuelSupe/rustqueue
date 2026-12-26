@@ -513,7 +513,8 @@ wait_queue_phase RolloutAwaitingApproval 180
   exit 1
 }
 [[ "$(kubectl -n "$NAMESPACE" exec "$QUEUE-2" -c broker -- \
-  curl -fsS 'http://127.0.0.1:4151/v1/stats?topic=rollout_backlog' | jq -r '.topics[0].message_count > 0')" == "true" ]] || {
+  curl -fsS -H "Authorization: Bearer $REGISTRY_TOKEN" \
+  'http://127.0.0.1:4151/v1/stats?topic=rollout_backlog' | jq -r '.topics[0].message_count > 0')" == "true" ]] || {
   echo "canary replacement did not preserve its durable backlog" >&2
   exit 1
 }

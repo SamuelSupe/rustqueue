@@ -2,6 +2,7 @@ use parking_lot::RwLock;
 use rand::seq::SliceRandom;
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Deref;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -15,12 +16,66 @@ pub struct Backend {
 }
 
 impl Backend {
+    pub fn is_valid(&self) -> bool {
+        self.node_id != 0
+            && self.tcp_port != 0
+            && self.http_port != 0
+            && is_valid_broadcast_address(&self.broadcast_address)
+    }
+
     pub fn tcp_address(&self) -> String {
         rustqueue_telemetry::format_host_port(&self.broadcast_address, self.tcp_port)
     }
     pub fn http_origin(&self) -> String {
         rustqueue_telemetry::http_origin(&self.broadcast_address, self.http_port)
     }
+}
+
+pub fn is_valid_broadcast_address(address: &str) -> bool {
+    if address.is_empty()
+        || address.len() > 253
+        || !address.is_ascii()
+        || address.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(
+                    byte,
+                    b'/' | b'?' | b'#' | b'@' | b'*' | b'\\' | b',' | b'[' | b']'
+                )
+        })
+    {
+        return false;
+    }
+    if address.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if address.contains(':')
+        || address.starts_with('.')
+        || address.ends_with('.')
+        || address.eq_ignore_ascii_case("metadata.google.internal")
+        || address.eq_ignore_ascii_case("instance-data")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = address.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return false;
+    }
+    if labels
+        .iter()
+        .all(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return address.parse::<Ipv4Addr>().is_ok();
+    }
+    true
 }
 
 #[derive(Clone, Default)]
@@ -71,6 +126,16 @@ impl BackendPool {
     pub fn replace(&self, backends: Vec<Backend>) {
         let mut unique = BTreeMap::new();
         for backend in backends {
+            if !backend.is_valid() {
+                tracing::warn!(
+                    node_id = backend.node_id,
+                    broadcast_address = %backend.broadcast_address,
+                    tcp_port = backend.tcp_port,
+                    http_port = backend.http_port,
+                    "ignoring invalid backend returned by discovery"
+                );
+                continue;
+            }
             unique.insert(backend.node_id, backend);
         }
         let mut state = self.inner.write();
@@ -240,6 +305,57 @@ mod tests {
         };
         assert_eq!(backend.tcp_address(), "[2001:db8::1]:4150");
         assert_eq!(backend.http_origin(), "http://[2001:db8::1]:4151");
+    }
+
+    #[test]
+    fn pool_rejects_invalid_or_url_injecting_backends() {
+        let pool = BackendPool::default();
+        pool.replace(vec![
+            Backend {
+                broadcast_address: "169.254.169.254/latest/meta-data/#".into(),
+                tcp_port: 4150,
+                http_port: 4151,
+                node_id: 1,
+            },
+            Backend {
+                broadcast_address: "user@broker-1".into(),
+                tcp_port: 4150,
+                http_port: 4151,
+                node_id: 2,
+            },
+            Backend {
+                broadcast_address: "broker-3".into(),
+                tcp_port: 0,
+                http_port: 4151,
+                node_id: 3,
+            },
+            Backend {
+                broadcast_address: "broker-4".into(),
+                tcp_port: 4150,
+                http_port: 0,
+                node_id: 4,
+            },
+            Backend {
+                broadcast_address: "broker-0".into(),
+                tcp_port: 4150,
+                http_port: 4151,
+                node_id: 0,
+            },
+            Backend {
+                broadcast_address: "metadata.google.internal".into(),
+                tcp_port: 4150,
+                http_port: 4151,
+                node_id: 5,
+            },
+            Backend {
+                broadcast_address: "broker-valid.internal".into(),
+                tcp_port: 4150,
+                http_port: 4151,
+                node_id: 6,
+            },
+        ]);
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.all()[0].node_id, 6);
     }
 
     #[test]

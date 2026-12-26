@@ -2,7 +2,8 @@ use crate::backend::{Backend, BackendPool};
 use crate::metrics::ProxyMetrics;
 use axum::body::Bytes;
 use rustqueue_protocol::{
-    encode_frame, Command, FrameType, IdentifyRequest, IdentifyResponse, HEARTBEAT, MAGIC_V2, OK,
+    encode_frame, Command, FrameType, IdentifyRequest, IdentifyResponse, HEARTBEAT, MAGIC_V2,
+    MAX_IDENTIFY_BODY_BYTES, OK,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -17,6 +18,7 @@ use tokio::time::{Instant, Sleep};
 
 const MAX_COMMAND_LINE_BYTES: usize = 1024;
 const MAX_BACKEND_FRAME_BYTES: usize = 1024 * 1024;
+const INITIAL_BODY_CHUNK_BYTES: usize = 64 * 1024;
 const BACKEND_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const BACKEND_IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 // Kodo's go-nsq producer waits at most 60 seconds for the response. Two
@@ -25,6 +27,7 @@ const BACKEND_IDENTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 // cross a temporarily congested cluster network.
 const BACKEND_WRITE_TIMEOUT: Duration = Duration::from_secs(12);
 const BACKEND_TIMEOUT: Duration = Duration::from_secs(15);
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PUBLISH_ATTEMPTS: usize = 3;
 const PUBLISH_DEADLINE: Duration = Duration::from_secs(55);
 const NEW_ATTEMPT_BUDGET: Duration = Duration::from_secs(34);
@@ -35,6 +38,7 @@ struct ClientCommand {
     line: Vec<u8>,
     body: Option<Bytes>,
     permit: Option<OwnedSemaphorePermit>,
+    _connection_permit: Option<OwnedSemaphorePermit>,
 }
 
 struct BrokerSession {
@@ -83,7 +87,11 @@ pub(super) async fn run(
     }
     let (reader, mut writer) = client.into_split();
     let mut reader = tokio::io::BufReader::new(reader);
-    let (commands, mut incoming) = tokio::sync::mpsc::channel(16);
+    let connection_budget = Arc::new(Semaphore::new(super::maximum_gateway_working_set(
+        limits.max_message_bytes,
+        limits.max_body_bytes,
+    )));
+    let (commands, mut incoming) = tokio::sync::mpsc::channel(1);
     let reader_task = tokio::spawn(async move {
         loop {
             let command = read_command(
@@ -92,6 +100,7 @@ pub(super) async fn run(
                 limits.max_body_bytes,
                 limits.command_timeout,
                 &limits.inflight_bytes,
+                &connection_budget,
             )
             .await;
             let failed = command.is_err();
@@ -107,6 +116,7 @@ pub(super) async fn run(
     let mut backend_identify = default_backend_identify();
     let mut backend_session = None;
     let mut _identify_permit = None;
+    let mut _identify_conn_permit = None;
 
     loop {
         tokio::select! {
@@ -141,6 +151,10 @@ pub(super) async fn run(
                                 break;
                             }
                         };
+                        if let Err(error) = request.validate() {
+                            write_error(&mut writer, "E_BAD_BODY", &error.to_string()).await?;
+                            break;
+                        }
                         if request.tls_v1 || request.snappy || request.deflate {
                             write_error(
                                 &mut writer,
@@ -168,9 +182,27 @@ pub(super) async fn run(
                         };
                         let msg_timeout = request.msg_timeout.unwrap_or(60_000).clamp(1_000, 900_000);
                         let feature_negotiation = request.feature_negotiation;
+                        let raw_identify_len = body.len();
                         backend_identify = backend_identify_body(request)?;
                         identified = true;
-                        _identify_permit = command.permit.take();
+                        let retain_bytes = super::command_working_set(
+                            &Command::Identify,
+                            backend_identify.len().min(raw_identify_len),
+                        );
+                        if let Some(mut permit) = command.permit.take() {
+                            let held = permit.num_permits();
+                            if held > retain_bytes {
+                                let _ = permit.split(held - retain_bytes);
+                            }
+                            _identify_permit = Some(permit);
+                        }
+                        if let Some(mut conn_permit) = command._connection_permit.take() {
+                            let held = conn_permit.num_permits();
+                            if held > retain_bytes {
+                                let _ = conn_permit.split(held - retain_bytes);
+                            }
+                            _identify_conn_permit = Some(conn_permit);
+                        }
                         reset_heartbeat(&mut heartbeat, heartbeat_interval);
                         if feature_negotiation {
                             let response = IdentifyResponse {
@@ -353,11 +385,16 @@ async fn connect_backend(
     )
     .await??;
     stream.set_nodelay(true)?;
-    stream.write_all(MAGIC_V2).await?;
-    stream.write_all(b"IDENTIFY\n").await?;
-    stream.write_u32(identify.len() as u32).await?;
-    stream.write_all(identify).await?;
-    stream.flush().await?;
+    tokio::time::timeout(BACKEND_IDENTIFY_TIMEOUT, async {
+        stream.write_all(MAGIC_V2).await?;
+        stream.write_all(b"IDENTIFY\n").await?;
+        stream.write_u32(identify.len() as u32).await?;
+        stream.write_all(identify).await?;
+        stream.flush().await?;
+        io::Result::Ok(())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "backend IDENTIFY write timed out"))??;
     let (frame_type, body) =
         tokio::time::timeout(BACKEND_IDENTIFY_TIMEOUT, read_frame(&mut stream)).await??;
     if frame_type == FrameType::Error as i32 {
@@ -465,6 +502,7 @@ async fn read_command<R>(
     max_body_bytes: usize,
     command_timeout: Duration,
     inflight_bytes: &Arc<Semaphore>,
+    connection_budget: &Arc<Semaphore>,
 ) -> Result<ClientCommand, ReadError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -477,11 +515,28 @@ where
             max_message_bytes,
             max_body_bytes,
             inflight_bytes,
+            connection_budget,
         )
         .await
     })
     .await
     .map_err(|_| ReadError::Protocol("E_INVALID", "command read timed out".into()))?
+}
+
+fn acquire_budget_pair(
+    bytes: usize,
+    inflight_bytes: &Arc<Semaphore>,
+    connection_budget: &Arc<Semaphore>,
+) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), ReadError> {
+    let permits = u32::try_from(bytes)
+        .map_err(|_| ReadError::RetryByReconnect("publish Gateway byte budget is exhausted"))?;
+    let connection = Arc::clone(connection_budget)
+        .try_acquire_many_owned(permits)
+        .map_err(|_| ReadError::RetryByReconnect("publish Gateway byte budget is exhausted"))?;
+    let node = Arc::clone(inflight_bytes)
+        .try_acquire_many_owned(permits)
+        .map_err(|_| ReadError::RetryByReconnect("publish Gateway byte budget is exhausted"))?;
+    Ok((node, connection))
 }
 
 async fn read_started_command<R>(
@@ -490,6 +545,7 @@ async fn read_started_command<R>(
     max_message_bytes: usize,
     max_body_bytes: usize,
     inflight_bytes: &Arc<Semaphore>,
+    connection_budget: &Arc<Semaphore>,
 ) -> Result<ClientCommand, ReadError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -527,7 +583,8 @@ where
     let command = Command::parse(&line)
         .map_err(|error| ReadError::Protocol("E_INVALID", error.to_string()))?;
     let limit = match command {
-        Command::Identify | Command::Auth => Some(("E_BAD_BODY", super::MAX_CONTROL_BODY_BYTES)),
+        Command::Identify => Some(("E_BAD_BODY", MAX_IDENTIFY_BODY_BYTES)),
+        Command::Auth => Some(("E_BAD_BODY", super::MAX_CONTROL_BODY_BYTES)),
         Command::Publish { .. } | Command::DeferredPublish { .. } => {
             Some(("E_BAD_MESSAGE", max_message_bytes))
         }
@@ -540,6 +597,7 @@ where
             line,
             body: None,
             permit: None,
+            _connection_permit: None,
         });
     };
     let length = reader.read_u32().await? as usize;
@@ -549,14 +607,49 @@ where
             format!("command body size {length} is outside 1..={maximum}"),
         ));
     }
-    let working_set = super::command_working_set(&command, length);
-    let permits = u32::try_from(working_set)
-        .map_err(|_| ReadError::RetryByReconnect("publish Gateway byte budget is exhausted"))?;
-    let permit = Arc::clone(inflight_bytes)
-        .try_acquire_many_owned(permits)
-        .map_err(|_| ReadError::RetryByReconnect("publish Gateway byte budget is exhausted"))?;
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).await?;
+    // Acquire incrementally in chunks so a stalled peer sending only a large
+    // declared length cannot pre-allocate or exhaust the full node byte budget.
+    let total_working_set = super::command_working_set(&command, length);
+    let initial_chunk = length.min(INITIAL_BODY_CHUNK_BYTES);
+    let initial_reserve = if matches!(command, Command::Identify) {
+        total_working_set
+    } else {
+        initial_chunk
+    };
+    let (mut permit, mut conn_permit) =
+        acquire_budget_pair(initial_reserve, inflight_bytes, connection_budget)?;
+    let mut reserved = initial_reserve;
+    let mut body = Vec::with_capacity(initial_chunk);
+    let mut remaining = length;
+    let mut scratch = vec![0u8; INITIAL_BODY_CHUNK_BYTES];
+    while remaining > 0 {
+        let want = remaining.min(scratch.len());
+        let target_held = body.len().saturating_add(want);
+        if target_held > reserved {
+            let extra = target_held - reserved;
+            let (more_node, more_conn) =
+                acquire_budget_pair(extra, inflight_bytes, connection_budget)?;
+            permit.merge(more_node);
+            conn_permit.merge(more_conn);
+            reserved = target_held;
+        }
+        let read = reader.read(&mut scratch[..want]).await?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "unexpected EOF while reading command body",
+            )
+            .into());
+        }
+        body.extend_from_slice(&scratch[..read]);
+        remaining -= read;
+    }
+    if total_working_set > reserved {
+        let extra = total_working_set - reserved;
+        let (more_node, more_conn) = acquire_budget_pair(extra, inflight_bytes, connection_budget)?;
+        permit.merge(more_node);
+        conn_permit.merge(more_conn);
+    }
     let body = Bytes::from(body);
     if matches!(command, Command::MultiPublish { .. }) {
         rustqueue_protocol::parse_mpub_bytes(body.clone(), max_message_bytes)
@@ -567,6 +660,7 @@ where
         line,
         body: Some(body),
         permit: Some(permit),
+        _connection_permit: Some(conn_permit),
     })
 }
 
@@ -591,8 +685,24 @@ async fn write_frame<W>(writer: &mut W, frame_type: FrameType, body: &[u8]) -> i
 where
     W: AsyncWrite + Unpin,
 {
-    writer.write_all(&encode_frame(frame_type, body)).await?;
-    writer.flush().await
+    write_frame_timed(writer, frame_type, body, CLIENT_WRITE_TIMEOUT).await
+}
+
+async fn write_frame_timed<W>(
+    writer: &mut W,
+    frame_type: FrameType,
+    body: &[u8],
+    timeout: Duration,
+) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    tokio::time::timeout(timeout, async {
+        writer.write_all(&encode_frame(frame_type, body)).await?;
+        writer.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "gateway frame write timed out"))?
 }
 
 async fn write_error<W>(writer: &mut W, code: &str, detail: &str) -> io::Result<()>
@@ -753,6 +863,7 @@ mod tests {
             line: b"PUB events\n".to_vec(),
             body: Some(Bytes::from_static(b"payload")),
             permit: None,
+            _connection_permit: None,
         };
         let mut current = None;
         assert_eq!(
@@ -788,6 +899,7 @@ mod tests {
             line: b"PUB events\n".to_vec(),
             body: Some(Bytes::from_static(b"payload")),
             permit: None,
+            _connection_permit: None,
         };
         let mut current = None;
         assert_eq!(
@@ -811,8 +923,16 @@ mod tests {
         let (_client, gateway) = tokio::io::duplex(1024);
         let mut gateway = tokio::io::BufReader::new(gateway);
         let budget = Arc::new(Semaphore::new(4));
-        let error = match read_command(&mut gateway, 1024, 1024, Duration::from_millis(10), &budget)
-            .await
+        let conn_budget = Arc::new(Semaphore::new(4));
+        let error = match read_command(
+            &mut gateway,
+            1024,
+            1024,
+            Duration::from_millis(10),
+            &budget,
+            &conn_budget,
+        )
+        .await
         {
             Ok(_) => panic!("idle client command was accepted"),
             Err(error) => error,
@@ -827,8 +947,16 @@ mod tests {
         let mut gateway = tokio::io::BufReader::new(gateway);
         client.write_all(b"PUB events\n\0\0\0\x04x").await.unwrap();
         let budget = Arc::new(Semaphore::new(4));
-        let error = match read_command(&mut gateway, 1024, 1024, Duration::from_millis(10), &budget)
-            .await
+        let conn_budget = Arc::new(Semaphore::new(4));
+        let error = match read_command(
+            &mut gateway,
+            1024,
+            1024,
+            Duration::from_millis(10),
+            &budget,
+            &conn_budget,
+        )
+        .await
         {
             Ok(_) => panic!("partial publish body was accepted"),
             Err(error) => error,
@@ -926,7 +1054,17 @@ mod tests {
             .await
             .unwrap();
         let budget = Arc::new(Semaphore::new(64));
-        let error = match read_command(&mut gateway, 4, 64, Duration::from_secs(1), &budget).await {
+        let conn_budget = Arc::new(Semaphore::new(64));
+        let error = match read_command(
+            &mut gateway,
+            4,
+            64,
+            Duration::from_secs(1),
+            &budget,
+            &conn_budget,
+        )
+        .await
+        {
             Ok(_) => panic!("oversized PUB was accepted"),
             Err(error) => error,
         };
@@ -951,7 +1089,17 @@ mod tests {
             body.len(),
         );
         let budget = Arc::new(Semaphore::new(working_set));
-        let error = match read_command(&mut gateway, 4, 64, Duration::from_secs(1), &budget).await {
+        let conn_budget = Arc::new(Semaphore::new(working_set));
+        let error = match read_command(
+            &mut gateway,
+            4,
+            64,
+            Duration::from_secs(1),
+            &budget,
+            &conn_budget,
+        )
+        .await
+        {
             Ok(_) => panic!("MPUB entry above the message limit was accepted"),
             Err(error) => error,
         };
@@ -972,14 +1120,141 @@ mod tests {
         client.write_u32(body.len() as u32).await.unwrap();
         client.write_all(&body).await.unwrap();
         let budget = Arc::new(Semaphore::new(working_set - 1));
+        let conn_budget = Arc::new(Semaphore::new(working_set));
 
-        let error =
-            match read_command(&mut gateway, 1024, 1024, Duration::from_secs(1), &budget).await {
-                Ok(_) => panic!("malformed MPUB bypassed its metadata budget"),
-                Err(error) => error,
-            };
+        let error = match read_command(
+            &mut gateway,
+            1024,
+            1024,
+            Duration::from_secs(1),
+            &budget,
+            &conn_budget,
+        )
+        .await
+        {
+            Ok(_) => panic!("malformed MPUB bypassed its metadata budget"),
+            Err(error) => error,
+        };
         assert!(matches!(error, ReadError::RetryByReconnect(_)));
         assert_eq!(budget.available_permits(), working_set - 1);
+    }
+
+    #[tokio::test]
+    async fn stalled_large_declared_body_does_not_exhaust_global_budget_upfront() {
+        let (mut client, gateway) = tokio::io::duplex(1024);
+        let mut gateway = tokio::io::BufReader::new(gateway);
+        // Declare a 16 MiB MPUB without sending body bytes.
+        client.write_all(b"MPUB events\n").await.unwrap();
+        client.write_u32(16 * 1024 * 1024).await.unwrap();
+        let total = 2 * 1024 * 1024;
+        let budget = Arc::new(Semaphore::new(total));
+        let conn_budget = Arc::new(Semaphore::new(total));
+
+        let read_fut = read_command(
+            &mut gateway,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+            Duration::from_millis(60),
+            &budget,
+            &conn_budget,
+        );
+        tokio::pin!(read_fut);
+        tokio::select! {
+            _ = &mut read_fut => panic!("stalled command finished early"),
+            _ = tokio::time::sleep(Duration::from_millis(15)) => {
+                // Only the initial chunk (64 KiB) is reserved while stalled, NOT 16 MiB.
+                assert!(budget.available_permits() >= total - INITIAL_BODY_CHUNK_BYTES);
+            }
+        }
+        let err = read_fut.await.err().expect("stalled command must time out");
+        assert!(matches!(err, ReadError::Protocol("E_INVALID", _)));
+        assert_eq!(budget.available_permits(), total);
+    }
+
+    #[tokio::test]
+    async fn gateway_rejects_oversized_identify_fields_and_shrinks_padded_identify_permit() {
+        // 1. Oversized client_id (>256) rejected by IdentifyRequest::validate()
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (client, _) = gateway_listener.accept().await.unwrap();
+            let (_tx, shutdown) = watch::channel(false);
+            let _ = run(
+                client,
+                BackendPool::default(),
+                Limits {
+                    max_message_bytes: 1024,
+                    max_body_bytes: 1024,
+                    command_timeout: Duration::from_secs(1),
+                    inflight_bytes: Arc::new(Semaphore::new(1024 * 1024)),
+                },
+                ProxyMetrics::default(),
+                shutdown,
+            )
+            .await;
+        });
+        let mut client = TcpStream::connect(gateway_address).await.unwrap();
+        client.write_all(MAGIC_V2).await.unwrap();
+        let bad_identify = serde_json::to_vec(&json!({
+            "client_id": "a".repeat(300)
+        }))
+        .unwrap();
+        client.write_all(b"IDENTIFY\n").await.unwrap();
+        client.write_u32(bad_identify.len() as u32).await.unwrap();
+        client.write_all(&bad_identify).await.unwrap();
+        let (frame_type, body) = read_frame(&mut client).await.unwrap();
+        assert_eq!(frame_type, FrameType::Error as i32);
+        assert!(String::from_utf8_lossy(&body).starts_with("E_BAD_BODY"));
+        task.await.unwrap();
+
+        // 2. Padded IDENTIFY releases excess permit budget after re-serialization
+        let padded = format!("{{\"unused\":\"{}\"}}", "x".repeat(10_000));
+        let full_working_set = super::super::command_working_set(&Command::Identify, padded.len());
+        let budget = Arc::new(Semaphore::new(full_working_set));
+        let gateway_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let task_budget = Arc::clone(&budget);
+        let task = tokio::spawn(async move {
+            let (client, _) = gateway_listener.accept().await.unwrap();
+            let (_tx, shutdown) = watch::channel(false);
+            let _ = run(
+                client,
+                BackendPool::default(),
+                Limits {
+                    max_message_bytes: 1024,
+                    max_body_bytes: 1024,
+                    command_timeout: Duration::from_secs(1),
+                    inflight_bytes: task_budget,
+                },
+                ProxyMetrics::default(),
+                shutdown,
+            )
+            .await;
+        });
+        let mut client = TcpStream::connect(gateway_address).await.unwrap();
+        client.write_all(MAGIC_V2).await.unwrap();
+        client.write_all(b"IDENTIFY\n").await.unwrap();
+        client.write_u32(padded.len() as u32).await.unwrap();
+        client.write_all(padded.as_bytes()).await.unwrap();
+        assert_eq!(read_frame(&mut client).await.unwrap().0, 0);
+        // Excess permits from the 10 KiB unknown field were released!
+        assert!(budget.available_permits() > 20_000);
+        drop(client);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_client_frame_write_times_out() {
+        let (mut writer, _stalled_peer) = tokio::io::duplex(1);
+        let err = write_frame_timed(
+            &mut writer,
+            FrameType::Response,
+            &vec![b'x'; 4096],
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]
@@ -992,6 +1267,7 @@ mod tests {
             line: b"PUB events\n".to_vec(),
             body: Some(Bytes::from(vec![0x5a; 4096])),
             permit: None,
+            _connection_permit: None,
         };
         let error = send_before_commit(&mut gateway, &command, Duration::from_millis(10))
             .await
@@ -1024,6 +1300,7 @@ mod tests {
             line: b"PUB events\n".to_vec(),
             body: Some(Bytes::from_static(b"payload")),
             permit: None,
+            _connection_permit: None,
         };
         let mut current = Some(first);
         publish(&pool, &identify, &command, &mut current, &metrics)

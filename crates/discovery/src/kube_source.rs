@@ -9,8 +9,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Semaphore;
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Semaphore};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_REGISTRY_BYTES: usize = 16 * 1024 * 1024;
@@ -28,6 +28,15 @@ pub struct RefreshConfig {
 }
 
 pub async fn run_refresh_loop(directory: Directory, config: RefreshConfig) -> anyhow::Result<()> {
+    let (_tx, shutdown) = watch::channel(false);
+    run_refresh_loop_with_shutdown(directory, config, shutdown).await
+}
+
+pub async fn run_refresh_loop_with_shutdown(
+    directory: Directory,
+    config: RefreshConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
     directory.configure_source_health(config.stale_after);
     let client = Client::try_default()
         .await
@@ -43,7 +52,17 @@ pub async fn run_refresh_loop(directory: Directory, config: RefreshConfig) -> an
     let mut interval = tokio::time::interval(config.poll_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        interval.tick().await;
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            _ = interval.tick() => {}
+        }
+        let cycle_started = Instant::now();
         let _refresh_timer = directory.metrics().refresh.timer();
         match tokio::time::timeout(
             config.endpoint_slice_timeout,
@@ -55,11 +74,11 @@ pub async fn run_refresh_loop(directory: Directory, config: RefreshConfig) -> an
                 let endpoints = endpoints_from_slices(&slices.items, config.fallback_http_port);
                 let endpoints_empty = endpoints.is_empty();
                 directory.replace_endpoints(endpoints);
-                let token = match load_registry_token(config.registry_token_file.as_deref()) {
+                let token = match load_registry_token(config.registry_token_file.as_deref()).await {
                     Ok(token) => token,
                     Err(error) => {
                         tracing::warn!(%error, "registry token reload failed");
-                        directory.expire(config.stale_after);
+                        directory.expire_before(cycle_started.checked_sub(config.stale_after));
                         continue;
                     }
                 };
@@ -81,7 +100,7 @@ pub async fn run_refresh_loop(directory: Directory, config: RefreshConfig) -> an
                 );
             }
         }
-        directory.expire(config.stale_after);
+        directory.expire_before(cycle_started.checked_sub(config.stale_after));
     }
 }
 
@@ -95,11 +114,19 @@ fn endpoints_from_slices(slices: &[EndpointSlice], fallback_port: u16) -> BTreeS
                 ports
                     .iter()
                     .find(|port| port.name.as_deref() == Some("http"))
-                    .or_else(|| ports.first())
+                    .or_else(|| {
+                        ports
+                            .iter()
+                            .find(|port| port.port == Some(i32::from(fallback_port)))
+                    })
                     .and_then(|port| port.port)
             })
             .and_then(|port| u16::try_from(port).ok())
+            .filter(|&port| port != 0)
             .unwrap_or(fallback_port);
+        if port == 0 {
+            continue;
+        }
         for endpoint in &slice.endpoints {
             if endpoint
                 .conditions
@@ -175,11 +202,11 @@ async fn poll_registries(
     while let Some(observation) = polls.next().await {
         if let Some((endpoint, registry)) = observation {
             match registry {
-                Some(registry) if registry.format == 7 => {
-                    successful += 1;
-                    directory.observe(endpoint, registry);
+                Some(registry) => {
+                    if directory.observe(endpoint, registry) {
+                        successful += 1;
+                    }
                 }
-                Some(_) => {}
                 None => {
                     successful += 1;
                 }
@@ -189,11 +216,12 @@ async fn poll_registries(
     successful
 }
 
-fn load_registry_token(path: Option<&Path>) -> anyhow::Result<Option<String>> {
+async fn load_registry_token(path: Option<&Path>) -> anyhow::Result<Option<String>> {
     let Some(path) = path else {
         return Ok(None);
     };
-    let token = std::fs::read_to_string(path)
+    let token = tokio::fs::read_to_string(path)
+        .await
         .with_context(|| format!("read registry token file {}", path.display()))?;
     let token = token.trim();
     anyhow::ensure!(!token.is_empty(), "registry token file is empty");
@@ -248,21 +276,54 @@ mod tests {
     }
 
     #[test]
-    fn registry_token_file_is_reloaded_and_empty_values_fail_closed() {
+    fn endpoints_from_slices_ignores_non_http_first_port_and_zero_port() {
+        let tcp_only = EndpointSlice {
+            endpoints: vec![Endpoint {
+                addresses: vec!["10.0.0.1".into()],
+                ..Default::default()
+            }],
+            ports: Some(vec![EndpointPort {
+                name: Some("tcp".into()),
+                port: Some(4150),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let endpoints = endpoints_from_slices(&[tcp_only], 4151);
+        assert_eq!(endpoints.iter().next().unwrap().http_port, 4151);
+
+        let zero_port = EndpointSlice {
+            endpoints: vec![Endpoint {
+                addresses: vec!["10.0.0.2".into()],
+                ..Default::default()
+            }],
+            ports: Some(vec![EndpointPort {
+                name: Some("http".into()),
+                port: Some(0),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let endpoints = endpoints_from_slices(&[zero_port], 4151);
+        assert_eq!(endpoints.iter().next().unwrap().http_port, 4151);
+    }
+
+    #[tokio::test]
+    async fn registry_token_file_is_reloaded_and_empty_values_fail_closed() {
         let path =
             std::env::temp_dir().join(format!("rustqueue-discovery-token-{}", std::process::id()));
-        std::fs::write(&path, "first\n").unwrap();
+        tokio::fs::write(&path, "first\n").await.unwrap();
         assert_eq!(
-            load_registry_token(Some(&path)).unwrap().as_deref(),
+            load_registry_token(Some(&path)).await.unwrap().as_deref(),
             Some("first")
         );
-        std::fs::write(&path, "second").unwrap();
+        tokio::fs::write(&path, "second").await.unwrap();
         assert_eq!(
-            load_registry_token(Some(&path)).unwrap().as_deref(),
+            load_registry_token(Some(&path)).await.unwrap().as_deref(),
             Some("second")
         );
-        std::fs::write(&path, " \n").unwrap();
-        assert!(load_registry_token(Some(&path)).is_err());
-        std::fs::remove_file(path).unwrap();
+        tokio::fs::write(&path, " \n").await.unwrap();
+        assert!(load_registry_token(Some(&path)).await.is_err());
+        tokio::fs::remove_file(path).await.unwrap();
     }
 }

@@ -5,6 +5,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const EXPECTED_BROKERS: usize = 3;
@@ -16,11 +17,31 @@ const MAX_BACKEND_ERROR_BYTES: usize = 64 * 1024;
 pub(crate) const STATS_WORKING_SET_BYTES: usize = 3 * MAX_STATS_AGGREGATE_BYTES;
 
 #[derive(Clone)]
+pub(crate) struct TokenSource(Arc<PathBuf>);
+
+impl TokenSource {
+    pub(crate) fn from_file(path: Option<PathBuf>) -> Option<Self> {
+        path.map(|path| Self(Arc::new(path)))
+    }
+
+    pub(crate) async fn load(&self) -> anyhow::Result<String> {
+        let raw = tokio::fs::read_to_string(self.0.as_ref()).await?;
+        let token = raw.trim();
+        anyhow::ensure!(
+            !token.is_empty(),
+            "token file {} is empty",
+            self.0.display()
+        );
+        Ok(token.to_owned())
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct KodoConfig {
     pub ordinal: usize,
     pub cleanup_enabled: bool,
-    pub cleanup_token: Option<Arc<str>>,
-    pub registry_token: Option<Arc<str>>,
+    pub cleanup_token: Option<TokenSource>,
+    pub registry_token: Option<TokenSource>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -111,11 +132,24 @@ pub(crate) async fn stats(
         start_time: i64::MAX,
         topics: Vec::new(),
     };
+    let registry_token = match config.registry_token.as_ref() {
+        Some(source) => match source.load().await {
+            Ok(token) => Some(token),
+            Err(error) => {
+                tracing::warn!(%error, "Kodo stats registry token reload failed");
+                return unavailable("Kodo stats registry token is unavailable");
+            }
+        },
+        None => None,
+    };
     let path = force_json_stats(path_and_query);
     let mut aggregate_bytes = 0usize;
     for backend in backends {
-        let response = match client
-            .get(format!("{}{path}", backend.http_origin()))
+        let mut request = client.get(format!("{}{path}", backend.http_origin()));
+        if let Some(token) = registry_token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let response = match request
             .send()
             .await
             .and_then(reqwest::Response::error_for_status)
@@ -177,10 +211,15 @@ pub(crate) async fn delete_channel(
         )
             .into_response();
     }
-    let (Some(cleanup_token), Some(registry_token)) = (
-        config.cleanup_token.as_deref(),
-        config.registry_token.as_deref(),
+    let (Some(cleanup_source), Some(registry_source)) = (
+        config.cleanup_token.as_ref(),
+        config.registry_token.as_ref(),
     ) else {
+        return unavailable("Kodo cleanup tokens are unavailable");
+    };
+    let (Ok(cleanup_token), Ok(registry_token)) =
+        (cleanup_source.load().await, registry_source.load().await)
+    else {
         return unavailable("Kodo cleanup tokens are unavailable");
     };
     let Some(backend) = complete_sharded_backend(pool, config.ordinal) else {
@@ -189,8 +228,8 @@ pub(crate) async fn delete_channel(
 
     if let Err(response) = delete_from_backend(
         client,
-        cleanup_token,
-        registry_token,
+        &cleanup_token,
+        &registry_token,
         &backend,
         topic,
         channel,
@@ -301,9 +340,9 @@ fn complete_sharded_backend(pool: &BackendPool, ordinal: usize) -> Option<Backen
 }
 
 fn force_json_stats(path_and_query: &str) -> String {
-    let (path, query) = path_and_query
+    let query = path_and_query
         .split_once('?')
-        .unwrap_or((path_and_query, ""));
+        .map_or("", |(_, query)| query);
     let mut parameters: Vec<_> = query
         .split('&')
         .filter(|parameter| {
@@ -314,7 +353,7 @@ fn force_json_stats(path_and_query: &str) -> String {
         })
         .collect();
     parameters.push("format=json");
-    format!("{path}?{}", parameters.join("&"))
+    format!("/stats?{}", parameters.join("&"))
 }
 
 fn merge_topics(output: &mut Vec<TopicStats>, topics: Vec<TopicStats>) {
@@ -491,6 +530,24 @@ mod tests {
             "/stats?topic=events&format=json"
         );
         assert_eq!(force_json_stats("/stats"), "/stats?format=json");
+        assert_eq!(
+            force_json_stats("http://gateway:4151/stats?topic=events"),
+            "/stats?topic=events&format=json"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_source_reloads_rotated_secret_files() {
+        let path =
+            std::env::temp_dir().join(format!("rustqueue-proxy-token-{}", std::process::id()));
+        tokio::fs::write(&path, "first\n").await.unwrap();
+        let source = TokenSource::from_file(Some(path.clone())).unwrap();
+        assert_eq!(source.load().await.unwrap(), "first");
+        tokio::fs::write(&path, "second\n").await.unwrap();
+        assert_eq!(source.load().await.unwrap(), "second");
+        tokio::fs::write(&path, " \n").await.unwrap();
+        assert!(source.load().await.is_err());
+        tokio::fs::remove_file(path).await.unwrap();
     }
 
     #[test]

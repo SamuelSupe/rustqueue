@@ -3,7 +3,7 @@ mod auth;
 mod delivery;
 
 pub(super) use admission::WebSocketRuntime;
-use admission::{AdmissionError, ConnectionAdmission};
+use admission::{AdmissionError, ConnectionAdmission, PreAuthAdmission};
 use auth::{
     authenticate_header, ensure_authorized, observe_auth_failure, read_auth, refresh_auth,
     SessionAuth,
@@ -13,11 +13,9 @@ use delivery::{deliver_one, reliable_policy_changed, FRAME_HEADER_BYTES};
 use super::*;
 use crate::subscriptions::ClientIdentity;
 use crate::tcp::EphemeralConsumers;
-use axum::extract::connect_info::ConnectInfo;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::extract::Path;
 use rustqueue_queue::{BrokerError, DeliveryMode};
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -41,14 +39,24 @@ pub(super) fn lookup_cors(allowed_origins: &[String]) -> Option<CorsLayer> {
     })
 }
 
+enum PendingAdmission {
+    Authenticated {
+        id: u64,
+        admission: ConnectionAdmission,
+        reliable_policy_epoch: u64,
+    },
+    PreAuth(PreAuthAdmission),
+}
+
 pub(super) async fn subscribe_topic(
     State(state): State<AppState>,
     Path(topic): Path<String>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    conn: HttpConnectionInfo,
     uri: axum::http::Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
+    ensure_tls_if_required(&state.config, &conn)?;
     if uri.query().is_some() {
         return Err(ApiError::bad_request(
             "E_WS_QUERY_FORBIDDEN",
@@ -65,43 +73,68 @@ pub(super) async fn subscribe_topic(
             format!("Sec-WebSocket-Protocol must include {SUBPROTOCOL}"),
         ));
     }
-    let reliable_policy_epoch = state.broker.topic_reliable_policy_epoch(&topic)?;
-    let policy = state.broker.topic_policy(&topic)?;
-    if policy.delivery_mode != DeliveryMode::TtlDiscard {
-        state
-            .metrics
-            .websocket_non_ttl_rejections
-            .fetch_add(1, Ordering::Relaxed);
-        return Err(ApiError::conflict(
-            "E_WS_TTL_REQUIRED",
-            "WebSocket subscriptions require a TTL_DISCARD Topic",
-        ));
-    }
     if !state.delivering.load(Ordering::Acquire) {
         return Err(ApiError::unavailable(
             "E_NOT_READY",
             "Broker is not accepting new subscriptions",
         ));
     }
-    let (id, admission) = state.websocket.admit(&topic).map_err(|error| {
-        state
-            .metrics
-            .websocket_capacity_rejections
-            .fetch_add(1, Ordering::Relaxed);
-        match error {
-            AdmissionError::Global => ApiError {
+    // Authenticate header credentials BEFORE checking topic existence/policy or
+    // reserving per-topic capacity so unauthenticated callers cannot probe topics
+    // or exhaust topic slots. Browser upgrades without an Authorization header
+    // use a bounded, isolated pre-auth handshake pool and validate the topic only
+    // after the WebSocket AUTH frame succeeds.
+    let session_auth = authenticate_header(&state, &conn, &topic, &headers).await?;
+    let pending = if state.authenticator.is_some() && session_auth.session.is_none() {
+        let preauth = state.websocket.admit_preauth().map_err(|_| {
+            state
+                .metrics
+                .websocket_capacity_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            ApiError {
                 status: StatusCode::TOO_MANY_REQUESTS,
                 code: "E_WS_CAPACITY",
-                detail: "WebSocket connection capacity is exhausted".into(),
-            },
-            AdmissionError::Topic => ApiError {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                code: "E_WS_CAPACITY",
-                detail: "WebSocket Topic connection capacity is exhausted".into(),
-            },
+                detail: "WebSocket pre-authentication capacity is exhausted".into(),
+            }
+        })?;
+        PendingAdmission::PreAuth(preauth)
+    } else {
+        let reliable_policy_epoch = state.broker.topic_reliable_policy_epoch(&topic)?;
+        let policy = state.broker.topic_policy(&topic)?;
+        if policy.delivery_mode != DeliveryMode::TtlDiscard {
+            state
+                .metrics
+                .websocket_non_ttl_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(ApiError::conflict(
+                "E_WS_TTL_REQUIRED",
+                "WebSocket subscriptions require a TTL_DISCARD Topic",
+            ));
         }
-    })?;
-    let session_auth = authenticate_header(&state, peer, &topic, &headers).await?;
+        let (id, admission) = state.websocket.admit(&topic).map_err(|error| {
+            state
+                .metrics
+                .websocket_capacity_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            match error {
+                AdmissionError::Global => ApiError {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "E_WS_CAPACITY",
+                    detail: "WebSocket connection capacity is exhausted".into(),
+                },
+                AdmissionError::Topic => ApiError {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "E_WS_CAPACITY",
+                    detail: "WebSocket Topic connection capacity is exhausted".into(),
+                },
+            }
+        })?;
+        PendingAdmission::Authenticated {
+            id,
+            admission,
+            reliable_policy_epoch,
+        }
+    };
     let max_write_buffer = state
         .config
         .queue
@@ -113,18 +146,7 @@ pub(super) async fn subscribe_topic(
         .max_write_buffer_size(max_write_buffer)
         .max_message_size(MAX_CONTROL_BYTES)
         .max_frame_size(MAX_CONTROL_BYTES)
-        .on_upgrade(move |socket| {
-            run_session(
-                socket,
-                state,
-                peer,
-                topic,
-                id,
-                admission,
-                session_auth,
-                reliable_policy_epoch,
-            )
-        })
+        .on_upgrade(move |socket| run_session(socket, state, conn, topic, pending, session_auth))
         .into_response())
 }
 
@@ -147,60 +169,100 @@ fn ensure_origin_allowed(allowed: &[String], headers: &HeaderMap) -> Result<(), 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_session(
     mut socket: WebSocket,
     state: AppState,
-    peer: SocketAddr,
+    conn: HttpConnectionInfo,
     topic: String,
-    id: u64,
-    _admission: ConnectionAdmission,
+    pending: PendingAdmission,
     mut auth: SessionAuth,
-    reliable_policy_epoch: u64,
 ) {
     state
         .metrics
         .websocket_connections
         .fetch_add(1, Ordering::Relaxed);
-    let result = run_session_inner(
-        &mut socket,
-        &state,
-        peer,
-        &topic,
-        id,
-        &mut auth,
-        reliable_policy_epoch,
-    )
-    .await;
+    let result = run_session_inner(&mut socket, &state, &conn, &topic, pending, &mut auth).await;
     state
         .metrics
         .websocket_connections
         .fetch_sub(1, Ordering::Relaxed);
     if let Err(error) = result {
-        debug!(%peer, %topic, connection_id = id, %error, "WebSocket subscriber disconnected");
+        debug!(peer = %conn.peer, %topic, %error, "WebSocket subscriber disconnected");
     }
 }
 
 async fn run_session_inner(
     socket: &mut WebSocket,
     state: &AppState,
-    peer: SocketAddr,
+    conn: &HttpConnectionInfo,
     topic: &str,
-    id: u64,
+    pending: PendingAdmission,
     auth: &mut SessionAuth,
-    reliable_policy_epoch: u64,
 ) -> anyhow::Result<()> {
-    if state.authenticator.is_some() && auth.session.is_none() {
-        send_control(socket, json!({"type": "auth_required"})).await?;
-        match read_auth(socket, state, peer, topic).await {
-            Ok(session) => *auth = session,
-            Err(error) => {
-                observe_auth_failure(state);
-                close_control(socket, error.code, &error.detail, 1008).await;
-                anyhow::bail!(error.detail);
+    let (id, _admission, reliable_policy_epoch) = match pending {
+        PendingAdmission::Authenticated {
+            id,
+            admission,
+            reliable_policy_epoch,
+        } => (id, admission, reliable_policy_epoch),
+        PendingAdmission::PreAuth(preauth) => {
+            send_control(socket, json!({"type": "auth_required"})).await?;
+            match read_auth(socket, state, conn, topic).await {
+                Ok(session) => *auth = session,
+                Err(error) => {
+                    observe_auth_failure(state);
+                    close_control(socket, error.code, &error.detail, 1008).await;
+                    anyhow::bail!(error.detail);
+                }
+            }
+            drop(preauth);
+            let reliable_policy_epoch = match state.broker.topic_reliable_policy_epoch(topic) {
+                Ok(epoch) => epoch,
+                Err(error) => {
+                    handle_broker_error(socket, error).await;
+                    anyhow::bail!("Topic is unavailable after AUTH");
+                }
+            };
+            let policy = match state.broker.topic_policy(topic) {
+                Ok(policy) => policy,
+                Err(error) => {
+                    handle_broker_error(socket, error).await;
+                    anyhow::bail!("Topic is unavailable after AUTH");
+                }
+            };
+            if policy.delivery_mode != DeliveryMode::TtlDiscard {
+                state
+                    .metrics
+                    .websocket_non_ttl_rejections
+                    .fetch_add(1, Ordering::Relaxed);
+                close_control(
+                    socket,
+                    "E_WS_TTL_REQUIRED",
+                    "WebSocket subscriptions require a TTL_DISCARD Topic",
+                    1008,
+                )
+                .await;
+                anyhow::bail!("WebSocket subscriptions require a TTL_DISCARD Topic");
+            }
+            match state.websocket.admit(topic) {
+                Ok((id, admission)) => (id, admission, reliable_policy_epoch),
+                Err(_) => {
+                    state
+                        .metrics
+                        .websocket_capacity_rejections
+                        .fetch_add(1, Ordering::Relaxed);
+                    close_control(
+                        socket,
+                        "E_WS_CAPACITY",
+                        "WebSocket connection capacity is exhausted",
+                        1013,
+                    )
+                    .await;
+                    anyhow::bail!("WebSocket connection capacity is exhausted");
+                }
             }
         }
-    }
+    };
     ensure_authorized(auth.session.as_ref(), topic)?;
     let mut policy_changes = match state.broker.subscribe_topic_policy(topic) {
         Ok(changes) => changes,
@@ -298,8 +360,9 @@ async fn run_session_inner(
     let identity = ClientIdentity {
         client_id: format!("ws-{id}"),
         hostname: "websocket".into(),
-        remote_address: peer.to_string(),
+        remote_address: conn.peer.to_string(),
         user_agent: "rustqueue.live.v1".into(),
+        tls: conn.tls,
         authed: auth.session.is_some(),
         ..ClientIdentity::default()
     };
@@ -341,7 +404,7 @@ async fn run_session_inner(
             .await;
             break;
         }
-        if let Err(error) = refresh_auth(auth, state, peer, topic).await {
+        if let Err(error) = refresh_auth(auth, state, conn, topic).await {
             close_control(socket, error.code, &error.detail, 1008).await;
             anyhow::bail!(error.detail);
         }

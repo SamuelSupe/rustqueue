@@ -7,6 +7,8 @@ pub struct DiscoveryMetrics {
     pub registry_poll: Arc<LatencyHistogram>,
     pub refresh: Arc<LatencyHistogram>,
     pub endpoint_slice_timeouts: Arc<AtomicU64>,
+    pub rejected_registries: Arc<AtomicU64>,
+    pub node_id_conflicts: Arc<AtomicU64>,
 }
 
 impl DiscoveryMetrics {
@@ -28,6 +30,22 @@ impl DiscoveryMetrics {
         output.push_str(&format!(
             "rustqueue_discovery_endpoint_slice_timeouts_total {}\n",
             self.endpoint_slice_timeouts.load(Ordering::Relaxed)
+        ));
+        output.push_str(
+            "# HELP rustqueue_discovery_rejected_registries_total Broker registry responses rejected during validation.\n\
+# TYPE rustqueue_discovery_rejected_registries_total counter\n",
+        );
+        output.push_str(&format!(
+            "rustqueue_discovery_rejected_registries_total {}\n",
+            self.rejected_registries.load(Ordering::Relaxed)
+        ));
+        output.push_str(
+            "# HELP rustqueue_discovery_node_id_conflicts_total Broker registry observations rejected due to conflicting node_id identity.\n\
+# TYPE rustqueue_discovery_node_id_conflicts_total counter\n",
+        );
+        output.push_str(&format!(
+            "rustqueue_discovery_node_id_conflicts_total {}\n",
+            self.node_id_conflicts.load(Ordering::Relaxed)
         ));
         output
     }

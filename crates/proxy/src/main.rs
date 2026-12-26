@@ -139,7 +139,9 @@ async fn main() -> anyhow::Result<()> {
         publish_pool,
         broker_pool,
         http::Limits {
+            max_connections: cli.max_connections,
             max_body_bytes: cli.max_body_bytes,
+            max_inflight_bytes: cli.max_inflight_bytes,
             inflight_bytes,
             body_timeout: Duration::from_millis(cli.http_body_timeout_ms),
         },
@@ -314,24 +316,27 @@ fn build_kodo_config(cli: &Cli) -> anyhow::Result<Option<kodo::KodoConfig>> {
     if ordinal >= 3 {
         anyhow::bail!("Kodo gateway ordinal must be in 0..3");
     }
+    validate_token_file(cli.kodo_cleanup_token_file.as_deref())?;
+    validate_token_file(cli.registry_token_file.as_deref())?;
     Ok(Some(kodo::KodoConfig {
         ordinal,
         cleanup_enabled: false,
-        cleanup_token: read_token(cli.kodo_cleanup_token_file.as_deref())?,
-        registry_token: read_token(cli.registry_token_file.as_deref())?,
+        cleanup_token: kodo::TokenSource::from_file(cli.kodo_cleanup_token_file.clone()),
+        registry_token: kodo::TokenSource::from_file(cli.registry_token_file.clone()),
     }))
 }
 
-fn read_token(path: Option<&std::path::Path>) -> anyhow::Result<Option<Arc<str>>> {
-    path.map(std::fs::read_to_string)
-        .transpose()
-        .map(|token| {
-            token
-                .map(|token| token.trim().to_owned())
-                .filter(|token| !token.is_empty())
-                .map(Arc::<str>::from)
-        })
-        .map_err(Into::into)
+fn validate_token_file(path: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let content = std::fs::read_to_string(path)?;
+    anyhow::ensure!(
+        !content.trim().is_empty(),
+        "token file {} is empty",
+        path.display()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

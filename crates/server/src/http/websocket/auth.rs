@@ -1,9 +1,8 @@
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, HttpConnectionInfo};
 use crate::auth::{AuthError, AuthSession, Authenticator};
 use axum::extract::ws::{Message, WebSocket};
 use axum::http::{header, HeaderMap, StatusCode};
 use serde::Deserialize;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ pub(super) struct ControlAuthError {
 
 pub(super) async fn authenticate_header(
     state: &AppState,
-    peer: SocketAddr,
+    conn: &HttpConnectionInfo,
     topic: &str,
     headers: &HeaderMap,
 ) -> Result<SessionAuth, ApiError> {
@@ -58,7 +57,7 @@ pub(super) async fn authenticate_header(
             }
         })?
         .to_owned();
-    let session = authenticate(authenticator, peer, topic, &secret)
+    let session = authenticate(authenticator, conn, topic, &secret)
         .await
         .map_err(|error| auth_api_error(state, error))?;
     Ok(SessionAuth {
@@ -70,7 +69,7 @@ pub(super) async fn authenticate_header(
 pub(super) async fn read_auth(
     socket: &mut WebSocket,
     state: &AppState,
-    peer: SocketAddr,
+    conn: &HttpConnectionInfo,
     topic: &str,
 ) -> Result<SessionAuth, ControlAuthError> {
     let message = tokio::time::timeout(
@@ -114,7 +113,7 @@ pub(super) async fn read_auth(
             code: "E_AUTH_DISABLED",
             detail: "WebSocket AUTH is disabled".into(),
         })?;
-    let session = authenticate(authenticator, peer, topic, &request.secret)
+    let session = authenticate(authenticator, conn, topic, &request.secret)
         .await
         .map_err(|error| ControlAuthError {
             code: auth_error_code(&error),
@@ -129,7 +128,7 @@ pub(super) async fn read_auth(
 pub(super) async fn refresh_auth(
     auth: &mut SessionAuth,
     state: &AppState,
-    peer: SocketAddr,
+    conn: &HttpConnectionInfo,
     topic: &str,
 ) -> Result<(), ControlAuthError> {
     let Some(session) = auth.session.as_ref() else {
@@ -153,7 +152,7 @@ pub(super) async fn refresh_auth(
         code: "E_AUTH_FAILED",
         detail: "WebSocket AUTH state is unavailable".into(),
     })?;
-    let session = authenticate(authenticator, peer, topic, secret)
+    let session = authenticate(authenticator, conn, topic, secret)
         .await
         .map_err(|error| {
             observe_auth_failure(state);
@@ -168,12 +167,17 @@ pub(super) async fn refresh_auth(
 
 async fn authenticate(
     authenticator: &Authenticator,
-    peer: SocketAddr,
+    conn: &HttpConnectionInfo,
     topic: &str,
     secret: &str,
 ) -> Result<AuthSession, AuthError> {
     let session = authenticator
-        .authenticate(&peer.ip().to_string(), false, "", secret.as_bytes())
+        .authenticate(
+            &conn.peer.ip().to_string(),
+            conn.tls,
+            &conn.common_name,
+            secret.as_bytes(),
+        )
         .await?;
     if !session.can_subscribe(topic, AUTH_CHANNEL) {
         return Err(AuthError::Unauthorized);

@@ -19,11 +19,12 @@ pub(super) async fn info_handler(State(state): State<AppState>) -> Json<Value> {
 
 pub(super) async fn publish(
     State(state): State<AppState>,
+    conn: HttpConnectionInfo,
     Query(query): Query<PublishQuery>,
     headers: HeaderMap,
     request: Request<Body>,
 ) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.publish, "publish")?;
+    authorize_publish(&state, &headers, &conn, &query.topic).await?;
     validate_defer(query.defer, &state.config)?;
     let (body, reservation) = read_publish_body(
         &state,
@@ -50,11 +51,12 @@ pub(super) async fn publish(
 
 pub(super) async fn multi_publish(
     State(state): State<AppState>,
+    conn: HttpConnectionInfo,
     Query(query): Query<MultiPublishQuery>,
     headers: HeaderMap,
     request: Request<Body>,
 ) -> Result<&'static str, ApiError> {
-    authorize(&headers, &state.tokens.publish, "publish")?;
+    authorize_publish(&state, &headers, &conn, &query.topic).await?;
     validate_defer(query.defer, &state.config)?;
     let (body, reservation) = read_publish_body(
         &state,
@@ -159,7 +161,7 @@ macro_rules! topic_admin_handlers {
                 Query(query): Query<TopicQuery>,
                 headers: HeaderMap,
             ) -> Result<&'static str, ApiError> {
-                authorize(&headers, &state.tokens.admin, "admin")?;
+                authorize_admin(&state, &headers)?;
                 state.broker.$method(&query.topic $(, $extra)*).await?;
                 Ok("OK")
             }
@@ -175,7 +177,7 @@ macro_rules! channel_admin_handlers {
                 Query(query): Query<ChannelQuery>,
                 headers: HeaderMap,
             ) -> Result<&'static str, ApiError> {
-                authorize(&headers, &state.tokens.admin, "admin")?;
+                authorize_admin(&state, &headers)?;
                 state.broker.$method(&query.topic, &query.channel $(, $extra)*).await?;
                 Ok("OK")
             }

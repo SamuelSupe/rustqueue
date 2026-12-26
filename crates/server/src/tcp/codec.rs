@@ -1,7 +1,9 @@
 use super::*;
+use rustqueue_protocol::MAX_IDENTIFY_BODY_BYTES;
 use std::fmt;
 
 const MAX_CONTROL_BODY_BYTES: usize = 1024 * 1024;
+const INITIAL_TCP_BODY_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(super) enum CommandReadError {
@@ -40,6 +42,8 @@ pub(super) async fn read_initial_command<R>(
     config: &Config,
     admission: &PublishAdmission,
     connection_budget: &ConnectionBudget,
+    auth_required: bool,
+    authed: &AtomicBool,
 ) -> Result<ParsedCommand, CommandReadError>
 where
     R: AsyncRead + Unpin,
@@ -58,6 +62,12 @@ where
         return Err(CommandReadError::protocol(
             "E_TLS_REQUIRED",
             "TLS is required before commands",
+        ));
+    }
+    if requires_auth_before_body(&command, auth_required, authed) {
+        return Err(CommandReadError::protocol(
+            "E_AUTH_FIRST",
+            "AUTH required before commands",
         ));
     }
     let body_timeout = if matches!(
@@ -86,6 +96,8 @@ pub(super) async fn read_command(
     config: &Config,
     admission: &PublishAdmission,
     connection_budget: &ConnectionBudget,
+    auth_required: bool,
+    authed: &AtomicBool,
 ) -> Result<ParsedCommand, CommandReadError> {
     // Waiting for the first byte remains unbounded so an explicitly idle
     // connection (including one with heartbeats disabled) stays compatible.
@@ -94,10 +106,30 @@ pub(super) async fn read_command(
     let first = reader.read_u8().await?;
     tokio::time::timeout(
         Duration::from_millis(config.limits.tcp_command_timeout_ms),
-        read_started_command_buffered(reader, first, config, admission, connection_budget),
+        read_started_command_buffered(
+            reader,
+            first,
+            config,
+            admission,
+            connection_budget,
+            auth_required,
+            authed,
+        ),
     )
     .await
     .map_err(|_| CommandReadError::protocol("E_INVALID", "command read timed out"))?
+}
+
+fn requires_auth_before_body(command: &Command, auth_required: bool, authed: &AtomicBool) -> bool {
+    auth_required
+        && !authed.load(Ordering::Acquire)
+        && matches!(
+            command,
+            Command::Publish { .. }
+                | Command::MultiPublish { .. }
+                | Command::DeferredPublish { .. }
+                | Command::Subscribe { .. }
+        )
 }
 
 async fn read_started_command_buffered<R>(
@@ -106,12 +138,20 @@ async fn read_started_command_buffered<R>(
     config: &Config,
     admission: &PublishAdmission,
     connection_budget: &ConnectionBudget,
+    auth_required: bool,
+    authed: &AtomicBool,
 ) -> Result<ParsedCommand, CommandReadError>
 where
     R: AsyncRead + Unpin,
 {
     let line = read_command_line_buffered(reader, first).await?;
     let command = parse_command(&line)?;
+    if requires_auth_before_body(&command, auth_required, authed) {
+        return Err(CommandReadError::protocol(
+            "E_AUTH_FIRST",
+            "AUTH required before commands",
+        ));
+    }
     let (body, reservation) =
         read_command_body(reader, &command, config, admission, connection_budget).await?;
     Ok(ParsedCommand {
@@ -200,7 +240,7 @@ where
         return Ok((None, None));
     }
     let (code, name, maximum) = match command {
-        Command::Identify => ("E_BAD_BODY", "IDENTIFY", MAX_CONTROL_BODY_BYTES),
+        Command::Identify => ("E_BAD_BODY", "IDENTIFY", MAX_IDENTIFY_BODY_BYTES),
         Command::Auth => ("E_BAD_BODY", "AUTH", MAX_CONTROL_BODY_BYTES),
         Command::Publish { .. } => ("E_BAD_MESSAGE", "PUB", config.queue.max_message_bytes),
         Command::MultiPublish { .. } => ("E_BAD_BODY", "MPUB", config.limits.max_body_bytes),
@@ -224,7 +264,15 @@ where
             format!("{name} body too big {length} > {maximum}"),
         ));
     }
-    let reservation = match command {
+    let publish_shape = match command {
+        Command::MultiPublish { .. } => Some(crate::admission::PublishShape::Multi),
+        Command::Publish { .. } | Command::DeferredPublish { .. } => {
+            Some(crate::admission::PublishShape::Single)
+        }
+        _ => None,
+    };
+    let initial_chunk = length.min(INITIAL_TCP_BODY_CHUNK_BYTES);
+    let mut reservation = match command {
         Command::Identify | Command::Auth => Some(
             admission
                 .try_reserve_control(length, connection_budget)
@@ -237,30 +285,41 @@ where
         ),
         Command::Publish { .. }
         | Command::MultiPublish { .. }
-        | Command::DeferredPublish { .. } => {
-            let shape = if matches!(command, Command::MultiPublish { .. }) {
-                crate::admission::PublishShape::Multi
-            } else {
-                crate::admission::PublishShape::Single
-            };
-            Some(
-                admission
-                    .try_reserve_connection_publish(length, shape, connection_budget)
-                    .ok_or_else(|| {
-                        CommandReadError::protocol(
-                            "E_THROTTLED",
-                            format!("{name} publish byte budget is exhausted; retry later"),
-                        )
-                    })?,
-            )
-        }
+        | Command::DeferredPublish { .. } => Some(
+            admission
+                .try_reserve_connection(initial_chunk, connection_budget)
+                .ok_or_else(|| {
+                    CommandReadError::protocol(
+                        "E_THROTTLED",
+                        format!("{name} publish byte budget is exhausted; retry later"),
+                    )
+                })?,
+        ),
         _ => None,
     };
-    let mut body = bytes::BytesMut::with_capacity(length);
+    // Allocate and reserve incrementally as bytes arrive so a stalled peer
+    // declaring a 64 MiB length cannot pre-allocate memory or starve the node.
+    let mut body = bytes::BytesMut::with_capacity(initial_chunk);
     while body.len() < length {
         let before = body.len();
         let remaining = length - before;
-        let read = tokio::io::AsyncReadExt::read_buf(&mut reader.take(remaining as u64), &mut body)
+        let step = remaining.min(INITIAL_TCP_BODY_CHUNK_BYTES);
+        if publish_shape.is_some() {
+            if let Some(res) = reservation.as_mut() {
+                if !res.try_grow(
+                    admission,
+                    Some(connection_budget),
+                    before.saturating_add(step),
+                ) {
+                    return Err(CommandReadError::protocol(
+                        "E_THROTTLED",
+                        format!("{name} publish byte budget is exhausted; retry later"),
+                    ));
+                }
+            }
+        }
+        body.reserve(step);
+        let read = tokio::io::AsyncReadExt::read_buf(&mut reader.take(step as u64), &mut body)
             .await
             .map_err(|error| {
                 CommandReadError::protocol(code, format!("{name} failed to read body: {error}"))
@@ -269,6 +328,15 @@ where
             return Err(CommandReadError::protocol(
                 code,
                 format!("{name} failed to read body: unexpected end of file"),
+            ));
+        }
+    }
+    if let (Some(shape), Some(res)) = (publish_shape, reservation.as_mut()) {
+        let full_working_set = crate::admission::working_set_bytes(length, shape);
+        if !res.try_grow(admission, Some(connection_budget), full_working_set) {
+            return Err(CommandReadError::protocol(
+                "E_THROTTLED",
+                format!("{name} publish byte budget is exhausted; retry later"),
             ));
         }
     }
@@ -284,10 +352,11 @@ fn parse_command(line: &[u8]) -> Result<Command, CommandReadError> {
 }
 
 pub(super) fn parse_identify(body: &[u8], config: &Config) -> anyhow::Result<IdentifyRequest> {
-    if body.len() > config.limits.max_body_bytes.min(MAX_CONTROL_BODY_BYTES) {
+    if body.len() > config.limits.max_body_bytes.min(MAX_IDENTIFY_BODY_BYTES) {
         anyhow::bail!("IDENTIFY body exceeds limit");
     }
     let request: IdentifyRequest = serde_json::from_slice(body).context("parse IDENTIFY body")?;
+    request.validate().context("validate IDENTIFY fields")?;
     Ok(request)
 }
 
@@ -527,9 +596,17 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let admission = PublishAdmission::new(config.limits.node_publish_inflight_bytes, metrics);
         let connection = ConnectionBudget::new(config.limits.connection_publish_inflight_bytes);
-        let error = read_command(&mut reader, &config, &admission, &connection)
-            .await
-            .unwrap_err();
+        let authed = AtomicBool::new(false);
+        let error = read_command(
+            &mut reader,
+            &config,
+            &admission,
+            &connection,
+            false,
+            &authed,
+        )
+        .await
+        .unwrap_err();
         match error {
             CommandReadError::Protocol { code, .. } => assert_eq!(code, "E_BAD_MESSAGE"),
             other => panic!("unexpected error: {other}"),
@@ -547,9 +624,17 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let admission = PublishAdmission::new(config.limits.node_publish_inflight_bytes, metrics);
         let connection = ConnectionBudget::new(config.limits.connection_publish_inflight_bytes);
-        let error = read_command(&mut reader, &config, &admission, &connection)
-            .await
-            .unwrap_err();
+        let authed = AtomicBool::new(false);
+        let error = read_command(
+            &mut reader,
+            &config,
+            &admission,
+            &connection,
+            false,
+            &authed,
+        )
+        .await
+        .unwrap_err();
         match error {
             CommandReadError::Protocol { code, detail } => {
                 assert_eq!(code, "E_INVALID");
@@ -571,9 +656,17 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let admission = PublishAdmission::new(config.limits.node_publish_inflight_bytes, metrics);
         let connection = ConnectionBudget::new(config.limits.connection_publish_inflight_bytes);
-        let error = read_command(&mut reader, &config, &admission, &connection)
-            .await
-            .unwrap_err();
+        let authed = AtomicBool::new(false);
+        let error = read_command(
+            &mut reader,
+            &config,
+            &admission,
+            &connection,
+            false,
+            &authed,
+        )
+        .await
+        .unwrap_err();
         match error {
             CommandReadError::Protocol { code, detail } => {
                 assert_eq!(code, "E_INVALID");
@@ -597,9 +690,17 @@ mod tests {
         let metrics = Arc::new(Metrics::default());
         let admission = PublishAdmission::new(config.limits.node_publish_inflight_bytes, metrics);
         let connection = ConnectionBudget::new(config.limits.connection_publish_inflight_bytes);
-        let command = read_initial_command(&mut server, &config, &admission, &connection)
-            .await
-            .unwrap();
+        let authed = AtomicBool::new(false);
+        let command = read_initial_command(
+            &mut server,
+            &config,
+            &admission,
+            &connection,
+            false,
+            &authed,
+        )
+        .await
+        .unwrap();
         assert!(matches!(command.command, Command::Publish { .. }));
         assert_eq!(command.body.as_deref(), Some(b"body".as_slice()));
         writer.await.unwrap();
@@ -616,19 +717,33 @@ mod tests {
         first_peer.write_u32(4096).await.unwrap();
         first_peer.write_all(&vec![b'x'; 4096]).await.unwrap();
 
-        let first = read_initial_command(&mut first_server, &config, &admission, &first_connection)
-            .await
-            .unwrap();
+        let authed = AtomicBool::new(false);
+        let first = read_initial_command(
+            &mut first_server,
+            &config,
+            &admission,
+            &first_connection,
+            false,
+            &authed,
+        )
+        .await
+        .unwrap();
         assert!(first.publish_reservation.is_some());
 
         let second_connection = ConnectionBudget::new(8192);
         let (mut second_peer, mut second_server) = tokio::io::duplex(64);
         second_peer.write_all(b"IDENTIFY\n").await.unwrap();
         second_peer.write_u32(2).await.unwrap();
-        let error =
-            read_initial_command(&mut second_server, &config, &admission, &second_connection)
-                .await
-                .unwrap_err();
+        let error = read_initial_command(
+            &mut second_server,
+            &config,
+            &admission,
+            &second_connection,
+            false,
+            &authed,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             error,
             CommandReadError::Protocol {
@@ -636,6 +751,82 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_publish_is_rejected_before_reading_or_reserving_body() {
+        let (mut peer, server) = tokio::io::duplex(1024);
+        // Send MPUB line + 64 MiB length without body bytes
+        peer.write_all(b"MPUB events\n").await.unwrap();
+        peer.write_u32(64 * 1024 * 1024).await.unwrap();
+        let io: BoxIo = Box::new(server);
+        let (read, _) = tokio::io::split(io);
+        let mut reader = BufReader::new(read);
+        let config = Config::default();
+        let metrics = Arc::new(Metrics::default());
+        let admission = PublishAdmission::new(
+            config.limits.node_publish_inflight_bytes,
+            Arc::clone(&metrics),
+        );
+        let connection = ConnectionBudget::new(config.limits.connection_publish_inflight_bytes);
+        let authed = AtomicBool::new(false);
+
+        let err = read_command(&mut reader, &config, &admission, &connection, true, &authed)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            CommandReadError::Protocol {
+                code: "E_AUTH_FIRST",
+                ..
+            }
+        ));
+        assert_eq!(metrics.publish_inflight_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_large_publish_reserves_only_initial_chunk_until_bytes_arrive() {
+        let (mut peer, server) = tokio::io::duplex(1024);
+        peer.write_all(b"MPUB events\n").await.unwrap();
+        peer.write_u32(16 * 1024 * 1024).await.unwrap();
+        let io: BoxIo = Box::new(server);
+        let (read, _) = tokio::io::split(io);
+        let mut reader = BufReader::new(read);
+        let mut config = Config::default();
+        config.limits.tcp_command_timeout_ms = 60;
+        let metrics = Arc::new(Metrics::default());
+        let admission = PublishAdmission::new(
+            config.limits.node_publish_inflight_bytes,
+            Arc::clone(&metrics),
+        );
+        let connection = ConnectionBudget::new(config.limits.connection_publish_inflight_bytes);
+        let authed = AtomicBool::new(true);
+
+        let fut = read_command(&mut reader, &config, &admission, &connection, true, &authed);
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("stalled body should not complete immediately"),
+            _ = tokio::time::sleep(Duration::from_millis(15)) => {
+                // Only INITIAL_TCP_BODY_CHUNK_BYTES (64 KiB) is reserved while stalled.
+                let inflight = metrics.publish_inflight_bytes.load(Ordering::Relaxed);
+                assert!(inflight <= INITIAL_TCP_BODY_CHUNK_BYTES as i64);
+            }
+        }
+        assert!(fut.await.is_err());
+        assert_eq!(metrics.publish_inflight_bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn parse_identify_enforces_body_and_field_bounds() {
+        let config = Config::default();
+        let oversized = vec![b' '; MAX_IDENTIFY_BODY_BYTES + 1];
+        assert!(parse_identify(&oversized, &config).is_err());
+
+        let long_field = format!("{{\"client_id\":\"{}\"}}", "x".repeat(300));
+        assert!(parse_identify(long_field.as_bytes(), &config).is_err());
+
+        let valid = br#"{"client_id":"worker-1","user_agent":"go-nsq/1.1"}"#;
+        assert!(parse_identify(valid, &config).is_ok());
     }
 
     proptest::proptest! {
