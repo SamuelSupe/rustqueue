@@ -67,20 +67,50 @@ pub(super) async fn resume_current(
     auth: &AuthSecret,
 ) -> anyhow::Result<()> {
     let api: Api<Pod> = Api::namespaced(context.client.clone(), namespace);
-    for pod in broker_pods(&api, cluster).await? {
-        let current = pod_revision(&pod).is_some_and(|revision| revision == desired_revision);
-        let Some(ip) = pod
-            .status
-            .as_ref()
-            .and_then(|status| status.pod_ip.as_deref())
-        else {
-            continue;
-        };
-        if current && drain_status(context, ip, auth).await?.draining {
-            set_drain(context, ip, auth, false, false).await?;
-        }
-    }
+    let pods = broker_pods(&api, cluster).await?;
+    resume_current_pods(context, &pods, desired_revision, auth).await;
     Ok(())
+}
+
+async fn resume_current_pods(
+    context: &ContextData,
+    pods: &[Pod],
+    desired_revision: &str,
+    auth: &AuthSecret,
+) {
+    let targets: Vec<(String, String)> = pods
+        .iter()
+        .filter_map(|pod| {
+            let current = pod_revision(pod).is_some_and(|revision| revision == desired_revision);
+            if !current {
+                return None;
+            }
+            let name = pod.name_any();
+            let ip = pod
+                .status
+                .as_ref()
+                .and_then(|status| status.pod_ip.as_deref())?
+                .to_owned();
+            Some((name, ip))
+        })
+        .collect();
+    stream::iter(targets)
+        .map(|(name, ip)| async move {
+            match drain_status(context, &ip, auth).await {
+                Ok(status) if status.draining => {
+                    if let Err(error) = set_drain(context, &ip, auth, false, false).await {
+                        tracing::warn!(broker = %name, %error, "could not resume current Broker");
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(broker = %name, %error, "could not inspect current Broker drain state");
+                }
+            }
+        })
+        .buffer_unordered(32)
+        .collect::<Vec<_>>()
+        .await;
 }
 
 pub(super) async fn resume_all(
@@ -140,7 +170,7 @@ pub(super) async fn scale_down_one(
     )
     .await?;
     if !other_brokers_ready(&pods, &pod_name, current) {
-        resume_one(context, namespace, &pod_name, auth).await?;
+        resume_one(context, cluster, namespace, &pod_name, auth).await?;
         return Ok(Progress {
             target: Some(pod_name.clone()),
             phase: "WaitingForReady",
@@ -214,7 +244,7 @@ pub(super) async fn rollout_one(
         }),
         Decision::Resume(names, message) => {
             for name in names {
-                resume_one(context, namespace, &name, auth).await?;
+                resume_one(context, cluster, namespace, &name, auth).await?;
             }
             Ok(Progress {
                 target: None,
@@ -241,18 +271,54 @@ pub(super) async fn rollout_one(
     }
 }
 
+pub(super) fn ensure_cluster_broker_name(cluster_name: &str, broker: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        is_cluster_broker_name(cluster_name, broker),
+        "maintenance target {broker} is not a Broker of {cluster_name}"
+    );
+    Ok(())
+}
+
+fn is_cluster_broker_name(cluster_name: &str, broker: &str) -> bool {
+    let Some(suffix) = broker.strip_prefix(&format!("{cluster_name}-")) else {
+        return false;
+    };
+    suffix
+        .parse::<u32>()
+        .ok()
+        .is_some_and(|ordinal| suffix == ordinal.to_string())
+}
+
+fn is_cluster_broker_pod(cluster_name: &str, pod: &Pod) -> bool {
+    is_cluster_broker_name(cluster_name, &pod.name_any())
+        && pod.metadata.labels.as_ref().is_some_and(|labels| {
+            labels.get("app.kubernetes.io/instance").map(String::as_str) == Some(cluster_name)
+                && labels
+                    .get("app.kubernetes.io/component")
+                    .map(String::as_str)
+                    == Some("broker")
+        })
+}
+
 pub(super) async fn resume_one(
     context: &ContextData,
+    cluster: &RustQueue,
     namespace: &str,
     broker: &str,
     auth: &AuthSecret,
 ) -> anyhow::Result<()> {
+    let cluster_name = cluster.name_any();
+    ensure_cluster_broker_name(&cluster_name, broker)?;
     let Some(pod) = Api::<Pod>::namespaced(context.client.clone(), namespace)
         .get_opt(broker)
         .await?
     else {
         return Ok(());
     };
+    anyhow::ensure!(
+        is_cluster_broker_pod(&cluster_name, &pod),
+        "pod {broker} does not carry Broker labels for cluster {cluster_name}"
+    );
     let Some(ip) = pod
         .status
         .as_ref()
@@ -271,12 +337,7 @@ pub(super) async fn maintenance(
     enabled: bool,
     auth: &AuthSecret,
 ) -> anyhow::Result<Progress> {
-    let prefix = format!("{}-", cluster.name_any());
-    anyhow::ensure!(
-        broker.starts_with(&prefix) && pod_ordinal(broker).is_some(),
-        "maintenance target {broker} is not a Broker of {}",
-        cluster.name_any()
-    );
+    ensure_cluster_broker_name(&cluster.name_any(), broker)?;
     let api: Api<Pod> = Api::namespaced(context.client.clone(), namespace);
     let pods = broker_pods(&api, cluster).await?;
     let pod = pods
@@ -291,7 +352,7 @@ pub(super) async fn maintenance(
             .and_then(|spec| spec.replicas)
             .unwrap_or_default();
         if !other_brokers_ready(&pods, broker, replicas) {
-            resume_one(context, namespace, broker, auth).await?;
+            resume_one(context, cluster, namespace, broker, auth).await?;
             return Ok(Progress {
                 target: Some(broker.into()),
                 phase: "Blocked",
@@ -931,5 +992,90 @@ mod tests {
         }))
         .unwrap();
         assert!(!status.satisfies(DrainGoal::Quiesced));
+    }
+
+    #[test]
+    fn resume_target_validation_rejects_foreign_or_unlabeled_pods() {
+        assert!(is_cluster_broker_name("queue", "queue-0"));
+        assert!(is_cluster_broker_name("queue", "queue-12"));
+        assert!(!is_cluster_broker_name("queue", "queue-01"));
+        assert!(!is_cluster_broker_name("queue", "queue-other-0"));
+        assert!(!is_cluster_broker_name("queue", "attacker-pod"));
+
+        let mut labeled = pod("queue-0", "rev1", true);
+        assert!(!is_cluster_broker_pod("queue", &labeled));
+        labeled.metadata.labels = Some(std::collections::BTreeMap::from([
+            ("app.kubernetes.io/instance".into(), "queue".into()),
+            ("app.kubernetes.io/component".into(), "broker".into()),
+        ]));
+        assert!(is_cluster_broker_pod("queue", &labeled));
+        labeled
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("app.kubernetes.io/instance".into(), "other".into());
+        assert!(!is_cluster_broker_pod("queue", &labeled));
+    }
+
+    #[tokio::test]
+    async fn resume_current_tolerates_transient_unreachable_pod_errors() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pods = vec![
+            Pod {
+                metadata: ObjectMeta {
+                    name: Some("queue-0".into()),
+                    annotations: Some(std::collections::BTreeMap::from([(
+                        "rustqueue.io/revision".into(),
+                        "rev1".into(),
+                    )])),
+                    ..Default::default()
+                },
+                status: Some(k8s_openapi::api::core::v1::PodStatus {
+                    pod_ip: Some("127.0.0.1".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Pod {
+                metadata: ObjectMeta {
+                    name: Some("queue-1".into()),
+                    annotations: Some(std::collections::BTreeMap::from([(
+                        "rustqueue.io/revision".into(),
+                        "rev1".into(),
+                    )])),
+                    ..Default::default()
+                },
+                status: Some(k8s_openapi::api::core::v1::PodStatus {
+                    pod_ip: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        // Construct a minimal kube::Client backed by an unused dummy service so resume_current_pods
+        // can run with a short HTTP timeout and verify unreachable broker errors are logged, not fatal.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(50))
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let (_, leadership) = tokio::sync::watch::channel(true);
+        let config = kube::Config::new("https://127.0.0.1:1".parse().unwrap());
+        let client = kube::Client::try_from(config).unwrap();
+        let context = ContextData {
+            client,
+            http,
+            leader: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            leadership,
+        };
+        let auth = AuthSecret {
+            name: "queue-auth".into(),
+            admin_token: "admin".into(),
+            registry_token: "registry".into(),
+            revision: "1".into(),
+        };
+        // Should complete cleanly without panicking or returning an error even though 127.0.0.1:4151 is unreachable.
+        resume_current_pods(&context, &pods, "rev1", &auth).await;
     }
 }

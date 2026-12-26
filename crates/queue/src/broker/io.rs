@@ -164,8 +164,8 @@ impl Broker {
         let _timer = self.inner.metrics.channel_ack.timer();
         self.ensure_storage_healthy()?;
         self.ensure_management_access(topic, Some(channel.as_ref()))?;
+        let handle = self.topic(topic)?;
         if channel.ends_with("#ephemeral") {
-            let handle = self.topic(topic)?;
             let mut state = handle.state.lock();
             if state.is_channel_ephemeral(channel.as_ref())? {
                 self.ensure_storage_healthy()?;
@@ -187,6 +187,7 @@ impl Broker {
                 return Ok(());
             }
         }
+        drop(handle);
         self.inner
             .channel_groups
             .submit(self, topic, channel, operation)
@@ -303,6 +304,7 @@ impl Broker {
         target_topic: &str,
         body: Bytes,
     ) -> Result<bool, BrokerError> {
+        self.ensure_management_access(source_topic, Some(source_channel))?;
         if self.topic_policy(source_topic)?.delivery_mode == crate::model::DeliveryMode::TtlDiscard
         {
             return Ok(false);
@@ -313,6 +315,11 @@ impl Broker {
         {
             return Ok(false);
         }
+        self.validate_publish_request_with_limit(
+            target_topic,
+            std::slice::from_ref(&body),
+            self.durable_message_read_limit(),
+        )?;
         self.inner
             .delivery_budget
             .check_retained_payload(target_topic, body.len())?;
@@ -336,10 +343,25 @@ impl Broker {
         let broker = self.clone();
         let target_topic = entry.target_topic.clone();
         let body = entry.body.clone();
-        self.storage_task(move || {
-            broker.publish_durable_body_sync(&target_topic, &[body], Duration::ZERO)
-        })
-        .await?;
+        let publish_result = self
+            .storage_task(move || {
+                broker.publish_durable_body_sync(&target_topic, &[body], Duration::ZERO)
+            })
+            .await;
+        if let Err(error) = publish_result {
+            if matches!(
+                error,
+                BrokerError::InvalidTopic
+                    | BrokerError::MessageTooLarge
+                    | BrokerError::BatchTooLarge
+            ) {
+                let remove_path = path.clone();
+                let _ = self
+                    .storage_task(move || crate::outbox::remove(&remove_path))
+                    .await;
+            }
+            return Err(error);
+        }
         self.finish_outbox_source(&entry.source_topic, &entry.source_channel, entry.message_id)
             .await?;
         self.storage_task(move || crate::outbox::remove(&path))
@@ -399,15 +421,27 @@ impl Broker {
         let encoded_bytes = bodies.iter().try_fold(4usize, |total, body| {
             total.checked_add(20)?.checked_add(body.len())
         });
-        if encoded_bytes.is_none_or(|bytes| bytes > MAX_RECORD_BYTES) {
+        let record_limit = self.active_record_limit();
+        if encoded_bytes.is_none_or(|bytes| bytes > record_limit) {
             return Err(BrokerError::BatchTooLarge);
         }
         Ok(encoded_bytes.expect("validated encoded length"))
     }
 
+    fn active_record_limit(&self) -> usize {
+        if self.inner.compatibility.active_writer_feature_level >= 2 {
+            MAX_RECORD_BYTES
+        } else {
+            rustqueue_storage::LEGACY_MAX_RECORD_BYTES
+        }
+    }
+
     fn durable_message_read_limit(&self) -> usize {
         if self.inner.compatibility.minimum_reader_feature_level >= 2 {
-            100 * 1024 * 1024
+            self.inner
+                .config
+                .max_message_bytes
+                .max(FEATURE_LEVEL_2_MAX_MESSAGE_BYTES)
         } else {
             rustqueue_storage::LEGACY_MAX_RECORD_BYTES.saturating_sub(24)
         }
@@ -655,5 +689,38 @@ mod tests {
         let stats = broker.stats().unwrap();
         assert_eq!(stats.topics[0].last_durable_position, 2);
         assert_eq!(stats.topics[0].unsynced_messages, 0);
+    }
+
+    #[test]
+    fn level_two_durable_read_limit_tracks_configured_max_message_bytes() {
+        if rustqueue_storage::MAX_WRITER_FEATURE_LEVEL < 2 {
+            return;
+        }
+        let root = tempdir().unwrap();
+        let configured = 120 * 1024 * 1024;
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            max_message_bytes: configured,
+            delivery_inflight_bytes: configured * 2,
+            storage_feature_level: 2,
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        assert_eq!(broker.durable_message_read_limit(), configured);
+        drop(broker);
+
+        // Lowering max_message_bytes below 100 MiB still preserves the level-2 100 MiB floor.
+        let lowered = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            max_message_bytes: 20 * 1024 * 1024,
+            delivery_inflight_bytes: 200 * 1024 * 1024,
+            storage_feature_level: 2,
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            lowered.durable_message_read_limit(),
+            FEATURE_LEVEL_2_MAX_MESSAGE_BYTES
+        );
     }
 }

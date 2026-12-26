@@ -6,8 +6,8 @@ services:
     environment:
       RUST_LOG: ${RUST_LOG:-info}
     ports:
-      - "4150:4150"
-      - "4151:4151"
+      - "127.0.0.1:4150:4150"
+      - "127.0.0.1:4151:4151"
     volumes:
       - rustqueue-data:/data
       - ./rustqueue.example.toml:/etc/rustqueue/rustqueue.toml:ro

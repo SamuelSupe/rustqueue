@@ -18,6 +18,7 @@ min_free_bytes = 1
 
 [security]
 auth_http_addresses = ["http://auth:4181"]
+admin_token_file = "/etc/rustqueue/admin.token"
 
 [security.tls]
 certificate_file = "/certs/node-1.pem"

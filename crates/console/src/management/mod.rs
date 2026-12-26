@@ -16,7 +16,7 @@ use serde_json::json;
 pub use apply::apply;
 pub use preview::preview;
 pub use reconcile::Reconciler;
-pub use security::{lock, status, unlock};
+pub use security::{authorize_read, lock, status, unlock};
 
 #[derive(Debug)]
 pub struct ManagementError {
@@ -38,6 +38,22 @@ impl ManagementError {
         Self {
             status: StatusCode::UNAUTHORIZED,
             code: "E_MANAGEMENT_LOCKED",
+            detail: detail.into(),
+        }
+    }
+
+    pub fn auth_required(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: "E_AUTH_REQUIRED",
+            detail: detail.into(),
+        }
+    }
+
+    pub fn too_many_requests(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "E_RATE_LIMITED",
             detail: detail.into(),
         }
     }

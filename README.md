@@ -14,14 +14,14 @@
 [Kubernetes operations](docs/operations/kubernetes.md) ·
 [Disaster recovery](docs/operations/disaster-recovery.md) ·
 [Console operations](docs/operations/console.md) ·
-[v0.12.0 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.0)
+[v0.12.1 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.1)
 
-RustQueue 0.12.0 is a Kubernetes-native, NSQ V2-compatible message queue for
+RustQueue 0.12.1 is a Kubernetes-native, NSQ V2-compatible message queue for
 trusted internal networks. It is written in Rust and uses a deliberately
 simple share-nothing model: each Broker owns one durable RWO PVC, while
 Kubernetes provides scheduling, rollout and discovery.
 
-> Current release: [v0.12.0](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.0).
+> Current release: [v0.12.1](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.1).
 > RustQueue is a production candidate for workloads that accept single-PVC
 > durability and at-least-once delivery. It does not replicate messages between
 > Brokers and is not an HA replacement for a replicated log.
@@ -48,54 +48,53 @@ messages stored on that Broker are lost. Configure disk pressure protection,
 monitor the exported metrics, and choose PVC/storage failure policies that fit
 your workload before deploying to production.
 
-## What's new in 0.12.0
+## What's new in 0.12.1
 
-- **1.0 API graduation & contract freeze.** All Kubernetes CRDs (`RustQueue`,
-  `RustQueueTopic`, `RustQueueChannel`) graduate to `rustqueue.io/v1` while
-  serving transitional `v1alpha1` compatibility. `rustqueue-operator crd`
-  prints the same dual-version `RustQueue` definition as the chart. Use the
-  complete CRD directory to update all three resources. Added
-  [the 1.0 compatibility contract](docs/architecture/compatibility-v1.md),
-  root `LICENSE`, `SECURITY.md`, and `CHANGELOG.md`.
-- **Kubernetes security & production tuning.** Operator and Helm now expose
-  mandatory TCP TLS/mTLS (`clientTls.required`,
-  `clientTls.requireClientCertificate`), external NSQ AUTH
-  (`authHttpAddresses`), restricted ingress `NetworkPolicy` selectors, core
-  Broker memory/timeout/DLQ/scrub limits, and Console HTTP security headers
-  plus opt-in `Secure` management cookies (`console.secureCookie`).
-- **Day-2 operations, observability & delivery.** Added `rustqueuectl doctor`,
-  bounded-memory multi-day `tests/soak`, prebuilt Grafana dashboard
-  (`deploy/monitoring/grafana-dashboard.json`), expanded Prometheus alerts,
-  the [disaster recovery runbook](docs/operations/disaster-recovery.md), and
-  multi-architecture GHCR container image + OCI Helm Chart publishing with
-  `cargo-deny`, Trivy, and SLSA build provenance.
+- **Comprehensive security & authentication hardening.** Broker HTTP `:4151`
+  now supports dual-mode plaintext and TLS/mTLS enforcement on client
+  data-plane routes (`/pub`, `/mpub`, `/v1/ws/topics/{topic}`), external AUTH
+  and fail-closed admin/stats authentication, continuous NSQ TCP AUTH TTL
+  revalidation, decompression-bomb protection, strict Discovery/Proxy SSRF and
+  route allowlist hardening, and Console fail-closed management caller
+  authentication (`console.auth.*`) with rate-limited unlocks.
+- **Core storage, queue & control-plane stability.** Hardened format-v7
+  segment recovery and `.rqidx` fallback, fixed deferred-scan rewind and
+  level-1 record-size validation, prevented worker exhaustion and crash-time
+  retry-budget burn, fixed Operator PVC resize classification, NetworkPolicy
+  composition, status patch idempotency, and least-privilege ServiceAccount
+  mounts, and bounded Console/CLI snapshot memory and UI topic pagination.
+- **Dependency & supply-chain hardening.** Resolved RustSec and Console UI
+  advisories across Rust and pnpm lockfiles, removed `serde_yaml`/
+  `unsafe-libyaml`, and pinned multi-architecture OCI base-image digests in
+  `Dockerfile`, `Dockerfile.runtime`, and `Dockerfile.operator`.
 
-See the [v0.12.0 release notes](docs/releases/v0.12.0.md) and the
+See the [v0.12.1 release notes](docs/releases/v0.12.1.md), the
+[v0.12.0 1.0 API graduation notes](docs/releases/v0.12.0.md), and the
 [optional io_uring configuration](docs/architecture/io-uring.md).
 
-## Download 0.12.0
+## Download 0.12.1
 
-RustQueue 0.12.0 ships multi-architecture container images (`linux/amd64`,
+RustQueue 0.12.1 ships multi-architecture container images (`linux/amd64`,
 `linux/arm64`) on GHCR, an OCI Helm chart, native Linux binary archives,
 source, and a checksum manifest.
 
 | Asset | Contents |
 | --- | --- |
-| `ghcr.io/samuelsupe/rustqueue:0.12.0` | Multi-arch runtime image (Broker, Discovery, Proxy, Console, CLI) |
-| `ghcr.io/samuelsupe/rustqueue-operator:0.12.0` | Multi-arch Kubernetes Operator image |
-| `oci://ghcr.io/samuelsupe/charts/rustqueue` | OCI Helm Chart (`--version 0.12.0`) |
-| `rustqueue-0.12.0-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI, license and example configuration |
-| `rustqueue-0.12.0-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI, license and example configuration |
-| `rustqueue-0.12.0-source.tar.gz` | Source archive for the tagged commit |
-| `rustqueue-0.12.0.tgz` | Helm Chart archive |
-| `SHA256SUMS-0.12.0` | SHA-256 checksums for every downloadable archive |
+| `ghcr.io/samuelsupe/rustqueue:0.12.1` | Multi-arch runtime image (Broker, Discovery, Proxy, Console, CLI) |
+| `ghcr.io/samuelsupe/rustqueue-operator:0.12.1` | Multi-arch Kubernetes Operator image |
+| `oci://ghcr.io/samuelsupe/charts/rustqueue` | OCI Helm Chart (`--version 0.12.1`) |
+| `rustqueue-0.12.1-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI, license and example configuration |
+| `rustqueue-0.12.1-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI, license and example configuration |
+| `rustqueue-0.12.1-source.tar.gz` | Source archive for the tagged commit |
+| `rustqueue-0.12.1.tgz` | Helm Chart archive |
+| `SHA256SUMS-0.12.1` | SHA-256 checksums for every downloadable archive |
 
 ```sh
 arch="$(uname -m)"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.0/rustqueue-0.12.0-linux-${arch}.tar.gz"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.0/SHA256SUMS-0.12.0"
-sha256sum --check --ignore-missing SHA256SUMS-0.12.0
-tar -xzf "rustqueue-0.12.0-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.1/rustqueue-0.12.1-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.1/SHA256SUMS-0.12.1"
+sha256sum --check --ignore-missing SHA256SUMS-0.12.1
+tar -xzf "rustqueue-0.12.1-linux-${arch}.tar.gz"
 ```
 
 ## Architecture
@@ -399,7 +398,7 @@ Prerequisites:
 kubectl label node worker-1 rustqueue.io/eligible=true
 
 helm install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
-  --version 0.12.0 \
+  --version 0.12.1 \
   --namespace rustqueue --create-namespace \
   --set queue.storageClassName=ssd-rwo
 ```

@@ -114,6 +114,8 @@ impl Broker {
         drop(channel_commit_gate);
         drop(commit_gate);
         self.inner.topics.write().remove(name);
+        self.inner.publish_groups.retire_topic(name);
+        self.inner.channel_groups.retire_topic(name);
         let directory = topic_directory(&self.inner.config.data_path, name);
         if Arc::strong_count(&handle) == 1
             && !self.inner.payload_reader.has_active_under(&directory)

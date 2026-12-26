@@ -42,7 +42,11 @@ struct NsqChannelStats {
 pub(super) async fn stats(
     State(state): State<AppState>,
     Query(query): Query<StatsQuery>,
+    headers: HeaderMap,
 ) -> Response {
+    if let Err(error) = authorize_read(&headers, &state.tokens) {
+        return error.into_response();
+    }
     let filtered = match state
         .broker
         .settled_filtered_stats(query.topic, query.channel)

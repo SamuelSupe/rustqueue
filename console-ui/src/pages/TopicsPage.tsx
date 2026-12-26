@@ -1,5 +1,5 @@
 import { Add } from '@carbon/icons-react';
-import { Button, Column, Grid, InlineLoading, InlineNotification, Search, Table, TableBody, TableCell, TableContainer, TableHead, TableHeader, TableRow, Tag, Tile } from '@carbon/react';
+import { Button, Column, Grid, InlineLoading, InlineNotification, Pagination, Search, Table, TableBody, TableCell, TableContainer, TableHead, TableHeader, TableRow, Tag, Tile } from '@carbon/react';
 import { useMemo, useState } from 'react';
 import { useManagement } from '../api/useManagement';
 import type { ManagementAction, Snapshot, Topic } from '../api/types';
@@ -15,18 +15,28 @@ import { StatusTag } from '../components/StatusTag';
 import { useI18n } from '../i18n';
 import { bytes, number } from '../utils/format';
 
+const PAGE_SIZES = [50, 100, 250];
+
 export function TopicsPage({ snapshot, refresh }: { snapshot: Snapshot; refresh: () => Promise<void> }) {
   const { t } = useI18n();
   const management = useManagement();
   const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
   const [createKind, setCreateKind] = useState<'topic' | 'channel'>();
   const [pending, setPending] = useState<ManagementAction>();
   const [configuring, setConfiguring] = useState<Topic>();
   const [notice, setNotice] = useState<string>();
   const [settling, setSettling] = useState(false);
   const filtered = useMemo(() => snapshot.topics.filter((topic) => topic.name.toLowerCase().includes(query.toLowerCase())), [query, snapshot.topics]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const currentPage = Math.min(page, totalPages);
+  const paged = useMemo(
+    () => filtered.slice((currentPage - 1) * pageSize, currentPage * pageSize),
+    [currentPage, filtered, pageSize],
+  );
   const [selected, setSelected] = useState(snapshot.topics[0]?.name);
-  const topic = filtered.find((item) => item.name === selected) || filtered[0];
+  const topic = filtered.find((item) => item.name === selected) || paged[0];
   const enabled = Boolean(management.status?.enabled);
   const unlocked = Boolean(management.status?.unlocked);
   const complete = (_action: ManagementAction) => {
@@ -63,15 +73,40 @@ export function TopicsPage({ snapshot, refresh }: { snapshot: Snapshot; refresh:
         <Column sm={4} md={4} lg={4}><MetricTile label={t('topics.retryTotal')} value={number(snapshot.summary.retry_total)} /></Column>
         <Column sm={4} md={4} lg={4}><MetricTile label={t('topics.deadLetterTotal')} value={number(snapshot.summary.dead_letter_total)} /></Column>
       </Grid>
-      <Search size="lg" labelText={t('topics.search')} placeholder={t('topics.search')} value={query} onChange={(event) => setQuery(event.target.value)} className="topic-search" />
+      <Search
+        size="lg"
+        labelText={t('topics.search')}
+        placeholder={t('topics.search')}
+        value={query}
+        onChange={(event) => {
+          setQuery(event.target.value);
+          setPage(1);
+        }}
+        className="topic-search"
+      />
       {filtered.length === 0 ? <EmptyState title={t(query ? 'common.noMatch' : 'common.empty')} /> : (
         <Grid fullWidth narrow className="split-grid">
           <Column sm={4} md={8} lg={9}>
             <TableContainer className="panel" title={t('topics.title')}>
               <Table size="md" useZebraStyles>
                 <TableHead><TableRow>{[t('topics.name'), t('common.status'), t('topics.deliveryPolicy'), t('topics.messages'), t('topics.channels'), t('topics.segments'), t('common.owner'), ...(enabled ? [t('management.actions')] : [])].map((value) => <TableHeader key={value}>{value}</TableHeader>)}</TableRow></TableHead>
-                <TableBody>{filtered.map((item) => <TopicRow key={item.name} topic={item} selected={item.name === topic?.name} managementEnabled={enabled} managementUnlocked={unlocked && !settling} onConfigure={() => setConfiguring(item)} onAction={setPending} onSelect={() => setSelected(item.name)} />)}</TableBody>
+                <TableBody>{paged.map((item) => <TopicRow key={item.name} topic={item} selected={item.name === topic?.name} managementEnabled={enabled} managementUnlocked={unlocked && !settling} onConfigure={() => setConfiguring(item)} onAction={setPending} onSelect={() => setSelected(item.name)} />)}</TableBody>
               </Table>
+              {filtered.length > PAGE_SIZES[0] && (
+                <Pagination
+                  page={currentPage}
+                  pageSize={pageSize}
+                  pageSizes={PAGE_SIZES}
+                  totalItems={filtered.length}
+                  backwardText={t('pagination.previous')}
+                  forwardText={t('pagination.next')}
+                  itemsPerPageText={t('pagination.itemsPerPage')}
+                  onChange={({ page: nextPage, pageSize: nextPageSize }) => {
+                    setPage(nextPageSize !== pageSize ? 1 : nextPage);
+                    setPageSize(nextPageSize);
+                  }}
+                />
+              )}
             </TableContainer>
           </Column>
           <Column sm={4} md={8} lg={7}>{topic && <ChannelPanel topic={topic} managementEnabled={enabled} managementUnlocked={unlocked && !settling} onCreate={() => setCreateKind('channel')} onAction={setPending} />}</Column>

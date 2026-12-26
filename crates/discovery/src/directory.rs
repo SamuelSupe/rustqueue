@@ -87,11 +87,42 @@ impl Directory {
         self.inner.read().endpoints.iter().cloned().collect()
     }
 
-    pub fn observe(&self, endpoint: BrokerEndpoint, registry: BrokerRegistry) {
-        if registry.format != 7 {
-            return;
+    pub fn observe(&self, endpoint: BrokerEndpoint, registry: BrokerRegistry) -> bool {
+        if !registry.is_valid_for_endpoint(&endpoint) {
+            self.metrics
+                .rejected_registries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                endpoint_ip = %endpoint.address,
+                endpoint_port = endpoint.http_port,
+                node_id = registry.node_id,
+                broadcast_address = %registry.broadcast_address,
+                tcp_port = registry.tcp_port,
+                http_port = registry.http_port,
+                "rejecting invalid broker registry observation"
+            );
+            return false;
         }
         let mut state = self.inner.write();
+        let conflicting_owner = state.brokers.iter().any(|(existing_ep, observation)| {
+            existing_ep != &endpoint
+                && observation.registry.node_id == registry.node_id
+                && (observation.registry.broadcast_address != registry.broadcast_address
+                    || observation.registry.tcp_port != registry.tcp_port
+                    || observation.registry.http_port != registry.http_port)
+        });
+        if conflicting_owner {
+            self.metrics
+                .node_id_conflicts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!(
+                endpoint_ip = %endpoint.address,
+                node_id = registry.node_id,
+                broadcast_address = %registry.broadcast_address,
+                "rejecting conflicting broker registry for active node_id"
+            );
+            return false;
+        }
         if state.brokers.get_mut(&endpoint).is_some_and(|observation| {
             if observation.registry == registry {
                 observation.seen_at = Instant::now();
@@ -103,10 +134,11 @@ impl Directory {
             if state.brokers.len() > state.cached_brokers.len() {
                 refresh_routing_cache(&mut state);
             }
-            return;
+            return true;
         }
         remove(&mut state, &endpoint);
         add(&mut state, endpoint, registry);
+        true
     }
 
     pub fn observe_head(&self, endpoint: &BrokerEndpoint, head: &BrokerRegistryHead) -> bool {
@@ -158,12 +190,18 @@ impl Directory {
     }
 
     pub fn expire(&self, max_age: Duration) {
+        let cutoff = Instant::now().checked_sub(max_age);
+        self.expire_before(cutoff);
+    }
+
+    pub fn expire_before(&self, cutoff: Option<Instant>) {
         let mut state = self.inner.write();
         let expired: Vec<_> = state
             .brokers
             .iter()
             .filter(|(endpoint, observation)| {
-                !state.endpoints.contains(*endpoint) || observation.seen_at.elapsed() > max_age
+                !state.endpoints.contains(*endpoint)
+                    || cutoff.is_some_and(|cutoff| observation.seen_at < cutoff)
             })
             .map(|(endpoint, _)| endpoint.clone())
             .collect();
@@ -650,6 +688,83 @@ mod tests {
         assert_eq!(producer.tcp_port, 4150);
         assert_eq!(producer.http_port, 4152);
         assert!(directory.node_producers().is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_or_spoofed_broker_registries_and_node_id_hijacks() {
+        let directory = Directory::default();
+        let ep1 = endpoint(1);
+        let ep2 = endpoint(2);
+        directory.replace_endpoints([ep1.clone(), ep2.clone()].into_iter().collect());
+
+        // URL injection / SSRF broadcast_address
+        let mut injected = registry(1);
+        injected.broadcast_address = "169.254.169.254/latest/meta-data/#".into();
+        assert!(!directory.observe(ep1.clone(), injected));
+        assert!(directory.brokers().is_empty());
+
+        // IP mismatch against polled endpoint
+        let mut ip_spoof = registry(1);
+        ip_spoof.broadcast_address = "169.254.169.254".into();
+        assert!(!directory.observe(ep1.clone(), ip_spoof));
+
+        // Mismatched http_port / port 0 / node_id 0
+        let mut bad_port = registry(1);
+        bad_port.http_port = 80;
+        assert!(!directory.observe(ep1.clone(), bad_port));
+
+        let mut zero_tcp = registry(1);
+        zero_tcp.tcp_port = 0;
+        assert!(!directory.observe(ep1.clone(), zero_tcp));
+
+        let mut zero_node = registry(1);
+        zero_node.node_id = 0;
+        assert!(!directory.observe(ep1.clone(), zero_node));
+
+        // Valid observation accepted, then conflicting node_id from another endpoint is rejected
+        let valid = registry(1);
+        assert!(directory.observe(ep1.clone(), valid));
+        assert_eq!(directory.brokers().len(), 1);
+        assert_eq!(
+            directory.brokers()[0].broadcast_address,
+            "broker-1.rustqueue"
+        );
+
+        let mut hijack = registry(2);
+        hijack.node_id = 2; // matches registry(1)'s node_id (1 + 1 = 2)
+        hijack.revision = u64::MAX;
+        hijack.broadcast_address = "attacker.internal".into();
+        assert!(!directory.observe(ep2, hijack));
+        assert_eq!(directory.brokers().len(), 1);
+        assert_eq!(
+            directory.brokers()[0].broadcast_address,
+            "broker-1.rustqueue"
+        );
+        assert!(
+            directory
+                .metrics()
+                .node_id_conflicts
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+        );
+    }
+
+    #[test]
+    fn expire_before_cycle_start_preserves_observations_from_current_cycle() {
+        let directory = Directory::default();
+        let ep1 = endpoint(1);
+        let ep2 = endpoint(2);
+        directory.replace_endpoints([ep1.clone(), ep2.clone()].into_iter().collect());
+
+        assert!(directory.observe(ep1, registry(1)));
+        let cycle_started = Instant::now();
+        assert!(directory.observe(ep2, registry(2)));
+
+        // Expiring with cutoff == cycle_started removes ep1 (before cycle_started)
+        // while preserving ep2 (observed during the cycle).
+        directory.expire_before(Some(cycle_started));
+        assert_eq!(directory.brokers().len(), 1);
+        assert_eq!(directory.brokers()[0].node_id, 3);
     }
 
     proptest::proptest! {

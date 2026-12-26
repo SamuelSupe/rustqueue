@@ -52,6 +52,12 @@ describe('CreateResourceDialog', () => {
     fireEvent.change(ttlInput, { target: { value: '0' } });
     expect(submit.disabled).toBe(true);
 
+    fireEvent.change(ttlInput, { target: { value: '9007199254740992' } });
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.change(ttlInput, { target: { value: '1e21' } });
+    expect(submit.disabled).toBe(true);
+
     fireEvent.change(ttlInput, { target: { value: '300' } });
     expect(submit.disabled).toBe(false);
 

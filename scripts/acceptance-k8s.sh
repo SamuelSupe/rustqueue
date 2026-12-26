@@ -17,6 +17,7 @@ LABELED_NODE=0
 NODE_NAME=""
 ADMIN_TOKEN=""
 CONSOLE_TOKEN=""
+REGISTRY_TOKEN=""
 PORT_FORWARD_PID=""
 
 source "$(dirname "$0")/lib/acceptance-pods.sh"
@@ -330,7 +331,8 @@ run_console_management_acceptance() {
     wait_managed_resource rustqueuetopics "$topic" "" ACTIVE
     wait_console_topic "$base" "$topic" ACTIVE
     kubectl -n "$NAMESPACE" exec "$owner" -c broker -- \
-      curl -fsS "http://127.0.0.1:4151/v1/stats?topic=$topic" | \
+      curl -fsS -H "Authorization: Bearer $REGISTRY_TOKEN" \
+      "http://127.0.0.1:4151/v1/stats?topic=$topic" | \
       jq -e --arg topic "$topic" --arg mode "$mode" --arg ttl "$ttl_seconds" \
         'any(.topics[]; .name == $topic and .delivery_mode == $mode
           and .message_ttl_seconds == (if $ttl == "" then null else ($ttl | tonumber) end))' \
@@ -505,6 +507,7 @@ run_compat go-lookup lookup "$PROXY_TCP" "$PROXY_HTTP" "$LOOKUP_HTTP"
 
 ADMIN_TOKEN=$(kubectl -n "$NAMESPACE" get secret "$QUEUE-auth" -o go-template='{{index .data "admin-token" | base64decode}}')
 CONSOLE_TOKEN=$(kubectl -n "$NAMESPACE" get secret "$QUEUE-auth" -o go-template='{{index .data "console-token" | base64decode}}')
+REGISTRY_TOKEN=$(kubectl -n "$NAMESPACE" get secret "$QUEUE-auth" -o go-template='{{index .data "registry-token" | base64decode}}')
 kubectl -n "$NAMESPACE" exec "$QUEUE-0" -c broker -- \
   curl -fsS -H "Authorization: Bearer $CONSOLE_TOKEN" \
   "http://127.0.0.1:4151/v1/observe" >/dev/null

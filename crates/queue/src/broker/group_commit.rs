@@ -110,6 +110,27 @@ impl<R: Send + 'static> TopicWorkerPool<R> {
         removable
     }
 
+    pub(super) fn retire_worker(&self, topic: &str, worker_id: u64) -> bool {
+        let mut senders = self.senders.lock();
+        let removable = senders
+            .get(topic)
+            .is_some_and(|entry| entry.id == worker_id);
+        if removable {
+            senders.remove(topic);
+            self.retired_workers.fetch_add(1, Ordering::Relaxed);
+        }
+        removable
+    }
+
+    pub(super) fn retire_topic(&self, topic: &str) -> bool {
+        let mut senders = self.senders.lock();
+        let removed = senders.remove(topic).is_some();
+        if removed {
+            self.retired_workers.fetch_add(1, Ordering::Relaxed);
+        }
+        removed
+    }
+
     pub(super) fn record(&self, requests: usize) {
         self.commits.fetch_add(1, Ordering::Relaxed);
         self.requests.fetch_add(requests as u64, Ordering::Relaxed);
@@ -174,6 +195,14 @@ impl PublishGroups {
         self.0.retire_idle(topic, worker_id)
     }
 
+    fn retire_worker(&self, topic: &str, worker_id: u64) -> bool {
+        self.0.retire_worker(topic, worker_id)
+    }
+
+    pub(super) fn retire_topic(&self, topic: &str) -> bool {
+        self.0.retire_topic(topic)
+    }
+
     fn record(&self, requests: usize) {
         self.0.record(requests);
     }
@@ -235,6 +264,28 @@ impl Broker {
         self.ensure_storage_healthy()?;
         let bodies: Vec<Bytes> = bodies.into_iter().map(Into::into).collect();
         let encoded_bytes = self.validate_publish_request(topic, &bodies)?;
+        let topic_exists = {
+            let topics = self.inner.topics.read();
+            if topics.contains_key(topic) {
+                true
+            } else if topics.len() >= self.inner.config.max_topics {
+                return Err(BrokerError::TopicLimit);
+            } else {
+                false
+            }
+        };
+        if !topic_exists {
+            let retired = self.inner.retired_topics.lock();
+            if let Some(handle) = retired.get(topic) {
+                let directory =
+                    crate::metadata::topic_directory(&self.inner.config.data_path, topic);
+                if Arc::strong_count(handle) > 1
+                    || self.inner.payload_reader.has_active_under(&directory)
+                {
+                    return Err(BrokerError::TopicRetiring);
+                }
+            }
+        }
         let sender = self.inner.publish_groups.sender(self, topic)?;
         let (reply, result) = oneshot::channel();
         sender
@@ -260,6 +311,7 @@ impl Broker {
     fn commit_publish_group(
         &self,
         topic: &str,
+        worker_id: u64,
         requests: Vec<PublishRequest>,
     ) -> Result<(), BrokerError> {
         if let Err(error) = self.ensure_storage_healthy() {
@@ -280,6 +332,16 @@ impl Broker {
         let handle = match self.get_or_create_topic(topic) {
             Ok(handle) => handle,
             Err(error) => {
+                if matches!(
+                    error,
+                    BrokerError::InvalidTopic
+                        | BrokerError::TopicNotFound
+                        | BrokerError::TopicLimit
+                        | BrokerError::TopicRetiring
+                        | BrokerError::TopicTombstoned
+                ) {
+                    self.inner.publish_groups.retire_worker(topic, worker_id);
+                }
                 fail_requests(requests, &error);
                 return self.worker_result(error);
             }
@@ -290,6 +352,9 @@ impl Broker {
             return Err(error);
         }
         if let Err(error) = self.ensure_management_access(topic, None) {
+            if matches!(error, BrokerError::TopicTombstoned) {
+                self.inner.publish_groups.retire_worker(topic, worker_id);
+            }
             fail_requests(requests, &error);
             return Ok(());
         }
@@ -300,6 +365,14 @@ impl Broker {
             .publish_topic_lock_wait
             .observe(topic_lock_started.elapsed());
         let topic_lock_hold = self.inner.metrics.publish_topic_lock_hold.timer();
+        if topic_state.is_deleted() {
+            drop(topic_state);
+            drop(topic_lock_hold);
+            drop(commit_gate);
+            self.inner.publish_groups.retire_worker(topic, worker_id);
+            fail_requests(requests, &BrokerError::TopicNotFound);
+            return Ok(());
+        }
         let deliverable_before = topic_state.deliverable_position();
         let mut pending = Vec::with_capacity(requests.len());
         let mut requests = requests.into_iter();
@@ -450,7 +523,7 @@ impl Broker {
             .publish_topic_lock_wait
             .observe(topic_lock_started.elapsed());
         let topic_lock_hold = self.inner.metrics.publish_topic_lock_hold.timer();
-        if topic_state.pending_sync().is_none() {
+        if topic_state.is_deleted() || topic_state.pending_sync().is_none() {
             return Ok(());
         }
         let durable_through = topic_state.last_position();
@@ -528,10 +601,7 @@ async fn run_worker(
             None => match pending_sync {
                 Some(pending) => {
                     let deadline = tokio::time::Instant::from_std(
-                        pending
-                            .since
-                            .checked_add(sync_interval)
-                            .expect("validated relaxed sync interval"),
+                        crate::channel::saturating_instant_add(pending.since, sync_interval),
                     );
                     tokio::select! {
                         request = receiver.recv() => match request {
@@ -574,7 +644,7 @@ async fn run_worker(
         let worker_broker = Broker { inner };
         let worker_topic = topic.clone();
         match tokio::task::spawn_blocking(move || {
-            worker_broker.commit_publish_group(&worker_topic, requests)
+            worker_broker.commit_publish_group(&worker_topic, worker_id, requests)
         })
         .await
         {

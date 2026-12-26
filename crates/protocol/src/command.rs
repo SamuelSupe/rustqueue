@@ -29,10 +29,22 @@ pub enum CommandError {
 
 impl Command {
     pub fn parse(line: &[u8]) -> Result<Self, CommandError> {
-        let line = std::str::from_utf8(line)
-            .map_err(|_| CommandError::Invalid("command is not UTF-8"))?
-            .trim_end_matches(['\r', '\n']);
-        let mut parts = line.split_ascii_whitespace();
+        let line =
+            std::str::from_utf8(line).map_err(|_| CommandError::Invalid("command is not UTF-8"))?;
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            return Err(CommandError::Invalid("empty command"));
+        }
+        if line
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || (byte.is_ascii_whitespace() && byte != b' '))
+        {
+            return Err(CommandError::Invalid(
+                "command contains unsupported whitespace or control characters",
+            ));
+        }
+        let mut parts = line.split(' ');
         let command = parts.next().ok_or(CommandError::Invalid("empty command"))?;
         let arg1 = parts.next();
         let arg2 = parts.next();
@@ -141,5 +153,32 @@ mod tests {
                 delay_ms: -1
             }
         );
+        assert_eq!(
+            Command::parse(b"PUB orders\r\n").unwrap(),
+            Command::Publish {
+                topic: "orders".into()
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_non_nsq_whitespace_and_control_characters() {
+        for malformed in [
+            &b"PUB\torders\n"[..],
+            &b"PUB  orders\n"[..],
+            &b" PUB orders\n"[..],
+            &b"PUB orders \n"[..],
+            &b"PUB orders\x0c\n"[..],
+            &b"PUB orders\r\r\n"[..],
+            &b"PUB\norders\n"[..],
+            &b"RDY \n"[..],
+            &b"\r\n"[..],
+        ] {
+            assert!(
+                Command::parse(malformed).is_err(),
+                "expected error for {:?}",
+                String::from_utf8_lossy(malformed)
+            );
+        }
     }
 }

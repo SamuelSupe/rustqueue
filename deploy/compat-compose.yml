@@ -30,6 +30,7 @@ services:
         condition: service_healthy
     volumes:
       - ../tests/compat/config/secure.toml:/etc/rustqueue/rustqueue.toml:ro
+      - ../tests/compat/config/admin.token:/etc/rustqueue/admin.token:ro
       - ./dev-certs:/certs:ro
       - secure-data:/data
     healthcheck:
@@ -53,6 +54,7 @@ services:
     profiles: ["tests"]
     environment:
       GOTOOLCHAIN: local
+      RUSTQUEUE_ADMIN_TOKEN: compat-admin-token
     working_dir: /work
     command:
       - go
@@ -80,6 +82,8 @@ services:
   python-secure:
     image: python:3.12-slim
     profiles: ["tests"]
+    environment:
+      RUSTQUEUE_ADMIN_TOKEN: compat-admin-token
     working_dir: /work
     command:
       - sh

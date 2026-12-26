@@ -73,7 +73,7 @@ function BrokerDetail({ broker }: { broker: Broker }) {
         {value && <ProgressBar label={t('brokers.disk')} value={value.disk.used_percent} max={100} status={value.disk.pressure ? 'error' : 'active'} />}
       </Tile>
       {value && <Grid fullWidth narrow className="mini-metrics">
-        <Column sm={2} md={4} lg={8}><MetricTile label={t('topics.messages')} value={number(value.queue.topics.reduce((sum, topic) => sum + topic.message_count, 0))} /></Column>
+        <Column sm={2} md={4} lg={8}><MetricTile label={t('topics.messages')} value={number(broker.stored_messages ?? value.queue.topics?.reduce((sum, topic) => sum + topic.message_count, 0) ?? 0)} /></Column>
         <Column sm={2} md={4} lg={8}><MetricTile label={t('storage.segmentBytes')} value={bytes(value.storage.segment_bytes)} /></Column>
         <Column sm={2} md={4} lg={8}><MetricTile label={t('topics.retryTotal')} value={number(value.runtime.requeued_messages)} /></Column>
         <Column sm={2} md={4} lg={8}><MetricTile label={t('overview.connections')} value={number(value.runtime.tcp_connections)} /></Column>

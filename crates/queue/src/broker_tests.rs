@@ -3765,3 +3765,654 @@ async fn ttl_discard_evicts_durable_ephemeral_deferred_requeued_and_in_flight_st
         Err(BrokerError::MessageNotInFlight)
     ));
 }
+
+#[tokio::test]
+async fn partial_ttl_eviction_does_not_strand_later_deferred_messages() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        max_ack_gap: 4,
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("ttl-dpub", "workers").await.unwrap();
+    broker
+        .configure_topic_policy(
+            "ttl-dpub",
+            TopicPolicy {
+                delivery_mode: DeliveryMode::TtlDiscard,
+                message_ttl_seconds: Some(4),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Message 1 expires first while long-deferred (60s).
+    broker
+        .publish(
+            "ttl-dpub",
+            vec![b"expired-dpub".to_vec()],
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+    let first_expires_ns = broker
+        .topic("ttl-dpub")
+        .unwrap()
+        .state
+        .lock()
+        .next_expiration_ns()
+        .unwrap()
+        .unwrap();
+    let after_first = Instant::now();
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        after_first + Duration::from_secs(2),
+    ))
+    .await;
+
+    // Message 2 is published >= 2s after message 1 so it has ~2s of TTL headroom when msg 1
+    // expires, and is deferred by 2.2s so immediate publish+fetch+finish has >2s margin even
+    // under heavy CI fsync contention.
+    let surviving_id = broker
+        .publish(
+            "ttl-dpub",
+            vec![b"surviving-dpub".to_vec()],
+            Duration::from_millis(2_200),
+        )
+        .await
+        .unwrap()[0];
+    let after_second = Instant::now();
+    let immediate_id = broker
+        .publish("ttl-dpub", vec![b"immediate".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+
+    // Fetch msg 3 first so next_position advances past both skipped DPUBs (1 and 2).
+    let immediate = broker
+        .next_message("ttl-dpub", "workers", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(immediate.id, immediate_id);
+    broker
+        .finish("ttl-dpub", "workers", immediate.id)
+        .await
+        .unwrap();
+
+    // Wait until msg 1's exact TTL deadline has passed while msg 2 still has ~1.9s of TTL left.
+    while now_ns() <= first_expires_ns {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let reports = broker.expire_due_topics(128).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].through_position, 1);
+
+    // Wait until msg 2's 2.2s defer timer has definitely matured (still ~1.7s inside its 4s TTL).
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        after_second + Duration::from_millis(2_300),
+    ))
+    .await;
+    let surviving = broker
+        .next_message("ttl-dpub", "workers", None)
+        .await
+        .unwrap()
+        .expect("surviving deferred message must not be stranded after partial Evict");
+    assert_eq!(surviving.id, surviving_id);
+    broker
+        .finish("ttl-dpub", "workers", surviving.id)
+        .await
+        .unwrap();
+
+    // Verify channel continues delivering more than max_ack_gap subsequent messages.
+    for index in 0..8u8 {
+        let id = broker
+            .publish("ttl-dpub", vec![vec![index]], Duration::ZERO)
+            .await
+            .unwrap()[0];
+        let delivered = broker
+            .next_message("ttl-dpub", "workers", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered.id, id);
+        broker
+            .finish("ttl-dpub", "workers", delivered.id)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn level_one_oversized_mpub_rejects_without_isolating_storage() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+
+    // Four 19 MiB bodies pass individual max_message_bytes (20 MiB) and MAX_RECORD_BYTES (160 MiB),
+    // but exceed LEGACY_MAX_RECORD_BYTES (72 MiB) for storage_feature_level == 1.
+    let body = bytes::Bytes::from(vec![0x42; 19 * 1024 * 1024]);
+    let error = broker
+        .publish(
+            "events",
+            vec![body.clone(), body.clone(), body.clone(), body],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, BrokerError::BatchTooLarge));
+    assert!(broker.storage_healthy());
+
+    let id = broker
+        .publish("events", vec![b"still-healthy".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+    let delivered = broker
+        .next_message("events", "workers", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.id, id);
+}
+
+#[test]
+fn broker_validates_max_message_bytes_and_level_two_delivery_budget() {
+    let root = tempdir().unwrap();
+    assert!(Broker::open(BrokerConfig {
+        data_path: root.path().join("zero"),
+        max_message_bytes: 0,
+        ..BrokerConfig::default()
+    })
+    .is_err());
+
+    assert!(Broker::open(BrokerConfig {
+        data_path: root.path().join("level1-oversized"),
+        max_message_bytes: rustqueue_storage::LEGACY_MAX_RECORD_BYTES,
+        delivery_inflight_bytes: rustqueue_storage::LEGACY_MAX_RECORD_BYTES * 2,
+        storage_feature_level: 1,
+        ..BrokerConfig::default()
+    })
+    .is_err());
+
+    assert!(Broker::open(BrokerConfig {
+        data_path: root.path().join("level2-budget"),
+        max_message_bytes: 120 * 1024 * 1024,
+        delivery_inflight_bytes: 200 * 1024 * 1024,
+        storage_feature_level: 2,
+        ..BrokerConfig::default()
+    })
+    .is_err());
+}
+
+#[tokio::test]
+async fn rejected_publishes_and_channel_ops_do_not_exhaust_worker_pools() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        max_topics: 1,
+        max_publish_workers: 1,
+        publish_worker_idle: Duration::from_secs(60),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("live", "workers").await.unwrap();
+
+    // Missing/invalid topics must fail before spawning channel commit workers.
+    assert!(matches!(
+        broker.finish("missing-a", "workers", 1).await,
+        Err(BrokerError::TopicNotFound)
+    ));
+    assert!(matches!(
+        broker
+            .requeue("bad/topic", "workers", 1, Duration::ZERO)
+            .await,
+        Err(BrokerError::InvalidTopic)
+    ));
+    assert_eq!(
+        broker.stats().unwrap().channel_group_commit.active_workers,
+        0
+    );
+
+    // Over-limit publish attempts must fail before spawning publish workers.
+    assert!(matches!(
+        broker
+            .publish("over-limit-1", vec![b"x".to_vec()], Duration::ZERO)
+            .await,
+        Err(BrokerError::TopicLimit)
+    ));
+    assert!(matches!(
+        broker
+            .publish("over-limit-2", vec![b"x".to_vec()], Duration::ZERO)
+            .await,
+        Err(BrokerError::TopicLimit)
+    ));
+    assert_eq!(
+        broker.stats().unwrap().publish_group_commit.active_workers,
+        0
+    );
+
+    // Legitimate topic still gets its publish & channel workers.
+    let id = broker
+        .publish("live", vec![b"ok".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+    let delivered = broker
+        .next_message("live", "workers", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.id, id);
+    broker.finish("live", "workers", id).await.unwrap();
+
+    // Deleting the topic immediately retires its workers so a replacement topic can run.
+    broker.delete_topic("live").await.unwrap();
+    broker.create_channel("fresh", "workers").await.unwrap();
+    let fresh_id = broker
+        .publish("fresh", vec![b"new".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+    let fresh = broker
+        .next_message("fresh", "workers", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.id, fresh_id);
+    broker.finish("fresh", "workers", fresh.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_if_idle_rejects_unsynced_write_ack_backlog() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        publish_ack_mode: PublishAckMode::WriteAck,
+        relaxed_sync_messages: usize::MAX,
+        relaxed_sync_bytes: usize::MAX,
+        relaxed_sync_interval: Duration::from_secs(60),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    let ids = broker
+        .publish(
+            "events",
+            vec![b"one".to_vec(), b"two".to_vec()],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+
+    let revision = broker.registry_revision();
+    let error = broker
+        .manage_channel(ChannelManagementCommand {
+            operation_id: "idle-write-ack-0001",
+            topic: "events",
+            channel: "workers",
+            action: ChannelManagementAction::Delete,
+            expected_revision: revision,
+            tombstone_until_ms: Some(now_ms() + 60_000),
+            require_idle: true,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        BrokerError::ChannelNotIdle {
+            depth: 2,
+            in_flight: 0,
+            deferred: 0,
+        }
+    ));
+
+    broker.flush().await.unwrap();
+    for delivery in broker
+        .fetch_batch("events", "workers", 8, usize::MAX, Duration::ZERO, None)
+        .await
+        .unwrap()
+    {
+        broker
+            .finish("events", "workers", delivery.id)
+            .await
+            .unwrap();
+    }
+    let result = broker
+        .manage_channel(ChannelManagementCommand {
+            operation_id: "idle-write-ack-0002",
+            topic: "events",
+            channel: "workers",
+            action: ChannelManagementAction::Delete,
+            expected_revision: broker.registry_revision(),
+            tombstone_until_ms: Some(now_ms() + 60_000),
+            require_idle: true,
+        })
+        .await
+        .unwrap();
+    assert!(result.changed);
+}
+
+#[tokio::test]
+async fn invalid_dlq_moves_do_not_leave_poison_outbox_or_bypass_source_fences() {
+    let root = tempdir().unwrap();
+    let config = BrokerConfig {
+        data_path: root.path().into(),
+        ..BrokerConfig::default()
+    };
+    let broker = Broker::open(config.clone()).unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    let id = broker
+        .publish("events", vec![b"poison".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+
+    assert!(matches!(
+        broker
+            .move_to_dead_letter(
+                "events",
+                "workers",
+                id,
+                "invalid/target",
+                bytes::Bytes::from_static(b"poison"),
+            )
+            .await,
+        Err(BrokerError::InvalidTopic)
+    ));
+    assert!(matches!(
+        broker
+            .move_to_dead_letter("events", "workers", id, "events.DLQ", bytes::Bytes::new())
+            .await,
+        Err(BrokerError::MessageTooLarge)
+    ));
+    assert_eq!(
+        std::fs::read_dir(root.path().join("dlq-outbox"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Tombstoned source channel must be rejected before writing any outbox intent.
+    broker
+        .manage_channel(ChannelManagementCommand {
+            operation_id: "tombstone-source-01",
+            topic: "events",
+            channel: "workers",
+            action: ChannelManagementAction::Tombstone,
+            expected_revision: broker.registry_revision(),
+            tombstone_until_ms: Some(now_ms() + 60_000),
+            require_idle: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        broker
+            .move_to_dead_letter(
+                "events",
+                "workers",
+                id,
+                "events.DLQ",
+                bytes::Bytes::from_static(b"poison"),
+            )
+            .await,
+        Err(BrokerError::ChannelTombstoned)
+    ));
+    assert_eq!(
+        std::fs::read_dir(root.path().join("dlq-outbox"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Broker restarts cleanly without any poison outbox entry.
+    drop(broker);
+    let reopened = Broker::open(config).unwrap();
+    assert!(reopened.storage_healthy());
+}
+
+#[tokio::test]
+async fn checkpoint_and_flush_while_in_flight_do_not_burn_delivery_attempts() {
+    let root = tempdir().unwrap();
+    let config = BrokerConfig {
+        data_path: root.path().into(),
+        ..BrokerConfig::default()
+    };
+    let broker = Broker::open(config.clone()).unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    let id = broker
+        .publish("events", vec![b"payload".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+
+    let batch = broker
+        .fetch_batch_retained("events", "workers", 1, usize::MAX, Duration::ZERO, None)
+        .await
+        .unwrap();
+    // Checkpoint and flush while the delivery is still reserved/in-flight.
+    broker.checkpoint().await.unwrap();
+    broker.flush().await.unwrap();
+    drop(batch);
+    drop(broker);
+
+    let reopened = Broker::open(config).unwrap();
+    let delivered = reopened
+        .next_message("events", "workers", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(delivered.id, id);
+    assert_eq!(delivered.attempts, 1);
+}
+
+#[tokio::test]
+async fn extreme_runtime_delivery_and_touch_timeouts_do_not_panic() {
+    let root = tempdir().unwrap();
+    let broker = open_broker(root.path());
+    broker.create_channel("events", "workers").await.unwrap();
+    let id = broker
+        .publish("events", vec![b"timeout-safe".to_vec()], Duration::ZERO)
+        .await
+        .unwrap()[0];
+
+    let batch = broker
+        .fetch_batch_retained(
+            "events",
+            "workers",
+            1,
+            usize::MAX,
+            Duration::ZERO,
+            Some(Duration::MAX),
+        )
+        .await
+        .unwrap();
+    let (deliveries, mut guard) = batch.into_parts();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].id, id);
+    let token = guard.accept_with_token(id).unwrap();
+
+    broker
+        .touch("events", "workers", id, Some(Duration::MAX))
+        .unwrap();
+    broker
+        .touch_delivery("events", "workers", id, token, Some(Duration::MAX))
+        .unwrap();
+    broker
+        .touch_deliveries("events", "workers", &[(id, token)], Some(Duration::MAX))
+        .unwrap();
+    broker
+        .finish_delivery("events", "workers", id, token)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn expired_management_fences_prune_and_restore_fast_path() {
+    let root = tempdir().unwrap();
+    let broker = open_broker(root.path());
+    broker.create_topic("orders").await.unwrap();
+
+    let until_ms = now_ms() + 1_000;
+    broker
+        .manage_topic(
+            "short-tombstone-0001",
+            "orders",
+            TopicManagementAction::Tombstone,
+            broker.registry_revision(),
+            Some(until_ms),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(broker.inner.active_fences.load(Ordering::Acquire));
+
+    while now_ms() <= until_ms {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    broker
+        .publish("orders", vec![b"after-expiry".to_vec()], Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(!broker.inner.active_fences.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn deleted_topic_rejects_in_flight_channel_ops_eviction_and_policy_changes() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        max_segment_bytes: 256,
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("doomed", "workers").await.unwrap();
+    broker.create_channel("survivor", "workers").await.unwrap();
+    let doomed_id = broker
+        .publish("doomed", vec![vec![1; 120]], Duration::ZERO)
+        .await
+        .unwrap()[0];
+    broker
+        .publish("doomed", vec![vec![2; 120]], Duration::ZERO)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    broker
+        .publish("survivor", vec![vec![3; 120]], Duration::ZERO)
+        .await
+        .unwrap();
+    broker
+        .publish("survivor", vec![vec![4; 120]], Duration::ZERO)
+        .await
+        .unwrap();
+
+    // Hold a delivery so doomed becomes retired rather than immediately unlinked.
+    let batch = broker
+        .fetch_batch_retained("doomed", "workers", 1, usize::MAX, Duration::ZERO, None)
+        .await
+        .unwrap();
+    let (_, mut guard) = batch.into_parts();
+    let token = guard.accept_with_token(doomed_id).unwrap();
+    let doomed_handle = broker.topic("doomed").unwrap();
+
+    // Tombstone check + registry bump on configure_topic_policy.
+    let rev_before = broker.registry_revision();
+    assert!(broker
+        .configure_topic_policy(
+            "survivor",
+            TopicPolicy {
+                delivery_mode: DeliveryMode::TtlDiscard,
+                message_ttl_seconds: Some(60),
+            },
+        )
+        .await
+        .unwrap());
+    assert!(broker.registry_revision() > rev_before);
+
+    broker.delete_topic("doomed").await.unwrap();
+
+    // Direct operations against the retired handle must reject with TopicNotFound and skip eviction.
+    {
+        let mut state = doomed_handle.state.lock();
+        assert!(matches!(
+            state.finish_buffered("workers", doomed_id, true, Some(token)),
+            Err(BrokerError::TopicNotFound)
+        ));
+        assert!(matches!(
+            state.requeue_buffered("workers", doomed_id, now_ms(), Some(token)),
+            Err(BrokerError::TopicNotFound)
+        ));
+        assert!(matches!(
+            state.touch_with_token("workers", doomed_id, Some(token), Duration::from_secs(10)),
+            Err(BrokerError::TopicNotFound)
+        ));
+        assert!(matches!(
+            state.set_policy(TopicPolicy::default()),
+            Err(BrokerError::TopicNotFound)
+        ));
+        assert!(state
+            .protective_evict_oldest(&root.path().join("audit"), &BTreeSet::new())
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(
+        std::fs::read_dir(root.path().join("audit"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Tombstoned topic must also reject configure_topic_policy.
+    broker
+        .manage_topic(
+            "tombstone-survivor-1",
+            "survivor",
+            TopicManagementAction::Tombstone,
+            broker.registry_revision(),
+            Some(now_ms() + 60_000),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        broker
+            .configure_topic_policy("survivor", TopicPolicy::default())
+            .await,
+        Err(BrokerError::TopicTombstoned)
+    ));
+}
+
+#[tokio::test]
+async fn idempotent_manage_topic_create_without_policy_preserves_ttl_discard() {
+    let root = tempdir().unwrap();
+    let broker = open_broker(root.path());
+    let ttl_policy = TopicPolicy {
+        delivery_mode: DeliveryMode::TtlDiscard,
+        message_ttl_seconds: Some(30),
+    };
+    broker
+        .manage_topic(
+            "create-ttl-preserve-1",
+            "ttl-orders",
+            TopicManagementAction::Create,
+            broker.registry_revision(),
+            None,
+            Some(ttl_policy),
+        )
+        .await
+        .unwrap();
+    assert_eq!(broker.topic_policy("ttl-orders").unwrap(), ttl_policy);
+
+    let result = broker
+        .manage_topic(
+            "create-ttl-preserve-2",
+            "ttl-orders",
+            TopicManagementAction::Create,
+            broker.registry_revision(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!result.changed);
+    assert_eq!(broker.topic_policy("ttl-orders").unwrap(), ttl_policy);
+}

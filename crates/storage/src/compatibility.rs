@@ -76,7 +76,9 @@ fn prepare_with_capabilities(
         ));
     }
     let path = root.join(COMPATIBILITY_FILE);
-    let mut state = read_compatibility(root)?.unwrap_or(CompatibilityState {
+    let existing = read_compatibility(root)?;
+    let mut changed = existing.is_none();
+    let mut state = existing.unwrap_or(CompatibilityState {
         data_format: DATA_FORMAT_VERSION,
         active_writer_feature_level: BASE_STORAGE_FEATURE_LEVEL,
         minimum_reader_feature_level: BASE_STORAGE_FEATURE_LEVEL,
@@ -110,11 +112,14 @@ fn prepare_with_capabilities(
         state.active_writer_feature_level = requested;
         state.minimum_reader_feature_level = state.minimum_reader_feature_level.max(requested);
         state.generation = state.generation.saturating_add(1);
+        changed = true;
     }
-    write_atomic(
-        &path,
-        &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?,
-    )?;
+    if changed {
+        write_atomic(
+            &path,
+            &serde_json::to_vec_pretty(&state).map_err(io::Error::other)?,
+        )?;
+    }
     Ok(state)
 }
 
@@ -154,5 +159,18 @@ mod tests {
         let first = prepare_compatibility(root.path(), 1).unwrap();
         let second = prepare_compatibility(root.path(), 1).unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn unchanged_compatibility_does_not_rewrite_marker_file() {
+        let root = tempdir().unwrap();
+        let first = prepare_compatibility(root.path(), 1).unwrap();
+        let marker = root.path().join(COMPATIBILITY_FILE);
+        // Replace marker with compact JSON (valid, same state) to verify no rewrite occurs.
+        let compact = serde_json::to_vec(&first).unwrap();
+        std::fs::write(&marker, &compact).unwrap();
+        let second = prepare_compatibility(root.path(), 1).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read(&marker).unwrap(), compact);
     }
 }

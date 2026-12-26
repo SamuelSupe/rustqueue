@@ -3,6 +3,16 @@ use super::*;
 impl SegmentLog {
     pub fn truncate_suffix(&mut self, from_index: u64) -> Result<(), StorageError> {
         self.ensure_available()?;
+        if let Some(first) = self.first_index {
+            if from_index < first {
+                return Err(StorageError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "cannot truncate suffix at index {from_index} before retained start {first}"
+                    ),
+                )));
+            }
+        }
         let result = self.truncate_suffix_inner(from_index);
         if result.is_err() {
             self.isolate();
@@ -27,22 +37,27 @@ impl SegmentLog {
                 ))
             })?;
         for path in paths.iter().skip(target + 1).rev() {
+            // Remove derived sidecar before the source segment so a crash
+            // never leaves an orphaned `.rqidx` behind a deleted `.rqlog`.
+            recovery_index::remove(path)?;
             if path.exists() {
                 fs::remove_file(path)?;
             }
-            recovery_index::remove(path)?;
             self.checksums.remove(path);
             self.sealed_indexes.remove(path);
             directory.sync_all()?;
         }
+        // Remove the target's sidecar durably BEFORE truncating the segment so
+        // a crash cannot leave a stale pre-truncation `.rqidx` on disk.
+        recovery_index::remove(location.segment.as_ref())?;
+        directory.sync_all()?;
+        self.sealed_indexes.remove(location.segment.as_ref());
         let target_file = OpenOptions::new()
             .write(true)
             .open(location.segment.as_ref())?;
         target_file.set_len(location.offset)?;
         target_file.sync_all()?;
-        recovery_index::remove(location.segment.as_ref())?;
         directory.sync_all()?;
-        self.sealed_indexes.remove(location.segment.as_ref());
         self.resident_records
             .retain(|record| record.index < from_index);
         let (locations, _, bytes, crc32c) = scan_segment(location.segment.as_ref(), true)?;
@@ -112,8 +127,10 @@ impl SegmentLog {
             .and_then(|path| self.record_index_range(path))
             .map_or(through_index, |(_, last)| last);
         for path in &removable {
-            fs::remove_file(path)?;
+            // Remove derived sidecar before the source segment so a crash
+            // between unlinks never leaves an orphaned `.rqidx`.
             recovery_index::remove(path)?;
+            fs::remove_file(path)?;
             crash_failpoint("gc_after_segment_delete_before_dir_fsync");
             directory.sync_all()?;
             self.checksums.remove(path);

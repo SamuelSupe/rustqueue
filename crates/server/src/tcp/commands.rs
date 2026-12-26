@@ -8,6 +8,7 @@ pub(super) async fn process_command(
     broker: &Broker,
     metrics: &Metrics,
     authenticator: Option<&Authenticator>,
+    authed: &AtomicBool,
     ephemeral_consumers: &EphemeralConsumers,
     subscriptions: &SubscriptionRegistry,
     channel_ops: &ChannelOpSender,
@@ -57,6 +58,7 @@ pub(super) async fn process_command(
                     state.auth_secret = Some(secret);
                     state._auth_reservation = publish_reservation;
                     state.client_identity.authed = true;
+                    authed.store(true, Ordering::Release);
                     write_frame(writer, FrameType::Response, &serde_json::to_vec(&response)?)
                         .await?;
                 }
@@ -203,10 +205,12 @@ pub(super) async fn process_command(
             if state.subscription.is_none() || count > config.limits.max_rdy_count {
                 write_error(writer, "E_INVALID", "RDY count is invalid").await?;
                 return Ok(false);
-            } else {
-                state.rdy = count;
-                state.update_subscription_flow();
             }
+            if !ensure_subscription_auth(authenticator, peer, metrics, state, writer, None).await? {
+                return Ok(false);
+            }
+            state.rdy = count;
+            state.update_subscription_flow();
         }
         Command::Finish(id) => {
             let Some(subscription) = &state.subscription else {
@@ -343,7 +347,12 @@ pub(super) async fn process_command(
             state.update_subscription_flow();
             write_frame(writer, FrameType::Response, CLOSE_WAIT).await?;
         }
-        Command::Noop => {}
+        Command::Noop => {
+            if !state.observe_noop() {
+                write_error(writer, "E_INVALID", "NOP rate limit exceeded").await?;
+                return Ok(false);
+            }
+        }
     }
     Ok(true)
 }

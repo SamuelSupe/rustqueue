@@ -60,6 +60,7 @@ pub(super) async fn reconcile(
     revision: &str,
     effective_image: &str,
     disruptions_allowed: bool,
+    preflight_pending: Option<String>,
 ) -> anyhow::Result<(String, String, Option<PendingOperation>)> {
     if insufficient_eligible_nodes(eligible, desired, cluster.spec.min_brokers) {
         let resumed = drain::resume_all(context, cluster, namespace, auth).await?;
@@ -78,22 +79,32 @@ pub(super) async fn reconcile(
         ));
     }
     if let Some(request) = &cluster.spec.maintenance {
-        if request.enabled && !disruptions_allowed {
+        if request.enabled && (!disruptions_allowed || preflight_pending.is_some()) {
             drain::resume_all(context, cluster, namespace, auth).await?;
-            return Ok(waiting_for_kodo_cutover());
+            return Ok(disruption_wait_status(
+                disruptions_allowed,
+                preflight_pending.as_deref(),
+            ));
         }
         if request.enabled {
             return reconcile_maintenance(context, cluster, namespace, auth, revision, request)
                 .await;
         }
-        // A completed maintenance request may remain in spec. Resume its
-        // target, then continue with scale and rollout reconciliation.
-        drain::resume_one(context, namespace, &request.broker, auth).await?;
+        // A completed maintenance request may remain in spec. Validate the
+        // target belongs to this cluster, and only resume it when it is not
+        // currently being drained by scale-down or rollout.
+        drain::ensure_cluster_broker_name(&cluster.name_any(), &request.broker)?;
+        if should_resume_disabled_maintenance(cluster, &request.broker, current, desired) {
+            drain::resume_one(context, cluster, namespace, &request.broker, auth).await?;
+        }
     }
     if current > desired {
-        if !disruptions_allowed {
+        if !disruptions_allowed || preflight_pending.is_some() {
             drain::resume_all(context, cluster, namespace, auth).await?;
-            return Ok(waiting_for_kodo_cutover());
+            return Ok(disruption_wait_status(
+                disruptions_allowed,
+                preflight_pending.as_deref(),
+            ));
         }
         return reconcile_scale_down(
             context, cluster, namespace, auth, current, desired, revision,
@@ -118,16 +129,22 @@ pub(super) async fn reconcile(
     if desired == 0 {
         return Ok(("Ready".into(), "no eligible Broker nodes".into(), None));
     }
-    if !disruptions_allowed {
+    if !disruptions_allowed || preflight_pending.is_some() {
         drain::resume_all(context, cluster, namespace, auth).await?;
-        if drain::brokers_current_and_ready(context, cluster, namespace, revision, current).await? {
+        if preflight_pending.is_none()
+            && drain::brokers_current_and_ready(context, cluster, namespace, revision, current)
+                .await?
+        {
             return Ok((
                 "Ready".into(),
                 "all Brokers already match the target revision".into(),
                 None,
             ));
         }
-        return Ok(waiting_for_kodo_cutover());
+        return Ok(disruption_wait_status(
+            disruptions_allowed,
+            preflight_pending.as_deref(),
+        ));
     }
     reconcile_rollout(
         context,
@@ -146,6 +163,23 @@ fn insufficient_eligible_nodes(eligible: usize, desired: i32, minimum: i32) -> b
         || usize::try_from(desired)
             .map(|desired| eligible < desired)
             .unwrap_or(true)
+}
+
+fn disruption_wait_status(
+    disruptions_allowed: bool,
+    preflight_pending: Option<&str>,
+) -> (String, String, Option<PendingOperation>) {
+    if !disruptions_allowed {
+        waiting_for_kodo_cutover()
+    } else {
+        (
+            "WaitingForBrokers".into(),
+            preflight_pending
+                .unwrap_or("waiting for every Broker to become reachable")
+                .into(),
+            None,
+        )
+    }
 }
 
 fn waiting_for_kodo_cutover() -> (String, String, Option<PendingOperation>) {
@@ -265,7 +299,7 @@ async fn reconcile_rollout(
     };
     if timed_out || previous.is_some_and(|operation| operation.phase == "Failed") {
         if let Some(target) = previous.and_then(|operation| operation.current_broker.as_deref()) {
-            drain::resume_one(context, namespace, target, auth).await?;
+            drain::resume_one(context, cluster, namespace, target, auth).await?;
         }
     }
     let progress = if let Some(failed) = previous.filter(|operation| operation.phase == "Failed") {
@@ -323,6 +357,29 @@ async fn reconcile_rollout(
     Ok((phase.into(), progress.message, Some(operation)))
 }
 
+fn should_resume_disabled_maintenance(
+    cluster: &RustQueue,
+    broker: &str,
+    current: i32,
+    desired: i32,
+) -> bool {
+    if current > desired && broker == format!("{}-{}", cluster.name_any(), current - 1) {
+        return false;
+    }
+    let active_drain_on_broker = cluster
+        .status
+        .as_ref()
+        .and_then(|status| status.current_operation.as_ref())
+        .is_some_and(|operation| {
+            matches!(
+                operation.kind.as_str(),
+                "Rollout" | "Rollback" | "ScaleDown"
+            ) && matches!(operation.phase.as_str(), "Draining" | "Replacing")
+                && operation.current_broker.as_deref() == Some(broker)
+        });
+    !active_drain_on_broker
+}
+
 fn rollout_phase_can_timeout(phase: &str) -> bool {
     !matches!(
         phase,
@@ -355,5 +412,56 @@ mod tests {
         for phase in ["Draining", "Replacing", "WaitingForReady"] {
             assert!(rollout_phase_can_timeout(phase), "{phase}");
         }
+    }
+
+    #[test]
+    fn disabled_maintenance_does_not_cancel_active_rollout_or_scale_down_drain() {
+        let mut cluster: RustQueue = serde_json::from_value(serde_json::json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {
+                "image": "rustqueue:test",
+                "maintenance": {"broker": "queue-2", "enabled": false}
+            },
+            "status": {
+                "desiredBrokers": 3,
+                "readyBrokers": 2,
+                "phase": "Rolling",
+                "message": "draining",
+                "activeStorageFeatureLevel": 1,
+                "currentOperation": {
+                    "id": "rollout-1",
+                    "kind": "Rollout",
+                    "phase": "Draining",
+                    "target": "rustqueue:v2",
+                    "revision": "rev2",
+                    "message": "waiting",
+                    "startedAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "currentBroker": "queue-2"
+                }
+            }
+        }))
+        .unwrap();
+
+        // Active rollout draining queue-2 must NOT be canceled by stale disabled maintenance.
+        assert!(!should_resume_disabled_maintenance(
+            &cluster, "queue-2", 3, 3
+        ));
+        // A different broker is still safe to resume.
+        assert!(should_resume_disabled_maintenance(
+            &cluster, "queue-1", 3, 3
+        ));
+
+        // Scale-down from 3 -> 2 targets queue-2; must NOT cancel its drain.
+        cluster.status.as_mut().unwrap().current_operation = None;
+        assert!(!should_resume_disabled_maintenance(
+            &cluster, "queue-2", 3, 2
+        ));
+        // Normal completed maintenance (no scale-down or active rollout drain) resumes cleanly.
+        assert!(should_resume_disabled_maintenance(
+            &cluster, "queue-2", 3, 3
+        ));
     }
 }

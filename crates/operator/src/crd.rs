@@ -32,7 +32,7 @@ pub struct RustQueueSpec {
     #[serde(default)]
     pub io_uring_enabled: bool,
     /// Node-local seccomp profile path; omitted keeps RuntimeDefault.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker_seccomp_profile_path: Option<String>,
     #[serde(default = "default_message_index_cache_bytes")]
     pub message_index_cache_bytes: usize,
@@ -314,7 +314,7 @@ impl Default for WorkloadResources {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RustQueueStatus {
     pub observed_generation: Option<i64>,
@@ -519,7 +519,7 @@ mod tests {
                 !raw.contains("x-kubernetes-preserve-unknown-fields: false"),
                 "{file} must not set x-kubernetes-preserve-unknown-fields: false"
             );
-            let checked_in: serde_json::Value = serde_yaml::from_str(&raw).unwrap();
+            let checked_in: serde_json::Value = serde_saphyr::from_str(&raw).unwrap();
             let versions = checked_in["spec"]["versions"].as_array().unwrap();
             assert_eq!(versions.len(), 2, "{file} must define v1 and v1alpha1");
             let v1 = versions.iter().find(|v| v["name"] == "v1").unwrap();
@@ -551,6 +551,21 @@ mod tests {
                 assert_eq!(
                     checked_paths, generated_paths,
                     "{file} {section} fields drifted from Rust CRD type"
+                );
+            }
+            if file == "rustqueue.io_rustqueues.yaml" {
+                assert_eq!(
+                    checked_schema["properties"]["spec"]["properties"]["brokerSeccompProfilePath"]
+                        ["nullable"],
+                    serde_json::json!(true),
+                    "brokerSeccompProfilePath must allow null in OpenAPI schema"
+                );
+                let default_spec: RustQueueSpec =
+                    serde_json::from_value(serde_json::json!({"image": "rustqueue:test"})).unwrap();
+                let serialized = serde_json::to_value(&default_spec).unwrap();
+                assert!(
+                    serialized.get("brokerSeccompProfilePath").is_none(),
+                    "None brokerSeccompProfilePath should be omitted when serializing"
                 );
             }
         }

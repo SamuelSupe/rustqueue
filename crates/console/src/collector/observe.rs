@@ -3,7 +3,8 @@ use futures::{stream, StreamExt};
 use std::time::Instant;
 
 const MAX_HEAD_BYTES: usize = 256 * 1024;
-const MAX_OBSERVATION_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OBSERVATION_BYTES: usize = 16 * 1024 * 1024;
+const OBSERVATION_CONCURRENCY: usize = 8;
 
 pub(super) type ObservationCache = BTreeMap<String, CachedObservation>;
 
@@ -57,7 +58,7 @@ impl Collector {
                     .await
                 }
             })
-            .buffer_unordered(32)
+            .buffer_unordered(OBSERVATION_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
         observed.sort_by(|left, right| left.broker.name.cmp(&right.broker.name));

@@ -1,5 +1,6 @@
 {{- if and .Values.queue.create .Values.console.enabled }}
 {{- $name := printf "%s-console" .Values.queue.name -}}
+{{- $consoleAuth := default dict .Values.console.auth -}}
 {{- $labels := dict "app.kubernetes.io/name" "rustqueue" "app.kubernetes.io/instance" .Values.queue.name "app.kubernetes.io/component" "console" "app.kubernetes.io/managed-by" "Helm" -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -124,10 +125,27 @@ spec:
               value: {{ .Values.console.management.tombstoneSeconds | quote }}
             - name: RUSTQUEUE_CONSOLE_SECURE_COOKIE
               value: {{ .Values.console.secureCookie | default false | quote }}
+            {{- if $consoleAuth.secretName }}
+            - name: RUSTQUEUE_CONSOLE_AUTH_TOKEN_FILE
+              value: /run/secrets/rustqueue-console-auth/auth-token
+            {{- else if $consoleAuth.trustExternalProxy }}
+            - name: RUSTQUEUE_CONSOLE_ALLOW_UNAUTHENTICATED_PROXY
+              value: "true"
+            {{- else if .Values.console.management.enabled }}
+            - name: RUSTQUEUE_CONSOLE_AUTH_TOKEN_FILE
+              value: /run/secrets/rustqueue/console-token
+            {{- end }}
+            - name: RUSTQUEUE_CONSOLE_REQUIRE_AUTH_FOR_READS
+              value: {{ $consoleAuth.requireForReads | default false | quote }}
           volumeMounts:
             - name: auth
               mountPath: /run/secrets/rustqueue
               readOnly: true
+            {{- if $consoleAuth.secretName }}
+            - name: console-auth
+              mountPath: /run/secrets/rustqueue-console-auth
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 2
@@ -149,4 +167,12 @@ spec:
             items:
               - key: console-token
                 path: console-token
+        {{- if $consoleAuth.secretName }}
+        - name: console-auth
+          secret:
+            secretName: {{ $consoleAuth.secretName }}
+            items:
+              - key: {{ default "console-auth-token" $consoleAuth.secretKey }}
+                path: auth-token
+        {{- end }}
 {{- end }}

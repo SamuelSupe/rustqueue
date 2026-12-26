@@ -69,6 +69,14 @@ impl ChannelGroups {
         result.await.map_err(|_| BrokerError::StorageUnavailable)?
     }
 
+    pub(super) fn retire_topic(&self, topic: &str) -> bool {
+        self.0.retire_topic(topic)
+    }
+
+    fn retire_worker(&self, topic: &str, worker_id: u64) -> bool {
+        self.0.retire_worker(topic, worker_id)
+    }
+
     pub(super) fn stats(&self) -> ChannelGroupCommitStats {
         let s = self.0.snapshot();
         ChannelGroupCommitStats {
@@ -83,7 +91,7 @@ impl ChannelGroups {
 }
 
 impl Broker {
-    fn commit_channel_group(&self, topic: &str, requests: Vec<ChannelRequest>) {
+    fn commit_channel_group(&self, topic: &str, worker_id: u64, requests: Vec<ChannelRequest>) {
         if let Err(error) = self.ensure_storage_healthy() {
             fail_requests(requests, &error);
             return;
@@ -91,6 +99,12 @@ impl Broker {
         let handle = match self.topic(topic) {
             Ok(handle) => handle,
             Err(error) => {
+                if matches!(
+                    error,
+                    BrokerError::InvalidTopic | BrokerError::TopicNotFound
+                ) {
+                    self.inner.channel_groups.retire_worker(topic, worker_id);
+                }
                 fail_requests(requests, &error);
                 return;
             }
@@ -99,6 +113,12 @@ impl Broker {
         let mut topic_state = handle.state.lock();
         if let Err(error) = self.ensure_storage_healthy() {
             fail_requests(requests, &error);
+            return;
+        }
+        if topic_state.is_deleted() {
+            drop(topic_state);
+            self.inner.channel_groups.retire_worker(topic, worker_id);
+            fail_requests(requests, &BrokerError::TopicNotFound);
             return;
         }
         let mut pending = Vec::with_capacity(requests.len());
@@ -261,7 +281,7 @@ async fn run_worker(
         let worker_broker = Broker { inner };
         let worker_topic = topic.clone();
         if tokio::task::spawn_blocking(move || {
-            worker_broker.commit_channel_group(&worker_topic, requests)
+            worker_broker.commit_channel_group(&worker_topic, worker_id, requests)
         })
         .await
         .is_err()
@@ -279,7 +299,10 @@ async fn collect_group(
     receiver: &mut mpsc::Receiver<ChannelRequest>,
     coalesce_delay: Duration,
 ) -> Vec<ChannelRequest> {
-    let deadline = tokio::time::Instant::now() + coalesce_delay;
+    let deadline = tokio::time::Instant::from_std(crate::channel::saturating_instant_add(
+        Instant::now(),
+        coalesce_delay,
+    ));
     let mut requests = vec![first];
     loop {
         if requests.len() >= MAX_GROUP_REQUESTS {

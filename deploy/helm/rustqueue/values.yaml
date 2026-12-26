@@ -5,7 +5,7 @@ operator:
   replicas: 2
   image:
     repository: ghcr.io/samuelsupe/rustqueue-operator
-    tag: "0.12.0"
+    tag: "0.12.1"
     pullPolicy: IfNotPresent
   log: rustqueue_operator=info
   resources:
@@ -20,7 +20,7 @@ operator:
 queue:
   create: true
   name: rustqueue
-  image: ghcr.io/samuelsupe/rustqueue:0.12.0
+  image: ghcr.io/samuelsupe/rustqueue:0.12.1
   imagePullPolicy: IfNotPresent
   minBrokers: 1
   maxBrokers: 500
@@ -139,6 +139,17 @@ console:
   historyMinutes: 15
   # Enable when serving Console behind an HTTPS Ingress, Gateway, or VPN proxy.
   secureCookie: false
+  auth:
+    # Optional Secret name providing the caller authentication token required
+    # to unlock Console management (and optionally protect read endpoints).
+    # When console.management.enabled=true and secretName is empty, Console
+    # defaults to requiring the cluster's `console-token` unless
+    # trustExternalProxy is explicitly set to true.
+    secretName: ""
+    secretKey: console-auth-token
+    requireForReads: false
+    # Set true ONLY when Console is strictly behind an authenticating proxy.
+    trustExternalProxy: false
   management:
     enabled: false
     unlockSeconds: 1800

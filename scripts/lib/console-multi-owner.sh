@@ -145,9 +145,13 @@ run_console_multi_owner_crash_acceptance() {
     -l app.kubernetes.io/instance="$QUEUE",app.kubernetes.io/component=console --timeout=180s
   wait_managed_topic "$topic" ACTIVE true 180
 
+  local registry_token
+  registry_token=$(kubectl -n "$NAMESPACE" get secret "$QUEUE-auth" \
+    -o go-template='{{index .data "registry-token" | base64decode}}')
   for ordinal in 0 1 2; do
     kubectl -n "$NAMESPACE" exec "$QUEUE-$ordinal" -c broker -- \
-      curl -fsS "http://127.0.0.1:4151/stats?format=json&topic=$topic" | \
+      curl -fsS -H "Authorization: Bearer $registry_token" \
+      "http://127.0.0.1:4151/stats?format=json&topic=$topic" | \
       jq -e --arg topic "$topic" 'any(.topics[]; .name == $topic and .paused == true)' >/dev/null
   done
   echo "Console multi-owner forced-crash recovery acceptance passed"

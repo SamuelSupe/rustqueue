@@ -2,6 +2,7 @@ import { InlineNotification, Theme } from '@carbon/react';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import type { Snapshot } from './api/types';
 import { useSnapshot } from './api/useSnapshot';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoadingState } from './components/LoadingState';
 import { AppShell, type Page } from './layout/AppShell';
 import { useI18n } from './i18n';
@@ -43,7 +44,7 @@ export default function App() {
     <Theme theme={dark ? 'g100' : 'g10'} className="theme-root">
       <AppShell page={page} onPage={navigate} dark={dark} onTheme={toggleTheme} onRefresh={() => void refresh()}>
         {error && <InlineNotification className="global-notification" kind="error" lowContrast hideCloseButton title={t('common.error')} subtitle={error.includes('403') || error.includes('401') ? t('common.permission') : error} />}
-        {loading && !snapshot ? <LoadingState /> : snapshot ? <Suspense fallback={<LoadingState />}>{renderPage(page, snapshot, dark, refresh)}</Suspense> : <LoadingState />}
+        {loading && !snapshot ? <LoadingState /> : snapshot ? <ErrorBoundary key={page}><Suspense fallback={<LoadingState />}>{renderPage(page, snapshot, dark, refresh)}</Suspense></ErrorBoundary> : <LoadingState />}
       </AppShell>
     </Theme>
   );

@@ -348,4 +348,334 @@ fn isolates_log_after_a_mutating_io_failure() {
         log.append(record(0, b"must-not-write"), true),
         Err(StorageError::Isolated)
     ));
+    assert!(matches!(log.read(1), Err(StorageError::Isolated)));
+    assert!(matches!(log.location(1), Err(StorageError::Isolated)));
+    assert!(matches!(log.read_all(), Err(StorageError::Isolated)));
+    assert!(matches!(
+        log.locations_for_segment(&log.current_path),
+        Err(StorageError::Isolated)
+    ));
+    assert!(matches!(
+        log.visit_segment_records(&log.current_path, |_, _, _, _| Ok(())),
+        Err(StorageError::Isolated)
+    ));
+    assert!(matches!(
+        log.load_recovery_metadata(&log.current_path),
+        Err(StorageError::Isolated)
+    ));
+}
+
+#[test]
+fn corrupt_sidecar_locations_fallback_to_segment_scan_and_rebuild() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open(directory.path(), 200).unwrap();
+    log.append(record(0, &[1; 20]), true).unwrap();
+    log.append(record(0, &[2; 20]), true).unwrap();
+    log.seal().unwrap();
+    log.append(record(0, &[3; 20]), true).unwrap();
+    let sealed = log.segment_paths().unwrap()[0].clone();
+    log.persist_recovery_index(&sealed, b"good-meta".to_vec())
+        .unwrap();
+    drop(log);
+
+    // Corrupt both the locations table (offset 64..) and metadata in `.rqidx`
+    // while keeping the 64-byte header CRC valid and `.rqlog` completely intact.
+    let sidecar = sealed.with_extension("rqidx");
+    let mut bytes = std::fs::read(&sidecar).unwrap();
+    bytes[recovery_index::HEADER_LEN as usize] ^= 0xff;
+    let last_byte = bytes.len() - 1;
+    bytes[last_byte] ^= 0xff;
+    std::fs::write(&sidecar, &bytes).unwrap();
+
+    // Scrub still detects the corrupted sidecar body.
+    let scrub_log = SegmentLog::open(directory.path(), 200).unwrap();
+    assert!(matches!(
+        scrub_log.scrub(),
+        Err(StorageError::Corrupt { path, .. }) if path == sidecar
+    ));
+    drop(scrub_log);
+
+    // Recovery fallback (`visit_segment_records` + `persist_recovery_index`)
+    // and direct reads recover cleanly from `.rqlog` and heal the sidecar.
+    let mut log = SegmentLog::open(directory.path(), 200).unwrap();
+    assert_eq!(log.read(1).unwrap().unwrap().payload, vec![1; 20]);
+    assert_eq!(log.read(2).unwrap().unwrap().payload, vec![2; 20]);
+    let visited = log
+        .visit_segment_records(&sealed, |loc, _hdr, _len, reader| {
+            let mut body = Vec::new();
+            std::io::Read::read_to_end(reader, &mut body)?;
+            Ok((loc.index, body))
+        })
+        .unwrap();
+    assert_eq!(visited, vec![(1, vec![1; 20]), (2, vec![2; 20])]);
+
+    log.persist_recovery_index(&sealed, b"rebuilt-meta".to_vec())
+        .unwrap();
+    assert_eq!(
+        log.load_recovery_metadata(&sealed).unwrap(),
+        Some(b"rebuilt-meta".to_vec())
+    );
+    assert_eq!(log.scrub().unwrap(), 3);
+}
+
+#[test]
+fn stray_active_sidecar_is_swept_on_open_preventing_stale_poisoning() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open(directory.path(), 100).unwrap();
+    log.append(record(0, &[1; 20]), true).unwrap();
+    log.append(record(0, &[2; 20]), true).unwrap();
+    let seg1 = log.segment_paths().unwrap()[0].clone();
+    log.persist_recovery_index(&seg1, b"stale-pre-truncate".to_vec())
+        .unwrap();
+    let stale_sidecar_bytes = std::fs::read(seg1.with_extension("rqidx")).unwrap();
+
+    // Truncate back to empty segment-1 and simulate a crash before sidecar removal
+    // by putting the stale `.rqidx` back next to the active segment.
+    log.truncate_suffix(1).unwrap();
+    drop(log);
+    std::fs::write(seg1.with_extension("rqidx"), &stale_sidecar_bytes).unwrap();
+
+    // Opening must sweep the stray `.rqidx` on the active segment.
+    let mut log = SegmentLog::open(directory.path(), 100).unwrap();
+    assert!(!seg1.with_extension("rqidx").exists());
+    // Grow segment-1 back to the exact old byte length with different payload and rotate.
+    log.append(record(0, &[9; 20]), true).unwrap();
+    log.append(record(0, &[8; 20]), true).unwrap();
+    drop(log);
+
+    // Reopening must read the new payload, never the stale pre-truncation sidecar.
+    let log = SegmentLog::open(directory.path(), 100).unwrap();
+    assert_eq!(log.read(1).unwrap().unwrap().payload, vec![9; 20]);
+    assert_eq!(log.read(2).unwrap().unwrap().payload, vec![8; 20]);
+    assert!(log.load_recovery_metadata(&seg1).unwrap().is_none());
+}
+
+#[test]
+fn recovery_index_bounds_support_large_segment_metadata_and_reject_absurd_counts() {
+    // 256 MiB segment holding ~12.8M small MPUB messages needs ~750 MiB metadata.
+    let large_meta_len: usize = 750 * 1024 * 1024;
+    let (_, meta_u32, body_len) =
+        recovery_index::validate_store_bounds(200, large_meta_len).unwrap();
+    assert_eq!(meta_u32 as usize, large_meta_len);
+    assert_eq!(body_len, 200 * 24 + large_meta_len as u64);
+
+    // Header parser must accept that valid >512 MiB sidecar summary.
+    let mut header = [0u8; recovery_index::HEADER_LEN as usize];
+    header[0..4].copy_from_slice(b"RQI7");
+    header[4] = 2;
+    header[8..16].copy_from_slice(&(256u64 * 1024 * 1024).to_be_bytes());
+    header[20..24].copy_from_slice(&200u32.to_be_bytes());
+    header[24..28].copy_from_slice(&meta_u32.to_be_bytes());
+    header[32..40].copy_from_slice(&1u64.to_be_bytes());
+    header[40..48].copy_from_slice(&200u64.to_be_bytes());
+    header[48..56].copy_from_slice(&body_len.to_be_bytes());
+    let crc = crc32c::crc32c(&header[..56]);
+    header[56..60].copy_from_slice(&crc.to_be_bytes());
+    let summary =
+        recovery_index::parse_summary_header(&header, recovery_index::HEADER_LEN + body_len)
+            .unwrap();
+    assert_eq!(summary.metadata_len, large_meta_len as u64);
+
+    // Header claiming more locations than can fit in `segment_len` must be rejected.
+    let mut bogus = [0u8; recovery_index::HEADER_LEN as usize];
+    bogus[0..4].copy_from_slice(b"RQI7");
+    bogus[4] = 2;
+    bogus[8..16].copy_from_slice(&100u64.to_be_bytes()); // fits at most 2 records of 48 bytes
+    bogus[20..24].copy_from_slice(&10u32.to_be_bytes());
+    bogus[32..40].copy_from_slice(&1u64.to_be_bytes());
+    bogus[40..48].copy_from_slice(&10u64.to_be_bytes());
+    bogus[48..56].copy_from_slice(&(10u64 * 24).to_be_bytes());
+    let bogus_crc = crc32c::crc32c(&bogus[..56]);
+    bogus[56..60].copy_from_slice(&bogus_crc.to_be_bytes());
+    assert!(
+        recovery_index::parse_summary_header(&bogus, recovery_index::HEADER_LEN + 10 * 24).is_err()
+    );
+}
+
+#[test]
+fn truncate_suffix_rejects_index_before_purged_prefix_without_isolating() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open(directory.path(), 100).unwrap();
+    for value in 1..=4 {
+        log.append(record(0, &[value; 20]), true).unwrap();
+    }
+    assert_eq!(log.purge_prefix(2).unwrap(), 2);
+    assert_eq!(log.first_index(), Some(3));
+
+    let error = log.truncate_suffix(1).unwrap_err();
+    assert!(
+        matches!(error, StorageError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidInput)
+    );
+    // Log must remain available and intact.
+    assert_eq!(log.first_index(), Some(3));
+    assert_eq!(log.last_index(), Some(4));
+    assert_eq!(log.read(3).unwrap().unwrap().payload, vec![3; 20]);
+    log.append(record(0, &[5; 20]), true).unwrap();
+    assert_eq!(log.last_index(), Some(5));
+}
+
+#[test]
+fn sweeps_orphaned_sidecar_and_temp_files_on_open() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open(directory.path(), 100).unwrap();
+    log.append(record(0, &[1; 20]), true).unwrap();
+    log.append(record(0, &[2; 20]), true).unwrap();
+    let seg1 = log.segment_paths().unwrap()[0].clone();
+    log.persist_recovery_index(&seg1, b"meta".to_vec()).unwrap();
+    drop(log);
+
+    let orphan_idx = directory.path().join("segment-00000000000000009999.rqidx");
+    let orphan_tmp = directory
+        .path()
+        .join("segment-00000000000000000001.rqidx.tmp");
+    std::fs::write(&orphan_idx, b"orphan").unwrap();
+    std::fs::write(&orphan_tmp, b"partial-temp").unwrap();
+
+    let log = SegmentLog::open(directory.path(), 100).unwrap();
+    assert!(!orphan_idx.exists());
+    assert!(!orphan_tmp.exists());
+    assert!(seg1.with_extension("rqidx").exists());
+    assert_eq!(log.read(1).unwrap().unwrap().payload, vec![1; 20]);
+}
+
+#[test]
+fn rejects_u64_max_record_index_and_reopens_u64_max_minus_one() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open_with_start_index(directory.path(), 1024, u64::MAX - 1).unwrap();
+    assert_eq!(
+        log.append(record(0, b"near-max"), true).unwrap(),
+        u64::MAX - 1
+    );
+    let err = log.append(record(0, b"overflow"), true).unwrap_err();
+    assert!(
+        matches!(err, StorageError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidInput)
+    );
+    drop(log);
+
+    let reopened = SegmentLog::open(directory.path(), 1024).unwrap();
+    assert_eq!(reopened.last_index(), Some(u64::MAX - 1));
+    assert_eq!(
+        reopened.read(u64::MAX - 1).unwrap().unwrap().payload,
+        b"near-max"
+    );
+}
+
+#[test]
+fn empty_sealed_index_does_not_shadow_record_at_index_zero() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open_with_start_index(directory.path(), 100, 0).unwrap();
+    log.append(record(0, &[7; 20]), true).unwrap();
+    log.seal().unwrap();
+    let seg0 = log.segment_paths().unwrap()[0].clone();
+    log.persist_recovery_index(&seg0, Vec::new()).unwrap();
+
+    // Inject an empty sealed index sorting earlier in BTreeMap to ensure
+    // `location(0)` skips entries with `location_count == 0`.
+    let earlier = directory.path().join("segment-00000000000000000000.empty");
+    log.sealed_indexes.insert(
+        earlier,
+        recovery_index::RecoveryIndexSummary {
+            segment_len: 0,
+            segment_crc32c: 0,
+            body_crc32c: 0,
+            location_count: 0,
+            first_index: 0,
+            last_index: 0,
+            metadata_offset: recovery_index::HEADER_LEN,
+            metadata_len: 0,
+        },
+    );
+    let located = log.location(0).unwrap().expect("index 0 must be found");
+    assert_eq!(located.index, 0);
+    assert_eq!(log.read(0).unwrap().unwrap().payload, vec![7; 20]);
+}
+
+#[test]
+fn visit_record_retries_interrupted_reads_while_draining_payload() {
+    struct InterruptingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        interrupted_once: bool,
+    }
+
+    impl io::Read for InterruptingReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= HEADER_LEN && !self.interrupted_once {
+                self.interrupted_once = true;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "EINTR"));
+            }
+            let remaining = &self.data[self.pos..];
+            let n = remaining.len().min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let rec = record(1, b"payload-bytes");
+    let encoded = rec.encode().unwrap();
+    let loc = RecordLocation {
+        index: 1,
+        segment: Arc::new(PathBuf::from("segment-00000000000000000001.rqlog")),
+        offset: 0,
+        encoded_len: encoded.len() as u64,
+    };
+    let mut reader = InterruptingReader {
+        data: &encoded,
+        pos: 0,
+        interrupted_once: false,
+    };
+    // Visitor reads 0 bytes, forcing the drain loop to consume the full payload across EINTR.
+    files::visit_record_from_reader_for_test(&mut reader, &loc, |hdr, len, _r| {
+        Ok((hdr.index, len))
+    })
+    .unwrap();
+    assert!(reader.interrupted_once);
+}
+
+#[test]
+fn failed_recovery_index_store_cleans_up_temp_file() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open(directory.path(), 100).unwrap();
+    log.append(record(0, &[1; 20]), true).unwrap();
+    log.append(record(0, &[2; 20]), true).unwrap();
+    let seg1 = log.segment_paths().unwrap()[0].clone();
+    // Create a directory at the `.rqidx` path so atomic rename fails.
+    std::fs::create_dir(seg1.with_extension("rqidx")).unwrap();
+    assert!(log.persist_recovery_index(&seg1, b"meta".to_vec()).is_err());
+    assert!(!seg1.with_extension("rqidx.tmp").exists());
+}
+
+#[test]
+fn persist_recovery_index_bounds_failure_preserves_corrupt_sidecar_fallback() {
+    let directory = tempdir().unwrap();
+    let mut log = SegmentLog::open(directory.path(), 200).unwrap();
+    log.append(record(0, &[1; 20]), true).unwrap();
+    log.append(record(0, &[2; 20]), true).unwrap();
+    log.seal().unwrap();
+    log.append(record(0, &[3; 20]), true).unwrap();
+    let sealed = log.segment_paths().unwrap()[0].clone();
+    log.persist_recovery_index(&sealed, b"meta".to_vec())
+        .unwrap();
+    drop(log);
+
+    // Corrupt sidecar body while keeping header CRC valid.
+    let sidecar = sealed.with_extension("rqidx");
+    let mut bytes = std::fs::read(&sidecar).unwrap();
+    bytes[recovery_index::HEADER_LEN as usize] ^= 0xff;
+    std::fs::write(&sidecar, &bytes).unwrap();
+
+    let mut log = SegmentLog::open(directory.path(), 200).unwrap();
+    let err = log
+        .persist_recovery_index_with_limit(&sealed, vec![0u8; 32], recovery_index::HEADER_LEN)
+        .unwrap_err();
+    assert!(
+        matches!(err, StorageError::Io(io_err) if io_err.kind() == io::ErrorKind::InvalidInput)
+    );
+    // Log must remain non-isolated and every record in `sealed` must remain readable.
+    assert!(log.sealed_indexes.contains_key(&sealed));
+    assert_eq!(log.locations_for_segment(&sealed).unwrap().len(), 2);
+    assert_eq!(log.location(1).unwrap().unwrap().index, 1);
+    assert_eq!(log.read(1).unwrap().unwrap().payload, vec![1; 20]);
+    assert_eq!(log.read(2).unwrap().unwrap().payload, vec![2; 20]);
 }

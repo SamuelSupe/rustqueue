@@ -161,6 +161,9 @@ impl Topic {
         require_in_flight: bool,
         token: Option<u64>,
     ) -> Result<ChannelCommand, BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let position = if require_in_flight {
             let state = &self
                 .channels
@@ -207,6 +210,9 @@ impl Topic {
         available_at_ms: i64,
         token: Option<u64>,
     ) -> Result<ChannelCommand, BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let runtime = self
             .channels
             .get(channel)
@@ -247,6 +253,9 @@ impl Topic {
         token: Option<u64>,
         timeout: Duration,
     ) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let expired = self
             .channels
             .get(channel)
@@ -280,6 +289,9 @@ impl Topic {
         deliveries: &[(u64, u64)],
         timeout: Duration,
     ) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let expires_at = self
             .channels
             .get(channel)
@@ -306,7 +318,7 @@ impl Topic {
                     .ok_or(BrokerError::MessageNotInFlight)
             })
             .collect::<Result<_, _>>()?;
-        let deadline = Instant::now() + timeout;
+        let deadline = crate::channel::saturating_instant_add(Instant::now(), timeout);
         for position in positions {
             let touched = channel.state.touch_until(position, deadline);
             debug_assert!(touched);
@@ -348,6 +360,9 @@ impl Topic {
         channel: &str,
         id: u64,
     ) -> Result<Option<bool>, BrokerError> {
+        if self.manifest.deleted {
+            return Ok(None);
+        }
         let Some(position) = self.position_by_id(id)? else {
             return Ok(None);
         };

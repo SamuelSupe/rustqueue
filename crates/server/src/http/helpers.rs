@@ -1,12 +1,17 @@
 use super::tokens::TokenSource;
 use super::*;
+use crate::auth::AuthError;
+use axum::body::HttpBody;
+use std::pin::Pin;
 use std::time::Duration;
+
+const INITIAL_HTTP_BODY_CHUNK_BYTES: usize = 64 * 1024;
 
 pub(super) fn producer(config: &Config) -> Producer {
     Producer {
-        remote_address: format!(
-            "{}:{}",
-            config.node.broadcast_address, config.network.advertised_tcp_port
+        remote_address: rustqueue_telemetry::format_host_port(
+            &config.node.broadcast_address,
+            config.network.advertised_tcp_port,
         ),
         hostname: config.node.broadcast_address.clone(),
         broadcast_address: config.node.broadcast_address.clone(),
@@ -76,18 +81,59 @@ pub(super) async fn read_publish_body(
             "body exceeds configured limit",
         ));
     }
-    let reservation = state
+    // Reserve only an initial chunk so stalled or small chunked requests cannot
+    // pre-reserve 64+ MiB of the global publish byte budget before bytes arrive.
+    let initial = declared
+        .map_or(1, |length| length.clamp(1, INITIAL_HTTP_BODY_CHUNK_BYTES))
+        .min(maximum.max(1));
+    let mut reservation = state
         .publish_admission
-        .try_reserve_publish(declared.unwrap_or(maximum), shape)
+        .try_reserve(initial)
         .ok_or_else(|| ApiError::throttled("publish byte budget is exhausted; retry later"))?;
-    let body = tokio::time::timeout(
+    let mut body_stream = request.into_body();
+    let mut buffer = Vec::with_capacity(initial.min(INITIAL_HTTP_BODY_CHUNK_BYTES));
+    let read = tokio::time::timeout(
         Duration::from_millis(state.config.limits.http_body_timeout_ms),
-        axum::body::to_bytes(request.into_body(), maximum),
+        async {
+            while let Some(frame) =
+                std::future::poll_fn(|cx| Pin::new(&mut body_stream).poll_frame(cx)).await
+            {
+                let frame = frame.map_err(|_| {
+                    ApiError::bad_request("E_BAD_BODY", "body exceeds configured limit")
+                })?;
+                let Ok(data) = frame.into_data() else {
+                    continue;
+                };
+                let next_len = buffer.len().checked_add(data.len()).ok_or_else(|| {
+                    ApiError::bad_request("E_BAD_BODY", "body exceeds configured limit")
+                })?;
+                if next_len > maximum {
+                    return Err(ApiError::bad_request(
+                        "E_BAD_BODY",
+                        "body exceeds configured limit",
+                    ));
+                }
+                if !reservation.try_grow(&state.publish_admission, None, next_len) {
+                    return Err(ApiError::throttled(
+                        "publish byte budget is exhausted; retry later",
+                    ));
+                }
+                buffer.extend_from_slice(&data);
+            }
+            Ok(())
+        },
     )
     .await
-    .map_err(|_| ApiError::timeout("E_BODY_TIMEOUT", "request body read timed out"))?
-    .map_err(|_| ApiError::bad_request("E_BAD_BODY", "body exceeds configured limit"))?;
-    Ok((body, reservation))
+    .map_err(|_| ApiError::timeout("E_BODY_TIMEOUT", "request body read timed out"))?;
+    read?;
+    let target_bytes = crate::admission::working_set_bytes(buffer.len(), shape);
+    if !reservation.try_grow(&state.publish_admission, None, target_bytes) {
+        return Err(ApiError::throttled(
+            "publish byte budget is exhausted; retry later",
+        ));
+    }
+    reservation.shrink(target_bytes);
+    Ok((Bytes::from(buffer), reservation))
 }
 
 pub(super) fn parse_binary_mpub(body: Bytes, max: usize) -> Result<Vec<Bytes>, ApiError> {
@@ -124,6 +170,119 @@ pub(super) fn parse_text_mpub(body: Bytes, max: usize) -> Result<Vec<Bytes>, Api
     Ok(messages)
 }
 
+fn extract_token(headers: &HeaderMap) -> Option<&str> {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let alternate = headers
+        .get("x-rustqueue-token")
+        .and_then(|v| v.to_str().ok());
+    authorization.or(alternate)
+}
+
+pub(super) fn ensure_tls_if_required(
+    config: &Config,
+    conn: &HttpConnectionInfo,
+) -> Result<(), ApiError> {
+    if config.security.tls.as_ref().is_some_and(|tls| tls.required) && !conn.tls {
+        return Err(ApiError {
+            status: StatusCode::FORBIDDEN,
+            code: "E_TLS_REQUIRED",
+            detail: "TLS is required for this endpoint".into(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) async fn authorize_publish(
+    state: &AppState,
+    headers: &HeaderMap,
+    conn: &HttpConnectionInfo,
+    topic: &str,
+) -> Result<(), ApiError> {
+    ensure_tls_if_required(&state.config, conn)?;
+    let token_expected = state.tokens.publish.expected().map_err(|unavailable| {
+        ApiError::unavailable(
+            "E_AUTH_UNAVAILABLE",
+            format!("{unavailable} authorization token is unavailable"),
+        )
+    })?;
+    if let Some(expected) = token_expected {
+        if extract_token(headers)
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
+        {
+            return Ok(());
+        }
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "E_UNAUTHORIZED",
+            detail: "publish authorization required".into(),
+        });
+    }
+    if let Some(authenticator) = state.authenticator.as_deref() {
+        let Some(secret) = extract_token(headers).filter(|value| !value.is_empty()) else {
+            state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(ApiError {
+                status: StatusCode::UNAUTHORIZED,
+                code: "E_UNAUTHORIZED",
+                detail: "publish authorization required".into(),
+            });
+        };
+        let session = authenticator
+            .authenticate(
+                &conn.peer.ip().to_string(),
+                conn.tls,
+                &conn.common_name,
+                secret.as_bytes(),
+            )
+            .await
+            .map_err(|error| {
+                state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+                match error {
+                    AuthError::Unauthorized => ApiError {
+                        status: StatusCode::FORBIDDEN,
+                        code: "E_UNAUTHORIZED",
+                        detail: "AUTH does not permit publishing to this Topic".into(),
+                    },
+                    AuthError::Overloaded => {
+                        ApiError::unavailable("E_AUTH_OVERLOADED", "AUTH capacity is exhausted")
+                    }
+                    _ => ApiError::unavailable("E_AUTH_FAILED", "AUTH service failed"),
+                }
+            })?;
+        if !session.can_publish(topic) {
+            state.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            return Err(ApiError {
+                status: StatusCode::FORBIDDEN,
+                code: "E_UNAUTHORIZED",
+                detail: "AUTH does not permit publishing to this Topic".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn authorize_admin(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+    if state.authenticator.is_some() && matches!(state.tokens.admin.expected(), Ok(None)) {
+        return Err(ApiError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "E_UNAUTHORIZED",
+            detail: "admin authorization token is required when external authentication is enabled"
+                .into(),
+        });
+    }
+    authorize(headers, &state.tokens.admin, "admin")
+}
+
+pub(super) fn authorize_read(headers: &HeaderMap, tokens: &TokenSet) -> Result<(), ApiError> {
+    authorize_any(
+        headers,
+        &[&tokens.registry, &tokens.console, &tokens.admin],
+        "read",
+    )
+}
+
 pub(super) fn authorize(
     headers: &HeaderMap,
     expected: &TokenSource,
@@ -138,15 +297,7 @@ pub(super) fn authorize(
     let Some(expected) = expected else {
         return Ok(());
     };
-    let authorization = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    let alternate = headers
-        .get("x-rustqueue-token")
-        .and_then(|v| v.to_str().ok());
-    if authorization
-        .or(alternate)
+    if extract_token(headers)
         .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
     {
         return Ok(());
@@ -179,15 +330,7 @@ pub(super) fn authorize_any(
     if configured.is_empty() && unavailable.is_none() {
         return Ok(());
     }
-    let provided = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .or_else(|| {
-            headers
-                .get("x-rustqueue-token")
-                .and_then(|value| value.to_str().ok())
-        });
+    let provided = extract_token(headers);
     if provided.is_some_and(|provided| {
         configured
             .iter()

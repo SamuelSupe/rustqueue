@@ -13,6 +13,7 @@ use rustqueue_operator::RustQueue;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct PreviewRequest {
@@ -86,7 +87,7 @@ pub async fn preview(
     })))
 }
 
-pub fn current_snapshot(state: &AppState) -> Result<Snapshot, ManagementError> {
+pub fn current_snapshot(state: &AppState) -> Result<Arc<Snapshot>, ManagementError> {
     let snapshot = state
         .live
         .snapshot()
@@ -230,7 +231,7 @@ fn validate_topic_policy(request: &PreviewRequest) -> Result<(), ManagementError
     }
 }
 
-fn resolve_target(
+pub(super) fn resolve_target(
     snapshot: &Snapshot,
     request: &PreviewRequest,
 ) -> Result<ResolvedTarget, ManagementError> {
@@ -537,9 +538,9 @@ fn policy_can_expire_existing(snapshot: &Snapshot, request: &PreviewRequest) -> 
     }
 }
 
-struct ResolvedTarget {
-    owners: Vec<String>,
-    impact: Impact,
+pub(super) struct ResolvedTarget {
+    pub owners: Vec<String>,
+    pub impact: Impact,
 }
 
 struct Subject {

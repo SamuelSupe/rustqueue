@@ -407,6 +407,10 @@ impl AuthSession {
         Instant::now() >= self.inner.expires_at
     }
 
+    pub fn expires_at(&self) -> Instant {
+        self.inner.expires_at
+    }
+
     pub fn can_subscribe(&self, topic: &str, channel: &str) -> bool {
         if self.is_expired() {
             return false;

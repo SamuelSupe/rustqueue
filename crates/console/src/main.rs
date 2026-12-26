@@ -103,6 +103,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn security_headers(request: Request<Body>, next: Next) -> Response {
+    let is_api = request.uri().path().starts_with("/api/v1/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -120,6 +121,10 @@ async fn security_headers(request: Request<Body>, next: Next) -> Response {
             "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
         ),
     );
+    if is_api {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     response
 }
 
@@ -131,6 +136,7 @@ mod tests {
     async fn console_responses_include_baseline_security_headers() {
         let app = Router::new()
             .route("/healthz", get(api::health))
+            .route("/api/v1/management", get(api::health))
             .layer(middleware::from_fn(security_headers));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -163,6 +169,15 @@ mod tests {
             .to_str()
             .unwrap()
             .contains("frame-ancestors 'none'"));
+        assert!(response.headers().get(header::CACHE_CONTROL).is_none());
+
+        let api_response = reqwest::get(format!("http://{addr}/api/v1/management"))
+            .await
+            .unwrap();
+        assert_eq!(
+            api_response.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
 
         server.abort();
     }

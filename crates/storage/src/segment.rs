@@ -120,6 +120,8 @@ impl SegmentLog {
         let mut checksums = BTreeMap::new();
         let mut recovery = RecoveryReport::default();
         let last_path = paths.last().cloned().expect("at least one segment");
+        let live_segments: BTreeSet<PathBuf> = paths.iter().cloned().collect();
+        recovery_index::sweep_orphans(&directory, &live_segments, &last_path)?;
         let mut expected = None;
         let mut first_index = None;
         let mut storage_bytes = 0u64;
@@ -330,7 +332,7 @@ impl SegmentLog {
         {
             self.start_index = record.index;
         }
-        if self.last_index() == Some(u64::MAX) {
+        if self.last_index() == Some(u64::MAX) || record.index == u64::MAX {
             return Err(StorageError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "segment log index space exhausted",
@@ -431,13 +433,29 @@ impl SegmentLog {
     }
 
     pub fn read(&self, index: u64) -> Result<Option<Record>, StorageError> {
+        self.ensure_available()?;
         let Some(location) = self.location(index)? else {
             return Ok(None);
         };
-        self.read_location(&location).map(Some)
+        match read_record(&location) {
+            Ok(record) => Ok(Some(record)),
+            Err(error) if self.sealed_indexes.contains_key(location.segment.as_ref()) => {
+                // Verify whether the authoritative `.rqlog` segment itself is intact
+                // before isolating; a corrupt rebuildable `.rqidx` offset must not
+                // poison reads against a healthy segment.
+                let (scanned, _, _, _) =
+                    self.observe_read(scan_segment(location.segment.as_ref(), false))?;
+                let Ok(pos) = scanned.binary_search_by_key(&index, |entry| entry.index) else {
+                    return self.observe_read(Err(error));
+                };
+                self.observe_read(read_record(&scanned[pos])).map(Some)
+            }
+            Err(error) => self.observe_read(Err(error)),
+        }
     }
 
     pub fn read_location(&self, location: &RecordLocation) -> Result<Record, StorageError> {
+        self.ensure_available()?;
         let result = read_record(location);
         self.observe_read(result)
     }
@@ -447,6 +465,7 @@ impl SegmentLog {
         location: &RecordLocation,
         visitor: impl FnOnce(RecordHeader, usize, &mut dyn io::Read) -> io::Result<T>,
     ) -> Result<T, StorageError> {
+        self.ensure_available()?;
         self.observe_read(visit_record(location, visitor))
     }
 
@@ -455,11 +474,13 @@ impl SegmentLog {
         path: &Path,
         visitor: impl FnMut(&RecordLocation, RecordHeader, usize, &mut dyn io::Read) -> io::Result<T>,
     ) -> Result<Vec<T>, StorageError> {
+        self.ensure_available()?;
         let locations = self.locations_for_segment(path)?;
         self.observe_read(visit_segment_records(path, &locations, visitor))
     }
 
     pub fn read_all(&self) -> Result<Vec<Record>, StorageError> {
+        self.ensure_available()?;
         self.all_locations()?
             .iter()
             .map(|location| self.read_location(location))
@@ -467,6 +488,7 @@ impl SegmentLog {
     }
 
     pub fn read_all_with_locations(&self) -> Result<Vec<(RecordLocation, Record)>, StorageError> {
+        self.ensure_available()?;
         self.all_locations()?
             .into_iter()
             .map(|location| {
@@ -477,25 +499,46 @@ impl SegmentLog {
     }
 
     pub fn location(&self, index: u64) -> Result<Option<RecordLocation>, StorageError> {
+        self.ensure_available()?;
         if let Ok(pos) = self
             .resident_records
             .binary_search_by_key(&index, |location| location.index)
         {
             return Ok(Some(self.resident_records[pos].clone()));
         }
-        let Some((path, summary)) = self
-            .sealed_indexes
-            .iter()
-            .find(|(_, summary)| index >= summary.first_index && index <= summary.last_index)
-        else {
+        let Some((path, summary)) = self.sealed_indexes.iter().find(|(_, summary)| {
+            summary.location_count > 0
+                && index >= summary.first_index
+                && index <= summary.last_index
+        }) else {
             return Ok(None);
         };
-        recovery_index::load_location(path, summary, index)
+        match recovery_index::load_location(path, summary, index) {
+            Ok(location) => Ok(location),
+            Err(_) => {
+                // Rebuildable sidecar failed; fall back to scanning `.rqlog`
+                // and only isolate if the segment itself is corrupt.
+                let (scanned, _, _, _) = self.observe_read(scan_segment(path, false))?;
+                Ok(scanned
+                    .binary_search_by_key(&index, |entry| entry.index)
+                    .ok()
+                    .map(|pos| scanned[pos].clone()))
+            }
+        }
     }
 
     pub fn locations_for_segment(&self, path: &Path) -> Result<Vec<RecordLocation>, StorageError> {
+        self.ensure_available()?;
         if let Some(summary) = self.sealed_indexes.get(path) {
-            return recovery_index::load_locations(path, summary);
+            return match recovery_index::load_locations_verified(path, summary) {
+                Ok(locations) => Ok(locations),
+                Err(_) => {
+                    // Fall back to the authoritative `.rqlog` segment when the
+                    // rebuildable `.rqidx` body is corrupted or missing.
+                    self.observe_read(scan_segment(path, false))
+                        .map(|(locations, _, _, _)| locations)
+                }
+            };
         }
         Ok(self
             .resident_records
@@ -521,6 +564,7 @@ impl SegmentLog {
     }
 
     pub fn load_recovery_metadata(&self, path: &Path) -> Result<Option<Vec<u8>>, StorageError> {
+        self.ensure_available()?;
         self.sealed_indexes
             .get(path)
             .map(|summary| recovery_index::load_metadata(path, summary))
@@ -547,6 +591,15 @@ impl SegmentLog {
         path: &Path,
         metadata: Vec<u8>,
     ) -> Result<(), StorageError> {
+        self.persist_recovery_index_with_limit(path, metadata, recovery_index::MAX_INDEX_BYTES)
+    }
+
+    fn persist_recovery_index_with_limit(
+        &mut self,
+        path: &Path,
+        metadata: Vec<u8>,
+        max_index_bytes: u64,
+    ) -> Result<(), StorageError> {
         self.ensure_available()?;
         if path == self.current_path {
             return Err(StorageError::Io(io::Error::new(
@@ -554,13 +607,41 @@ impl SegmentLog {
                 "cannot index the active segment",
             )));
         }
-        let (segment_len, segment_crc32c) = self.checksums.get(path).copied().ok_or_else(|| {
-            StorageError::Io(io::Error::new(
-                io::ErrorKind::NotFound,
-                "segment checksum is unavailable",
-            ))
-        })?;
-        let locations = self.locations_for_segment(path)?;
+        let (mut segment_len, mut segment_crc32c) =
+            self.checksums.get(path).copied().ok_or_else(|| {
+                StorageError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "segment checksum is unavailable",
+                ))
+            })?;
+        let locations = if let Some(summary) = self.sealed_indexes.get(path) {
+            match recovery_index::load_locations_verified(path, summary) {
+                Ok(locations) => locations,
+                Err(_) => {
+                    // Rebuild locations + checksum directly from the
+                    // authoritative `.rqlog`, deferring any state mutation
+                    // until bounds validation and atomic store succeed.
+                    let (scanned, _, bytes, crc32c) =
+                        self.observe_read(scan_segment(path, false))?;
+                    segment_len = bytes;
+                    segment_crc32c = crc32c;
+                    scanned
+                }
+            }
+        } else {
+            self.resident_records
+                .iter()
+                .filter(|location| location.segment.as_ref() == path)
+                .cloned()
+                .collect()
+        };
+        // Reject oversized inputs before touching disk or mutating in-memory
+        // state so invalid arguments do not isolate or desync a healthy log.
+        recovery_index::validate_store_bounds_with_limit(
+            locations.len(),
+            metadata.len(),
+            max_index_bytes,
+        )?;
         let result = (|| {
             recovery_index::store(path, segment_len, segment_crc32c, &locations, &metadata)?;
             let summary = recovery_index::load_summary(path)?.ok_or_else(|| {
@@ -578,10 +659,13 @@ impl SegmentLog {
                 return Err(error);
             }
         };
+        self.checksums
+            .insert(path.to_path_buf(), (segment_len, segment_crc32c));
         self.sealed_indexes.insert(path.to_path_buf(), summary);
         self.resident_records
             .retain(|location| location.segment.as_ref() != path);
         self.resident_records.shrink_to_fit();
+        self.refresh_aggregates();
         Ok(())
     }
 

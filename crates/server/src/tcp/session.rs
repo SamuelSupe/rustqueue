@@ -30,12 +30,14 @@ pub(super) async fn run_session(
     broker: &Broker,
     metrics: &Metrics,
     authenticator: Option<Arc<Authenticator>>,
+    authed: Arc<AtomicBool>,
     ephemeral_consumers: EphemeralConsumers,
     accepting: Arc<AtomicBool>,
     delivering: Arc<AtomicBool>,
     publish_admission: Arc<PublishAdmission>,
     connection_budget: Arc<ConnectionBudget>,
     subscriptions: SubscriptionRegistry,
+    mut shutdown: watch::Receiver<bool>,
     mut state: SessionState,
 ) -> anyhow::Result<()> {
     let (read_half, write_half) = tokio::io::split(io);
@@ -48,6 +50,8 @@ pub(super) async fn run_session(
     let read_config = config.clone();
     let read_admission = Arc::clone(&publish_admission);
     let read_connection_budget = Arc::clone(&connection_budget);
+    let auth_required = authenticator.is_some();
+    let read_authed = Arc::clone(&authed);
     let read_task = tokio::spawn(async move {
         loop {
             let command = read_command(
@@ -55,6 +59,8 @@ pub(super) async fn run_session(
                 &read_config,
                 &read_admission,
                 &read_connection_budget,
+                auth_required,
+                &read_authed,
             )
             .await;
             let failed = command.is_err();
@@ -64,6 +70,8 @@ pub(super) async fn run_session(
         }
     });
     let _read_task = AbortOnDrop(read_task.abort_handle());
+    let mut preauth_deadline = auth_required
+        .then(|| Instant::now() + Duration::from_millis(config.limits.auth_timeout_ms));
     let mut heartbeat_tick = interval(state.heartbeat.unwrap_or(Duration::from_secs(3600)));
     heartbeat_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     heartbeat_tick.tick().await;
@@ -114,6 +122,17 @@ pub(super) async fn run_session(
                 }
                 state.update_subscription_flow();
             }
+            if state.auth.is_some() {
+                preauth_deadline = None;
+            }
+            if *shutdown.borrow() && !state.closing {
+                if state.in_flight.is_empty() && state.pending_channel_ops.is_empty() {
+                    break;
+                }
+                state.closing = true;
+                state.rdy = 0;
+                state.update_subscription_flow();
+            }
             if state.closing && state.in_flight.is_empty() {
                 break;
             }
@@ -133,6 +152,7 @@ pub(super) async fn run_session(
                     &accepting,
                     &publish_admission,
                     authenticator.as_deref(),
+                    &authed,
                     &ephemeral_consumers,
                     &subscriptions,
                     &channel_ops,
@@ -148,6 +168,22 @@ pub(super) async fn run_session(
                     DispatchOutcome::Rejected => continue,
                     DispatchOutcome::Close => break,
                 }
+            }
+
+            if state.subscription.is_some()
+                && authenticator.is_some()
+                && state.auth.as_ref().is_some_and(AuthSession::is_expired)
+                && !ensure_subscription_auth(
+                    authenticator.as_deref(),
+                    peer,
+                    metrics,
+                    &mut state,
+                    &mut writer,
+                    subscription_policy_changes.as_mut(),
+                )
+                .await?
+            {
+                break;
             }
 
             state.update_subscription_flow();
@@ -175,8 +211,40 @@ pub(super) async fn run_session(
                 }
             }
             let in_flight_deadline = next_client_deadline(&state.in_flight_deadlines);
+            let sub_auth_expiry = if state.subscription.is_some() && authenticator.is_some() {
+                state.auth.as_ref().map(AuthSession::expires_at)
+            } else {
+                None
+            };
 
             tokio::select! {
+                _ = wait_for_shutdown(&mut shutdown), if !state.closing => {
+                    if state.in_flight.is_empty() && state.pending_channel_ops.is_empty() {
+                        break;
+                    }
+                    state.closing = true;
+                    state.rdy = 0;
+                    state.update_subscription_flow();
+                }
+                _ = wait_for_in_flight_deadline(preauth_deadline), if preauth_deadline.is_some() => {
+                    metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    write_error_timed(&mut writer, state.heartbeat, "E_AUTH_TIMEOUT", "AUTH timed out").await?;
+                    break;
+                }
+                _ = wait_for_in_flight_deadline(sub_auth_expiry), if sub_auth_expiry.is_some() => {
+                    if !ensure_subscription_auth(
+                        authenticator.as_deref(),
+                        peer,
+                        metrics,
+                        &mut state,
+                        &mut writer,
+                        subscription_policy_changes.as_mut(),
+                    )
+                    .await?
+                    {
+                        break;
+                    }
+                }
                 command = command_rx.recv() => {
                     let Some(command) = command else {
                         break;
@@ -206,6 +274,7 @@ pub(super) async fn run_session(
                         &accepting,
                         &publish_admission,
                         authenticator.as_deref(),
+                        &authed,
                         &ephemeral_consumers,
                         &subscriptions,
                         &channel_ops,
@@ -231,7 +300,13 @@ pub(super) async fn run_session(
                             state.heartbeat,
                             subscription_policy_changes.as_mut(),
                         ).await?;
-                        write_broker_error(&mut writer, code, error).await?;
+                        write_error_timed(
+                            &mut writer,
+                            state.heartbeat,
+                            code,
+                            &error.to_string(),
+                        )
+                        .await?;
                     }
                 }
                 delivery_result = poll_pending_fetch(&mut pending_fetch), if pending_fetch.is_some() => {
@@ -244,6 +319,25 @@ pub(super) async fn run_session(
                     match delivery_result {
                         Ok(response) => {
                             if state.closing || !delivering.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            if authenticator.is_some()
+                                && state.auth.as_ref().is_some_and(AuthSession::is_expired)
+                                && !ensure_subscription_auth(
+                                    authenticator.as_deref(),
+                                    peer,
+                                    metrics,
+                                    &mut state,
+                                    &mut writer,
+                                    subscription_policy_changes.as_mut(),
+                                )
+                                .await?
+                            {
+                                break;
+                            }
+                            let mut remaining_rdy =
+                                state.rdy.saturating_sub(state.in_flight.len() as u64);
+                            if remaining_rdy == 0 {
                                 continue;
                             }
                             let FetchResponse {
@@ -325,6 +419,9 @@ pub(super) async fn run_session(
                             };
                             let mut handed_off = Vec::with_capacity(deliveries.len());
                             for mut delivery in deliveries {
+                                if remaining_rdy == 0 {
+                                    break;
+                                }
                                 if expired_in_batch.contains(&delivery.id)
                                     || delivery_is_outstanding(&state.in_flight, delivery.id)
                                 {
@@ -399,6 +496,7 @@ pub(super) async fn run_session(
                                         },
                                     );
                                     state.mark_channel_operation_pending(delivery.id);
+                                    remaining_rdy = remaining_rdy.saturating_sub(1);
                                     continue;
                                 }
                                 let header = encode_message_header(
@@ -436,6 +534,7 @@ pub(super) async fn run_session(
                                         _lease: Some(lease),
                                     },
                                 );
+                                remaining_rdy = remaining_rdy.saturating_sub(1);
                                 handed_off.push((delivery.id, token));
                                 if let Some(subscription) = &state.subscription {
                                     subscription.lease.observe_delivery();
@@ -617,6 +716,7 @@ async fn dispatch_client_command(
     accepting: &AtomicBool,
     publish_admission: &PublishAdmission,
     authenticator: Option<&Authenticator>,
+    authed: &AtomicBool,
     ephemeral_consumers: &EphemeralConsumers,
     subscriptions: &SubscriptionRegistry,
     channel_ops: &ChannelOpSender,
@@ -675,6 +775,7 @@ async fn dispatch_client_command(
             broker,
             metrics,
             authenticator,
+            authed,
             ephemeral_consumers,
             subscriptions,
             channel_ops,
@@ -886,6 +987,8 @@ mod tests {
             pending_channel_ops: HashSet::new(),
             closing: false,
             client_identity: ClientIdentity::default(),
+            noop_window_start: Instant::now(),
+            noop_count: 0,
         }
     }
 
@@ -909,6 +1012,7 @@ mod tests {
                 publish_reservation: None,
             };
             let (mut peer, server) = tokio::io::duplex(1);
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
             let task = tokio::spawn(async move {
                 run_session(
                     Box::new(server),
@@ -918,12 +1022,14 @@ mod tests {
                     &broker,
                     &Metrics::default(),
                     None,
+                    Arc::new(AtomicBool::new(false)),
                     EphemeralConsumers::default(),
                     Arc::new(AtomicBool::new(true)),
                     Arc::new(AtomicBool::new(true)),
                     Arc::new(PublishAdmission::new(1024, Arc::new(Metrics::default()))),
                     Arc::new(ConnectionBudget::new(1024)),
                     SubscriptionRegistry::default(),
+                    shutdown_rx,
                     state,
                 )
                 .await
@@ -1176,5 +1282,285 @@ mod tests {
             &config,
             "E_BAD_MESSAGE"
         ));
+    }
+
+    #[tokio::test]
+    async fn preauth_idle_connection_with_disabled_heartbeat_times_out() {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        let mut config = Config::default();
+        config.security.auth_http_addresses = vec!["http://127.0.0.1:1".into()];
+        config.limits.auth_timeout_ms = 50;
+        let authenticator = Authenticator::new(&config).unwrap().map(Arc::new);
+        let state = session_state(); // heartbeat = None
+        let (mut peer, server) = tokio::io::duplex(1024);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            run_session(
+                Box::new(server),
+                None,
+                "127.0.0.1:10000".parse().unwrap(),
+                &config,
+                &broker,
+                &Metrics::default(),
+                authenticator,
+                Arc::new(AtomicBool::new(false)),
+                EphemeralConsumers::default(),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(PublishAdmission::new(1024, Arc::new(Metrics::default()))),
+                Arc::new(ConnectionBudget::new(1024)),
+                SubscriptionRegistry::default(),
+                shutdown_rx,
+                state,
+            )
+            .await
+        });
+
+        let mut received = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut received))
+            .await
+            .expect("pre-auth connection must time out even with heartbeat disabled")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&received).contains("E_AUTH_TIMEOUT"));
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_subscription_closes_when_auth_ttl_expires_and_is_revoked() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let auth_allowed = Arc::clone(&allowed);
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_addr = auth_listener.local_addr().unwrap();
+        let auth_task = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/auth",
+                get(move || {
+                    let ok = auth_allowed.load(Ordering::Acquire);
+                    async move {
+                        if !ok {
+                            return (axum::http::StatusCode::FORBIDDEN, "revoked").into_response();
+                        }
+                        axum::Json(serde_json::json!({
+                            "ttl": 1,
+                            "identity": "sub",
+                            "authorizations": [{
+                                "permissions": ["subscribe"],
+                                "topic": "^events$",
+                                "channels": ["^workers$"]
+                            }]
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+            use axum::response::IntoResponse;
+            axum::serve(auth_listener, app).await.unwrap();
+        });
+
+        let root = tempdir().unwrap();
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        let mut config = Config::default();
+        config.security.auth_http_addresses = vec![format!("http://{auth_addr}")];
+        let authenticator = Authenticator::new(&config).unwrap().map(Arc::new);
+        let mut state = session_state();
+        state.heartbeat = Some(Duration::from_secs(30));
+
+        let (mut peer, server) = tokio::io::duplex(4096);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            run_session(
+                Box::new(server),
+                None,
+                "127.0.0.1:10000".parse().unwrap(),
+                &config,
+                &broker,
+                &Metrics::default(),
+                authenticator,
+                Arc::new(AtomicBool::new(false)),
+                EphemeralConsumers::default(),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(PublishAdmission::new(
+                    1024 * 1024,
+                    Arc::new(Metrics::default()),
+                )),
+                Arc::new(ConnectionBudget::new(1024 * 1024)),
+                SubscriptionRegistry::default(),
+                shutdown_rx,
+                state,
+            )
+            .await
+        });
+
+        // AUTH then SUB
+        peer.write_all(b"AUTH\n\0\0\0\x06secret").await.unwrap();
+        let len = peer.read_u32().await.unwrap() as usize;
+        let mut resp = vec![0u8; len];
+        peer.read_exact(&mut resp).await.unwrap();
+        assert_eq!(i32::from_be_bytes(resp[..4].try_into().unwrap()), 0);
+
+        peer.write_all(b"SUB events workers\n").await.unwrap();
+        let len = peer.read_u32().await.unwrap() as usize;
+        let mut resp = vec![0u8; len];
+        peer.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp[4..], OK);
+
+        // Revoke permission at auth service and wait for 1s TTL expiration.
+        allowed.store(false, Ordering::Release);
+        let mut remaining = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), peer.read_to_end(&mut remaining))
+            .await
+            .expect("revoked TCP subscription must close after TTL expiry")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&remaining).contains("E_UNAUTHORIZED"));
+        task.await.unwrap().unwrap();
+        auth_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tcp_session_closes_promptly_on_shutdown_signal() {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        let state = session_state();
+        let (mut peer, server) = tokio::io::duplex(1024);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            run_session(
+                Box::new(server),
+                None,
+                "127.0.0.1:10000".parse().unwrap(),
+                &Config::default(),
+                &broker,
+                &Metrics::default(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                EphemeralConsumers::default(),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(PublishAdmission::new(1024, Arc::new(Metrics::default()))),
+                Arc::new(ConnectionBudget::new(1024)),
+                SubscriptionRegistry::default(),
+                shutdown_rx,
+                state,
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        shutdown_tx.send(true).unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut buf))
+            .await
+            .expect("idle TCP session must exit immediately on shutdown")
+            .unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn rdy_zero_during_inflight_fetch_suppresses_delivery() {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(BrokerConfig {
+            data_path: root.path().into(),
+            ..BrokerConfig::default()
+        })
+        .unwrap();
+        broker.create_channel("events", "workers").await.unwrap();
+        let mut state = session_state();
+        state.heartbeat = Some(Duration::from_secs(30));
+
+        let (mut peer, server) = tokio::io::duplex(4096);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let task_broker = broker.clone();
+        let task = tokio::spawn(async move {
+            run_session(
+                Box::new(server),
+                None,
+                "127.0.0.1:10000".parse().unwrap(),
+                &Config::default(),
+                &task_broker,
+                &Metrics::default(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                EphemeralConsumers::default(),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(PublishAdmission::new(
+                    1024 * 1024,
+                    Arc::new(Metrics::default()),
+                )),
+                Arc::new(ConnectionBudget::new(1024 * 1024)),
+                SubscriptionRegistry::default(),
+                shutdown_rx,
+                state,
+            )
+            .await
+        });
+
+        peer.write_all(b"SUB events workers\n").await.unwrap();
+        let len = peer.read_u32().await.unwrap() as usize;
+        let mut resp = vec![0u8; len];
+        peer.read_exact(&mut resp).await.unwrap();
+        assert_eq!(&resp[4..], OK);
+
+        // Request RDY 10 (starts 100ms pending_fetch), then immediately pause with RDY 0.
+        peer.write_all(b"RDY 10\nRDY 0\n").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        broker
+            .publish(
+                "events",
+                vec![b"msg1".to_vec(), b"msg2".to_vec()],
+                Duration::ZERO,
+            )
+            .await
+            .unwrap();
+
+        // No message may be delivered while RDY is 0.
+        let mut probe = [0u8; 4];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), peer.read(&mut probe))
+                .await
+                .is_err(),
+            "message delivered despite RDY 0"
+        );
+        shutdown_tx.send(true).unwrap();
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn noop_rate_limit_blocks_floods() {
+        let mut state = session_state();
+        for _ in 0..MAX_NOOPS_PER_SECOND {
+            assert!(state.observe_noop());
+        }
+        assert!(!state.observe_noop());
+    }
+
+    #[tokio::test]
+    async fn handshake_write_timeout_bounds_stalled_peer() {
+        let (mut writer, _stalled) = tokio::io::duplex(1);
+        let result = write_frame_handshake(
+            &mut writer,
+            FrameType::Response,
+            &vec![b'x'; 4096],
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(result.is_err());
     }
 }

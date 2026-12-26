@@ -73,15 +73,37 @@ fn incompatible(actual: u32) -> io::Error {
 }
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "format path has no parent"))?;
-    let temporary: PathBuf = parent.join(format!(".{FORMAT_FILE}.tmp"));
-    let mut file = File::create(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    File::open(parent)?.sync_all()
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "storage marker path has no parent",
+            ));
+        }
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "storage marker path has no filename",
+            )
+        })?;
+    let temporary: PathBuf = parent.join(format!(".{file_name}.tmp"));
+    let result = (|| -> io::Result<()> {
+        let mut file = File::create(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 pub(crate) fn read_marker(path: &Path) -> io::Result<Vec<u8>> {
@@ -141,5 +163,19 @@ mod tests {
         let error = ensure_data_format(directory.path()).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("maximum size"));
+    }
+
+    #[test]
+    fn write_atomic_uses_distinct_temp_name_and_cleans_up_on_rename_error() {
+        let directory = tempdir().unwrap();
+        let target_dir = directory.path().join("COMPATIBILITY");
+        fs::create_dir(&target_dir).unwrap();
+        // Renaming a regular file onto a directory fails; the temp file must be cleaned up
+        // and must not collide with `.FORMAT.tmp`.
+        let sentinel = directory.path().join(".FORMAT.tmp");
+        fs::write(&sentinel, b"sentinel").unwrap();
+        assert!(write_atomic(&target_dir, b"{}").is_err());
+        assert!(!directory.path().join(".COMPATIBILITY.tmp").exists());
+        assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel");
     }
 }

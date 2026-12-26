@@ -1,8 +1,12 @@
 use clap::Parser;
-use rustqueue_discovery::{run_refresh_loop, serve, Directory, RefreshConfig};
+use rustqueue_discovery::{
+    is_valid_broadcast_address, run_refresh_loop_with_shutdown, serve_with_shutdown, Directory,
+    RefreshConfig,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -62,6 +66,9 @@ async fn main() -> anyhow::Result<()> {
     if cli.endpoint_slice_timeout_ms == 0 {
         anyhow::bail!("EndpointSlice timeout must be greater than zero");
     }
+    if cli.broker_http_port == 0 {
+        anyhow::bail!("broker HTTP port must be greater than zero");
+    }
     if rustqueue_telemetry::has_invalid_allowed_origin(&cli.websocket_allowed_origins) {
         anyhow::bail!(
             "WebSocket allowed origins must be exact HTTP origins without paths or wildcards"
@@ -73,12 +80,16 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     if cli.kodo_compatibility_enabled {
-        if cli
+        let gateway_address = cli
             .kodo_gateway_address
             .as_deref()
-            .is_none_or(|address| address.trim().is_empty())
-        {
-            anyhow::bail!("Kodo Gateway address is required and cannot be empty");
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Kodo Gateway address is required and cannot be empty")
+            })?;
+        if !is_valid_broadcast_address(gateway_address) {
+            anyhow::bail!("Kodo Gateway address must be a valid hostname or IP literal");
         }
     } else if cli.kodo_cleanup_enabled || cli.kodo_gateway_address.is_some() {
         anyhow::bail!("Kodo cleanup and Gateway address require Kodo compatibility");
@@ -99,7 +110,8 @@ async fn main() -> anyhow::Result<()> {
             cli.kodo_cleanup_enabled,
         );
     }
-    let refresh = run_refresh_loop(
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut refresh = Box::pin(run_refresh_loop_with_shutdown(
         directory.clone(),
         RefreshConfig {
             namespace: cli.namespace,
@@ -111,9 +123,60 @@ async fn main() -> anyhow::Result<()> {
             registry_token_file: cli.registry_token_file,
             max_parallel_polls: 128,
         },
-    );
+        shutdown_rx.clone(),
+    ));
+    let mut http_shutdown = shutdown_rx.clone();
+    let mut api = Box::pin(serve_with_shutdown(
+        cli.address,
+        directory,
+        cli.websocket_allowed_origins,
+        async move {
+            if *http_shutdown.borrow() {
+                return;
+            }
+            while http_shutdown.changed().await.is_ok() {
+                if *http_shutdown.borrow() {
+                    return;
+                }
+            }
+        },
+    ));
+    let outcome = tokio::select! {
+        result = &mut refresh => result,
+        result = &mut api => result,
+        _ = shutdown_signal() => {
+            tracing::info!("discovery shutdown signal received");
+            let _ = shutdown_tx.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                let _ = tokio::join!(&mut refresh, &mut api);
+            })
+            .await;
+            Ok(())
+        }
+    };
+    let _ = shutdown_tx.send(true);
+    outcome
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
     tokio::select! {
-        result = refresh => result,
-        result = serve(cli.address, directory, cli.websocket_allowed_origins) => result,
+        _ = ctrl_c => {}
+        _ = terminate => {}
     }
 }

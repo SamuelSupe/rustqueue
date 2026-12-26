@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import ssl
 import sys
 import time
@@ -13,9 +14,14 @@ logging.disable(logging.CRITICAL)
 
 
 def create_topic(http_address, topic):
+    headers = {}
+    token = os.environ.get("RUSTQUEUE_ADMIN_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         f"http://{http_address}/topic/create?topic={urllib.parse.quote(topic)}",
         data=b"",
+        headers=headers,
         method="POST",
     )
     with urllib.request.urlopen(request, timeout=5):

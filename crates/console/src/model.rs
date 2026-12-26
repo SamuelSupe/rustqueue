@@ -189,8 +189,44 @@ pub struct BrokerView {
     pub image_id: String,
     pub started_at: Option<String>,
     pub pvc: Option<PvcView>,
+    pub stored_messages: u64,
+    #[serde(serialize_with = "serialize_observation_summary")]
     pub observation: Option<BrokerObservation>,
     pub error: Option<String>,
+}
+
+fn serialize_observation_summary<S>(
+    observation: &Option<BrokerObservation>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    #[derive(Serialize)]
+    struct QueueSummary<'a> {
+        publish_group_commit: &'a rustqueue_queue::PublishGroupCommitStats,
+        latency: &'a rustqueue_queue::BrokerLatencyStats,
+    }
+    #[derive(Serialize)]
+    struct ObservationSummary<'a> {
+        #[serde(flatten)]
+        head: &'a BrokerObservationHead,
+        catalog_collected_at_ms: u64,
+        storage: &'a ObserverStorage,
+        queue: QueueSummary<'a>,
+    }
+    match observation {
+        Some(obs) => serializer.serialize_some(&ObservationSummary {
+            head: &obs.head,
+            catalog_collected_at_ms: obs.catalog_collected_at_ms,
+            storage: &obs.storage,
+            queue: QueueSummary {
+                publish_group_commit: &obs.queue.publish_group_commit,
+                latency: &obs.queue.latency,
+            },
+        }),
+        None => serializer.serialize_none(),
+    }
 }
 
 impl BrokerView {

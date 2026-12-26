@@ -4,9 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+const MAX_PREAUTH_HANDSHAKES: usize = 64;
+
 #[derive(Clone)]
 pub(in crate::http) struct WebSocketRuntime {
     connections: Arc<Semaphore>,
+    preauth_connections: Arc<Semaphore>,
     frame_bytes: Arc<Semaphore>,
     topics: Arc<Mutex<HashMap<String, usize>>>,
     max_connections_per_topic: usize,
@@ -19,6 +22,10 @@ pub(super) struct ConnectionAdmission {
     _connection: OwnedSemaphorePermit,
 }
 
+pub(super) struct PreAuthAdmission {
+    _permit: OwnedSemaphorePermit,
+}
+
 #[derive(Debug)]
 pub(super) enum AdmissionError {
     Global,
@@ -27,13 +34,22 @@ pub(super) enum AdmissionError {
 
 impl WebSocketRuntime {
     pub(in crate::http) fn new(config: &crate::config::WebSocketConfig) -> Self {
+        let preauth_limit = config.max_connections.clamp(1, MAX_PREAUTH_HANDSHAKES);
         Self {
             connections: Arc::new(Semaphore::new(config.max_connections)),
+            preauth_connections: Arc::new(Semaphore::new(preauth_limit)),
             frame_bytes: Arc::new(Semaphore::new(config.frame_inflight_bytes)),
             topics: Arc::new(Mutex::new(HashMap::new())),
             max_connections_per_topic: config.max_connections_per_topic,
             next_id: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub(super) fn admit_preauth(&self) -> Result<PreAuthAdmission, AdmissionError> {
+        let permit = Arc::clone(&self.preauth_connections)
+            .try_acquire_owned()
+            .map_err(|_| AdmissionError::Global)?;
+        Ok(PreAuthAdmission { _permit: permit })
     }
 
     pub(super) fn admit(&self, topic: &str) -> Result<(u64, ConnectionAdmission), AdmissionError> {
@@ -115,5 +131,21 @@ mod tests {
         drop(second);
         drop(replacement);
         assert!(runtime.admit("events").is_ok());
+    }
+
+    #[test]
+    fn preauth_handshakes_are_isolated_from_authenticated_topic_slots() {
+        let runtime = runtime(2, 1);
+        let p1 = runtime.admit_preauth().unwrap();
+        let p2 = runtime.admit_preauth().unwrap();
+        assert!(matches!(
+            runtime.admit_preauth(),
+            Err(AdmissionError::Global)
+        ));
+        // Authenticated topic slots remain completely unaffected.
+        let (_, auth_slot) = runtime.admit("events").unwrap();
+        drop(p1);
+        drop(p2);
+        drop(auth_slot);
     }
 }

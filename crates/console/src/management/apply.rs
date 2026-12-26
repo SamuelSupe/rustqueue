@@ -168,7 +168,7 @@ fn verify_request(
     Ok(())
 }
 
-fn verify_current_owners(
+pub(super) fn verify_current_owners(
     snapshot: &crate::model::Snapshot,
     request: &ApplyRequest,
     challenge: &ActionChallenge,
@@ -188,9 +188,42 @@ fn verify_current_owners(
         ));
     }
     let mut current = if request.kind == "topic" && request.action == "create" {
-        topic
-            .map(|topic| topic.owners.clone())
-            .unwrap_or_else(|| challenge.owners.clone())
+        match topic {
+            Some(topic) => {
+                if topic.managed_phase != "TOMBSTONED" {
+                    return Err(ManagementError::conflict(
+                        "E_ALREADY_EXISTS",
+                        "topic already exists",
+                    ));
+                }
+                if topic.owners.len() > 1 {
+                    return Err(ManagementError::conflict(
+                        "E_MIGRATION_IN_PROGRESS",
+                        "topic delivery policy cannot change while ownership is migrating",
+                    ));
+                }
+                let live_owners: Vec<String> = topic
+                    .owners
+                    .iter()
+                    .filter(|owner| snapshot.brokers.iter().any(|broker| &broker.name == *owner))
+                    .cloned()
+                    .collect();
+                if live_owners.is_empty() {
+                    // Prior tombstoned owner is absent (e.g. scaled down): accept the single
+                    // healthy fallback broker chosen during preview.
+                    if challenge.owners.len() != 1 {
+                        return Err(ManagementError::conflict(
+                            "E_RESOURCE_CHANGED",
+                            "tombstoned topic fallback requires a single healthy broker",
+                        ));
+                    }
+                    challenge.owners.clone()
+                } else {
+                    live_owners
+                }
+            }
+            None => challenge.owners.clone(),
+        }
     } else if request.kind == "channel" && request.action == "create" {
         topic.map(|topic| topic.owners.clone()).unwrap_or_default()
     } else if request.kind == "topic" {
@@ -275,5 +308,91 @@ mod tests {
         challenge.action = "configure".into();
         challenge.channel = None;
         assert!(verify_current_owners(&snapshot, &request, &challenge).is_err());
+    }
+
+    #[test]
+    fn recreating_tombstoned_topic_with_absent_prior_owner_passes_preview_apply_and_reconcile() {
+        let mut head = crate::model::BrokerObservationHead {
+            registry_revision: 3,
+            ..Default::default()
+        };
+        head.readiness.process_ready = true;
+        head.readiness.storage_healthy = true;
+        head.readiness.disk_ready = true;
+        head.readiness.management_fences_ready = true;
+        head.disk.available_bytes = 50_000;
+        head.disk.min_free_bytes = 1_000;
+        let mut snapshot = crate::model::Snapshot::default();
+        snapshot.brokers.push(crate::model::BrokerView {
+            name: "broker-0".into(),
+            ready: true,
+            observation: Some(crate::model::BrokerObservation {
+                head,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        // Prior owner "broker-2" was scaled down and is absent from snapshot.brokers.
+        snapshot.topics.push(crate::model::TopicView {
+            name: "orders".into(),
+            owners: vec!["broker-2".into()],
+            managed_phase: "TOMBSTONED".into(),
+            ..Default::default()
+        });
+
+        let preview_req = PreviewRequest {
+            kind: "topic".into(),
+            action: "create".into(),
+            topic: "orders".into(),
+            channel: None,
+            delivery_mode: Some("RELIABLE".into()),
+            message_ttl_seconds: None,
+        };
+        let resolved = super::super::preview::resolve_target(&snapshot, &preview_req).unwrap();
+        assert_eq!(resolved.owners, vec!["broker-0"]);
+
+        let apply_req = ApplyRequest {
+            target: preview_req,
+            action_token: "tok".into(),
+            confirmation: String::new(),
+        };
+        let challenge = ActionChallenge {
+            token: "tok".into(),
+            kind: "topic".into(),
+            action: "create".into(),
+            topic: "orders".into(),
+            channel: None,
+            delivery_mode: Some("RELIABLE".into()),
+            message_ttl_seconds: None,
+            subject_uid: "uid".into(),
+            resource_version: "5".into(),
+            subject_kind: "topic".into(),
+            owners: resolved.owners.clone(),
+            confirmation: None,
+            expires_at_ms: u64::MAX,
+        };
+        assert!(verify_current_owners(&snapshot, &apply_req, &challenge).is_ok());
+        assert!(super::super::reconcile::ensure_policy_owner_stable(
+            &snapshot,
+            "orders",
+            &resolved.owners,
+            rustqueue_operator::ManagedResourceAction::Create,
+        )
+        .is_ok());
+
+        // If a *different* live broker still owns the topic, Create must still be blocked.
+        snapshot.brokers.push(crate::model::BrokerView {
+            name: "broker-2".into(),
+            ready: true,
+            ..Default::default()
+        });
+        assert!(verify_current_owners(&snapshot, &apply_req, &challenge).is_err());
+        assert!(super::super::reconcile::ensure_policy_owner_stable(
+            &snapshot,
+            "orders",
+            &resolved.owners,
+            rustqueue_operator::ManagedResourceAction::Create,
+        )
+        .is_err());
     }
 }

@@ -13,6 +13,9 @@ pub(crate) struct PreparedTtlDiscard {
 
 impl Topic {
     pub fn empty_channel(&mut self, channel: &str) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         self.persist_channel(
             channel,
             ChannelCommand::Empty {
@@ -22,6 +25,9 @@ impl Topic {
     }
 
     pub fn empty_topic(&mut self) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         let through = self.last_position();
         let has_durable_channels = self.has_durable_channels();
         let channels: Vec<_> = self.channels.keys().cloned().collect();
@@ -40,6 +46,9 @@ impl Topic {
     }
 
     pub fn set_channel_paused(&mut self, channel: &str, paused: bool) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         self.persist_channel(channel, ChannelCommand::Pause { paused })
     }
 
@@ -98,7 +107,7 @@ impl Topic {
         audit_directory: &Path,
         retained_paths: &BTreeSet<PathBuf>,
     ) -> Result<Option<ProtectiveEviction>, BrokerError> {
-        if self.messages.total_count() == 0 {
+        if self.manifest.deleted || self.messages.total_count() == 0 {
             return Ok(None);
         }
         let mut boundary = self
@@ -167,6 +176,9 @@ impl Topic {
         retained_paths: &BTreeSet<PathBuf>,
         retained_message_ids: &BTreeSet<u64>,
     ) -> Result<usize, BrokerError> {
+        if self.manifest.deleted {
+            return Ok(0);
+        }
         let cutoff =
             now_ns().saturating_sub(bootstrap_retention.as_nanos().min(i64::MAX as u128) as i64);
         let bootstrap_from = self
@@ -236,6 +248,9 @@ impl Topic {
         now_ns: i64,
         max_messages: u64,
     ) -> Result<Option<PreparedTtlDiscard>, BrokerError> {
+        if self.manifest.deleted {
+            return Ok(None);
+        }
         let Some(ttl_seconds) = self.policy().ttl_seconds() else {
             return Ok(None);
         };
@@ -292,6 +307,9 @@ impl Topic {
     }
 
     pub fn sync(&mut self) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Ok(());
+        }
         self.log.sync()?;
         self.mark_durable_through(self.last_position());
         self.checkpoint_channels()?;
@@ -300,6 +318,9 @@ impl Topic {
     }
 
     pub fn expire_in_flight(&mut self) -> Result<usize, BrokerError> {
+        if self.manifest.deleted {
+            return Ok(0);
+        }
         self.channels
             .values_mut()
             .try_fold(0usize, |total, channel| {
@@ -308,6 +329,9 @@ impl Topic {
     }
 
     pub fn expire_channel_in_flight(&mut self, channel: &str) -> Result<usize, BrokerError> {
+        if self.manifest.deleted {
+            return Err(BrokerError::TopicNotFound);
+        }
         self.channels
             .get_mut(channel)
             .ok_or(BrokerError::ChannelNotFound)?
@@ -329,6 +353,9 @@ impl Topic {
     }
 
     pub fn checkpoint_channels(&mut self) -> Result<(), BrokerError> {
+        if self.manifest.deleted {
+            return Ok(());
+        }
         for runtime in self.channels.values_mut() {
             if let Some(store) = runtime.store.as_mut() {
                 store.checkpoint(&runtime.state)?;

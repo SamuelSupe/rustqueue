@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct BrokerEndpoint {
@@ -21,6 +21,48 @@ impl BrokerEndpoint {
             rustqueue_telemetry::http_origin(&self.address.to_string(), self.http_port)
         )
     }
+}
+
+pub fn is_valid_broadcast_address(address: &str) -> bool {
+    if address.is_empty()
+        || address.len() > 253
+        || !address.is_ascii()
+        || address.bytes().any(|byte| {
+            byte.is_ascii_control()
+                || byte.is_ascii_whitespace()
+                || matches!(
+                    byte,
+                    b'/' | b'?' | b'#' | b'@' | b'*' | b'\\' | b',' | b'[' | b']'
+                )
+        })
+    {
+        return false;
+    }
+    if address.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    if address.contains(':') || address.starts_with('.') || address.ends_with('.') {
+        return false;
+    }
+    let labels: Vec<&str> = address.split('.').collect();
+    if labels.iter().any(|label| {
+        label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    }) {
+        return false;
+    }
+    if labels
+        .iter()
+        .all(|label| label.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return address.parse::<Ipv4Addr>().is_ok();
+    }
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -45,6 +87,34 @@ pub struct BrokerRegistry {
     pub topics: Vec<RegistryTopic>,
     #[serde(default)]
     pub compatibility: Option<CompatibilityReport>,
+}
+
+impl BrokerRegistry {
+    pub fn is_valid_for_endpoint(&self, endpoint: &BrokerEndpoint) -> bool {
+        if self.format != 7
+            || self.node_id == 0
+            || self.tcp_port == 0
+            || self.http_port == 0
+            || self.http_port != endpoint.http_port
+            || !is_valid_broadcast_address(&self.broadcast_address)
+        {
+            return false;
+        }
+        if let Ok(ip) = self.broadcast_address.parse::<IpAddr>() {
+            if ip != endpoint.address {
+                return false;
+            }
+        } else if !endpoint.address.is_loopback()
+            && (self.broadcast_address.eq_ignore_ascii_case("localhost")
+                || self
+                    .broadcast_address
+                    .eq_ignore_ascii_case("metadata.google.internal")
+                || self.broadcast_address.eq_ignore_ascii_case("instance-data"))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -105,7 +175,10 @@ pub struct Producer {
 impl Producer {
     pub fn from_registry(registry: &BrokerRegistry) -> Self {
         Self {
-            remote_address: format!("{}:{}", registry.broadcast_address, registry.tcp_port),
+            remote_address: rustqueue_telemetry::format_host_port(
+                &registry.broadcast_address,
+                registry.tcp_port,
+            ),
             hostname: registry.broadcast_address.clone(),
             broadcast_address: registry.broadcast_address.clone(),
             tcp_port: registry.tcp_port,
@@ -119,7 +192,7 @@ impl Producer {
         let tcp_port = [4150, 4152, 4153].get(ordinal).copied().unwrap_or(4150);
         let http_port = [4151, 4154, 4155].get(ordinal).copied().unwrap_or(4151);
         Self {
-            remote_address: format!("{address}:{tcp_port}"),
+            remote_address: rustqueue_telemetry::format_host_port(&address, tcp_port),
             hostname: address.clone(),
             broadcast_address: address,
             tcp_port,
@@ -127,5 +200,49 @@ impl Producer {
             version: env!("CARGO_PKG_VERSION").into(),
             node_id: 1_000_000u64.saturating_add(ordinal as u64),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn broadcast_address_validation_blocks_injection_and_allows_hosts_and_ips() {
+        for valid in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "::1",
+            "2001:db8::1",
+            "broker-0",
+            "broker-0.rustqueue-brokers.default.svc.cluster.local",
+        ] {
+            assert!(is_valid_broadcast_address(valid), "expected valid: {valid}");
+        }
+        for invalid in [
+            "",
+            "169.254.169.254/latest/meta-data/#",
+            "evil.com@127.0.0.1",
+            "broker-1?x=1",
+            "broker-1#frag",
+            "broker-1:4150",
+            "broker 1",
+            "broker-1\r\n",
+            "[2001:db8::1]",
+            "-bad.example",
+            "bad-.example",
+            "999.999.999.999",
+        ] {
+            assert!(
+                !is_valid_broadcast_address(invalid),
+                "expected invalid: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn producer_brackets_ipv6_remote_address() {
+        let producer = Producer::gateway("2001:db8::1".into(), 0);
+        assert_eq!(producer.remote_address, "[2001:db8::1]:4150");
     }
 }

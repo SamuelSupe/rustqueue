@@ -1,6 +1,6 @@
 use super::{
     hardened_container_security_context, hardened_pod_security_context, http_liveness_probe,
-    http_readiness_probe, labels_for, typed,
+    http_readiness_probe, internal_control_peers, labels_for, typed,
 };
 use crate::RustQueue;
 use k8s_openapi::api::apps::v1::StatefulSet;
@@ -29,7 +29,7 @@ pub(super) struct BuildInput<'a> {
     pub owner: OwnerReference,
     pub labels: &'a BTreeMap<String, String>,
     pub discovery_name: &'a str,
-    pub service_account_name: &'a str,
+    pub secret_name: &'a str,
 }
 
 pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
@@ -80,6 +80,7 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
     let env = vec![
         json!({"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}),
         json!({"name": "RUSTQUEUE_DISCOVERY_URLS", "value": format!("http://{}:4161", input.discovery_name)}),
+        json!({"name": "RUSTQUEUE_REGISTRY_TOKEN_FILE", "value": "/run/secrets/rustqueue/registry-token"}),
         json!({"name": "RUSTQUEUE_KODO_COMPATIBILITY_ENABLED", "value": "true"}),
         json!({"name": "RUSTQUEUE_KODO_CLEANUP_ENABLED", "value": "false"}),
         json!({"name": "RUSTQUEUE_PROXY_MAX_MESSAGE_BYTES", "value": (100 * 1024 * 1024).to_string()}),
@@ -103,7 +104,7 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                     "annotations": {"rustqueue.io/revision": input.revision}
                 },
                 "spec": {
-                    "serviceAccountName": input.service_account_name,
+                    "automountServiceAccountToken": false,
                     "terminationGracePeriodSeconds": 75,
                     "nodeSelector": input.cluster.spec.proxy_node_selector,
                     "affinity": {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
@@ -123,7 +124,7 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                             {"name": "metrics", "containerPort": 4160}
                         ],
                         "env": env,
-                        "volumeMounts": [],
+                        "volumeMounts": [{"name": "auth", "mountPath": "/run/secrets/rustqueue", "readOnly": true}],
                         "securityContext": hardened_container_security_context(),
                         "readinessProbe": http_readiness_probe("http-0", Some(2)),
                         "livenessProbe": http_liveness_probe("http-0"),
@@ -132,7 +133,13 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                             "limits": {"memory": "1Gi"}
                         }
                     }],
-                    "volumes": []
+                    "volumes": [{
+                        "name": "auth",
+                        "secret": {
+                            "secretName": input.secret_name,
+                            "items": [{"key": "registry-token", "path": "registry-token"}]
+                        }
+                    }]
                 }
             }
         }
@@ -145,6 +152,23 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
             "selector": {"matchLabels": gateway_labels}
         }
     }))?;
+    let metrics_from = if !input
+        .cluster
+        .spec
+        .network_policy
+        .metrics_namespace_selector
+        .is_empty()
+    {
+        vec![json!({
+            "namespaceSelector": {
+                "matchLabels": input.cluster.spec.network_policy.metrics_namespace_selector
+            }
+        })]
+    } else if input.cluster.spec.network_policy.restrict_ingress {
+        internal_control_peers(input.name)
+    } else {
+        vec![json!({"namespaceSelector": {}})]
+    };
     let network_policy = typed(json!({
         "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
         "metadata": metadata(&format!("{}-kodo-gateway-ingress", input.name)),
@@ -164,7 +188,7 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                     ]
                 },
                 {
-                    "from": [{"namespaceSelector": {}}],
+                    "from": metrics_from,
                     "ports": [{"protocol": "TCP", "port": 4160}]
                 }
             ]

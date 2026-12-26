@@ -215,7 +215,7 @@ pub(super) async fn set_drain(
     headers: HeaderMap,
     Json(request): Json<DrainRequest>,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
+    authorize_admin(&state, &headers)?;
     state.accepting.store(!request.enabled, Ordering::Release);
     state.delivering.store(
         !request.enabled || !request.freeze_deliveries,
@@ -232,7 +232,9 @@ pub(super) async fn set_drain(
 pub(super) async fn native_stats(
     State(state): State<AppState>,
     Query(query): Query<StatsQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    authorize_read(&headers, &state.tokens)?;
     let filtered = state
         .broker
         .settled_filtered_stats(query.topic, query.channel)
@@ -334,7 +336,7 @@ pub(super) async fn scrub(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    authorize(&headers, &state.tokens.admin, "admin")?;
+    authorize_admin(&state, &headers)?;
     let records = state.broker.scrub().await?;
     Ok(Json(json!({"status": "ok", "records_checked": records})))
 }

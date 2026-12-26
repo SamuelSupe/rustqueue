@@ -5,8 +5,14 @@ mod mpub;
 mod name;
 
 pub use command::{Command, CommandError};
-pub use frame::{encode_frame, encode_message, encode_message_header, FrameType};
-pub use identify::{IdentifyRequest, IdentifyResponse};
+pub use frame::{
+    encode_frame, encode_message, encode_message_header, try_encode_frame,
+    try_encode_message_header, FrameType,
+};
+pub use identify::{
+    IdentifyError, IdentifyRequest, IdentifyResponse, MAX_IDENTIFY_BODY_BYTES,
+    MAX_IDENTIFY_FIELD_BYTES,
+};
 pub use mpub::{parse_mpub_body, parse_mpub_bytes, MpubError, MAX_MPUB_MESSAGES};
 pub use name::{validate_name, NameError};
 
