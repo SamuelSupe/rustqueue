@@ -1234,8 +1234,8 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let certs =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/dev-certs");
+        let certs_dir = tls::generate_test_certs();
+        let certs = certs_dir.path();
         let root = tempfile::tempdir().unwrap();
         let broker = Arc::new(
             Broker::open(rustqueue_queue::BrokerConfig {

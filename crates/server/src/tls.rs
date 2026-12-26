@@ -117,12 +117,115 @@ fn load_private_key(path: &std::path::Path) -> anyhow::Result<PrivateKeyDer<'sta
 }
 
 #[cfg(test)]
+pub(crate) fn generate_test_certs() -> tempfile::TempDir {
+    use std::process::Command;
+
+    fn run_openssl(args: &[&str]) {
+        let output = Command::new("openssl")
+            .args(args)
+            .output()
+            .expect("invoke openssl to generate test certificates");
+        assert!(
+            output.status.success(),
+            "openssl {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let dir = tempfile::tempdir().expect("create temp dir for test certs");
+    let root = dir.path();
+    let ca_key = root.join("ca.key");
+    let ca_pem = root.join("ca.pem");
+    let node_key = root.join("node-1.key");
+    let node_csr = root.join("node-1.csr");
+    let node_pem = root.join("node-1.pem");
+    let extensions = root.join("extensions.cnf");
+
+    let ca_key_s = ca_key.to_str().unwrap();
+    let ca_pem_s = ca_pem.to_str().unwrap();
+    let node_key_s = node_key.to_str().unwrap();
+    let node_csr_s = node_csr.to_str().unwrap();
+    let node_pem_s = node_pem.to_str().unwrap();
+    let extensions_s = extensions.to_str().unwrap();
+
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        ca_key_s,
+    ]);
+    run_openssl(&[
+        "req",
+        "-x509",
+        "-new",
+        "-sha256",
+        "-days",
+        "1",
+        "-key",
+        ca_key_s,
+        "-out",
+        ca_pem_s,
+        "-subj",
+        "/CN=RustQueue Test CA",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "keyUsage=critical,keyCertSign,cRLSign",
+    ]);
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        node_key_s,
+    ]);
+    run_openssl(&[
+        "req",
+        "-new",
+        "-key",
+        node_key_s,
+        "-out",
+        node_csr_s,
+        "-subj",
+        "/CN=rustqueue-1",
+    ]);
+    std::fs::write(
+        &extensions,
+        "subjectAltName=DNS:rustqueue-1,DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n",
+    )
+    .expect("write certificate extensions");
+    run_openssl(&[
+        "x509",
+        "-req",
+        "-sha256",
+        "-days",
+        "1",
+        "-in",
+        node_csr_s,
+        "-CA",
+        ca_pem_s,
+        "-CAkey",
+        ca_key_s,
+        "-CAcreateserial",
+        "-out",
+        node_pem_s,
+        "-extfile",
+        extensions_s,
+    ]);
+    dir
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::Path;
 
-    fn dev_tls_config(require_client_certificate: bool, with_ca: bool) -> TlsConfig {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/dev-certs");
+    fn test_tls_config(root: &Path, require_client_certificate: bool, with_ca: bool) -> TlsConfig {
         TlsConfig {
             certificate_file: root.join("node-1.pem"),
             private_key_file: root.join("node-1.key"),
@@ -135,7 +238,8 @@ mod tests {
     #[test]
     fn tcp_tls_config_omits_http_alpn_while_http_tls_config_enables_it() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let config = dev_tls_config(false, false);
+        let certs = generate_test_certs();
+        let config = test_tls_config(certs.path(), false, false);
         let tcp = tcp_server_config(&config).unwrap();
         assert!(tcp.alpn_protocols.is_empty());
 
@@ -146,8 +250,7 @@ mod tests {
         );
     }
 
-    fn client_connector(with_client_cert: bool) -> tokio_rustls::TlsConnector {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../deploy/dev-certs");
+    fn client_connector(root: &Path, with_client_cert: bool) -> tokio_rustls::TlsConnector {
         let mut roots = RootCertStore::empty();
         for cert in load_certificates(&root.join("ca.pem")).unwrap() {
             roots.add(cert).unwrap();
@@ -168,11 +271,12 @@ mod tests {
     }
 
     async fn handshake(
+        root: &Path,
         server_config: Arc<ServerConfig>,
         with_client_cert: bool,
     ) -> anyhow::Result<String> {
         let acceptor = TlsAcceptor::from(server_config);
-        let connector = client_connector(with_client_cert);
+        let connector = client_connector(root, with_client_cert);
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_name = rustls::pki_types::ServerName::try_from("rustqueue-1").unwrap();
         let (server_res, client_res) = tokio::join!(
@@ -187,19 +291,24 @@ mod tests {
     #[tokio::test]
     async fn optional_client_ca_verifies_presented_cert_without_requiring_it() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let optional = tcp_server_config(&dev_tls_config(false, true)).unwrap();
+        let certs = generate_test_certs();
+        let optional = tcp_server_config(&test_tls_config(certs.path(), false, true)).unwrap();
         // Client presenting a valid cert gets verified and exposes CN
-        let cn = handshake(Arc::clone(&optional), true).await.unwrap();
+        let cn = handshake(certs.path(), Arc::clone(&optional), true)
+            .await
+            .unwrap();
         assert_eq!(cn, "rustqueue-1");
         // Client presenting no cert is still allowed when require_client_certificate = false
-        let cn = handshake(optional, false).await.unwrap();
+        let cn = handshake(certs.path(), optional, false).await.unwrap();
         assert_eq!(cn, "");
 
-        let mandatory = tcp_server_config(&dev_tls_config(true, true)).unwrap();
+        let mandatory = tcp_server_config(&test_tls_config(certs.path(), true, true)).unwrap();
         assert_eq!(
-            handshake(Arc::clone(&mandatory), true).await.unwrap(),
+            handshake(certs.path(), Arc::clone(&mandatory), true)
+                .await
+                .unwrap(),
             "rustqueue-1"
         );
-        assert!(handshake(mandatory, false).await.is_err());
+        assert!(handshake(certs.path(), mandatory, false).await.is_err());
     }
 }
