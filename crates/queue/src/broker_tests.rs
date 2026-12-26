@@ -3781,31 +3781,47 @@ async fn partial_ttl_eviction_does_not_strand_later_deferred_messages() {
             "ttl-dpub",
             TopicPolicy {
                 delivery_mode: DeliveryMode::TtlDiscard,
-                message_ttl_seconds: Some(1),
+                message_ttl_seconds: Some(4),
             },
         )
         .await
         .unwrap();
 
-    // Message 1 expires first while deferred.
+    // Message 1 expires first while long-deferred (60s).
     broker
         .publish(
             "ttl-dpub",
             vec![b"expired-dpub".to_vec()],
-            Duration::from_secs(5),
+            Duration::from_secs(60),
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(750)).await;
-    // Message 2 is published later (not yet TTL-expired when msg 1 expires) and deferred briefly.
+    let first_expires_ns = broker
+        .topic("ttl-dpub")
+        .unwrap()
+        .state
+        .lock()
+        .next_expiration_ns()
+        .unwrap()
+        .unwrap();
+    let after_first = Instant::now();
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        after_first + Duration::from_secs(2),
+    ))
+    .await;
+
+    // Message 2 is published >= 2s after message 1 so it has ~2s of TTL headroom when msg 1
+    // expires, and is deferred by 2.2s so immediate publish+fetch+finish has >2s margin even
+    // under heavy CI fsync contention.
     let surviving_id = broker
         .publish(
             "ttl-dpub",
             vec![b"surviving-dpub".to_vec()],
-            Duration::from_millis(550),
+            Duration::from_millis(2_200),
         )
         .await
         .unwrap()[0];
+    let after_second = Instant::now();
     let immediate_id = broker
         .publish("ttl-dpub", vec![b"immediate".to_vec()], Duration::ZERO)
         .await
@@ -3823,14 +3839,19 @@ async fn partial_ttl_eviction_does_not_strand_later_deferred_messages() {
         .await
         .unwrap();
 
-    // Wait until msg 1's TTL expires (~1.0s from msg 1), while msg 2 still has >0.5s TTL left.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Wait until msg 1's exact TTL deadline has passed while msg 2 still has ~1.9s of TTL left.
+    while now_ns() <= first_expires_ns {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let reports = broker.expire_due_topics(128).await.unwrap();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].through_position, 1);
 
-    // Wait for msg 2's defer timer to mature (still well inside its 1s TTL) and verify delivery.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Wait until msg 2's 2.2s defer timer has definitely matured (still ~1.7s inside its 4s TTL).
+    tokio::time::sleep_until(tokio::time::Instant::from_std(
+        after_second + Duration::from_millis(2_300),
+    ))
+    .await;
     let surviving = broker
         .next_message("ttl-dpub", "workers", None)
         .await
@@ -4231,20 +4252,23 @@ async fn expired_management_fences_prune_and_restore_fast_path() {
     let broker = open_broker(root.path());
     broker.create_topic("orders").await.unwrap();
 
+    let until_ms = now_ms() + 1_000;
     broker
         .manage_topic(
             "short-tombstone-0001",
             "orders",
             TopicManagementAction::Tombstone,
             broker.registry_revision(),
-            Some(now_ms() + 30),
+            Some(until_ms),
             None,
         )
         .await
         .unwrap();
     assert!(broker.inner.active_fences.load(Ordering::Acquire));
 
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    while now_ms() <= until_ms {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     broker
         .publish("orders", vec![b"after-expiry".to_vec()], Duration::ZERO)
         .await
