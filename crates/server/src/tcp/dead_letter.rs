@@ -15,17 +15,30 @@ pub(super) async fn dead_letter_if_needed(
     channel: &str,
     delivery: &RemoteDelivery,
 ) -> Result<bool, BrokerError> {
-    let Some(reason) = reason(config, topic, delivery) else {
+    let Some(reason) = reason(config, delivery) else {
         return Ok(false);
     };
-    let target = dead_letter_topic(topic, channel, &config.queue.dead_letter_suffix)
-        .map_err(BrokerError::InvalidRecord)?;
-    let moved = broker
-        .move_to_dead_letter(topic, channel, delivery.id, &target, delivery.body.clone())
-        .await?;
-    if !moved {
-        return Ok(true);
+    let suffix = &config.queue.dead_letter_suffix;
+    let legacy = config.queue.dead_letter_naming == "legacy";
+    if (legacy && topic.ends_with(suffix)) || broker.is_dead_letter_topic(topic, suffix)? {
+        return Ok(false);
     }
+    let candidate =
+        dead_letter_topic(topic, channel, suffix).map_err(BrokerError::InvalidRecord)?;
+    let isolated = (!legacy).then(|| isolated_dead_letter_topic(topic, channel, suffix));
+    let Some(target) = broker
+        .route_dead_letter(
+            topic,
+            channel,
+            delivery.id,
+            &candidate,
+            isolated.as_deref(),
+            delivery.body.clone(),
+        )
+        .await?
+    else {
+        return Ok(true);
+    };
     metrics.dead_letter_messages.fetch_add(1, Ordering::Relaxed);
     if reason == DeadLetterReason::Retention {
         metrics
@@ -43,14 +56,12 @@ pub(super) async fn dead_letter_if_needed(
     Ok(true)
 }
 
-fn reason(config: &Config, topic: &str, delivery: &RemoteDelivery) -> Option<DeadLetterReason> {
+fn reason(config: &Config, delivery: &RemoteDelivery) -> Option<DeadLetterReason> {
     if delivery.ttl_discard {
         return None;
     }
-    if topic.ends_with(&config.queue.dead_letter_suffix) {
-        return None;
-    }
-    if delivery.attempts >= config.queue.max_delivery_attempts {
+    // Reservation already counted the delivery that we are about to write.
+    if delivery.attempts_exhausted || delivery.attempts > config.queue.max_delivery_attempts {
         return Some(DeadLetterReason::Attempts);
     }
     let retention = config.queue.message_retention_seconds;
@@ -59,6 +70,18 @@ fn reason(config: &Config, topic: &str, delivery: &RemoteDelivery) -> Option<Dea
     }
     let age_ns = now_ns().saturating_sub(delivery.timestamp_ns).max(0) as u64;
     (age_ns >= retention.saturating_mul(1_000_000_000)).then_some(DeadLetterReason::Retention)
+}
+
+fn isolated_dead_letter_topic(topic: &str, channel: &str, suffix: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new()
+        .chain_update(topic)
+        .chain_update([0])
+        .chain_update(channel)
+        .finalize();
+    // A single component cannot equal a short legacy "topic.channel" stem.
+    let hex = format!("{digest:x}");
+    format!("rqdlq-{}{suffix}", &hex[..32])
 }
 
 fn dead_letter_topic(topic: &str, channel: &str, suffix: &str) -> Result<String, String> {
@@ -96,29 +119,36 @@ mod tests {
             id: 1,
             timestamp_ns,
             attempts,
+            attempts_exhausted: false,
             body: Bytes::from_static(b"body"),
             ttl_discard: false,
         }
     }
 
     #[test]
-    fn policy_distinguishes_attempts_retention_and_dlq_recursion() {
+    fn policy_counts_only_previous_delivery_attempts_and_skips_ttl_discard() {
         let mut config = Config::default();
         config.queue.max_delivery_attempts = 3;
+        assert_eq!(reason(&config, &delivery(3, now_ns())), None);
         assert_eq!(
-            reason(&config, "events", &delivery(3, now_ns())),
+            reason(&config, &delivery(4, now_ns())),
             Some(DeadLetterReason::Attempts)
         );
         config.queue.message_retention_seconds = 1;
         assert_eq!(
             reason(
                 &config,
-                "events",
                 &delivery(1, now_ns().saturating_sub(2_000_000_000))
             ),
             Some(DeadLetterReason::Retention)
         );
-        assert_eq!(reason(&config, "events.DLQ", &delivery(99, 0)), None);
+        let mut last = delivery(u16::MAX, now_ns());
+        config.queue.max_delivery_attempts = u16::MAX;
+        assert_eq!(reason(&config, &last), None);
+        last.attempts_exhausted = true;
+        assert_eq!(reason(&config, &last), Some(DeadLetterReason::Attempts));
+        last.ttl_discard = true;
+        assert_eq!(reason(&config, &last), None);
     }
 
     #[test]
@@ -129,6 +159,136 @@ mod tests {
         assert!(name.len() <= 64);
         assert!(rustqueue_protocol::validate_name(&name).is_ok());
         assert_eq!(name, dead_letter_topic(&topic, &channel, ".DLQ").unwrap());
+    }
+
+    async fn fail_once(
+        broker: &Broker,
+        config: &Config,
+        topic: &str,
+        channel: &str,
+    ) -> Result<bool, BrokerError> {
+        broker.create_channel(topic, channel).await?;
+        broker
+            .publish(topic, vec![topic.as_bytes().to_vec()], Duration::ZERO)
+            .await?;
+        let message = broker.next_message(topic, channel, None).await?.unwrap();
+        let metrics = Metrics::default();
+        let mut pending = RemoteDelivery {
+            id: message.id,
+            timestamp_ns: message.timestamp_ns,
+            attempts: message.attempts,
+            attempts_exhausted: false,
+            body: Bytes::from_owner(message.body),
+            ttl_discard: false,
+        };
+        assert!(!dead_letter_if_needed(config, broker, &metrics, topic, channel, &pending).await?);
+        broker
+            .requeue(topic, channel, pending.id, Duration::ZERO)
+            .await?;
+        let next = broker.next_message(topic, channel, None).await?.unwrap();
+        assert_eq!(next.id, pending.id);
+        pending.attempts = next.attempts;
+        dead_letter_if_needed(config, broker, &metrics, topic, channel, &pending).await
+    }
+
+    #[tokio::test]
+    async fn ambiguous_routes_and_business_suffix_stay_distinct_after_restart() {
+        let root = tempdir().unwrap();
+        let settings = rustqueue_queue::BrokerConfig {
+            data_path: root.path().into(),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        config.queue.max_delivery_attempts = 1;
+        let routes = [
+            ("order.eu", "worker"),
+            ("order", "eu.worker"),
+            ("normal.DLQ", "worker"),
+        ];
+        let broker = Broker::open(settings.clone()).unwrap();
+        for (topic, channel) in routes {
+            assert!(fail_once(&broker, &config, topic, channel).await.unwrap());
+        }
+        drop(broker);
+        let broker = Broker::open(settings).unwrap();
+        assert!(!broker.is_dead_letter_topic("normal.DLQ", ".DLQ").unwrap());
+        for (topic, channel) in routes {
+            let target = isolated_dead_letter_topic(topic, channel, ".DLQ");
+            assert!(broker.is_dead_letter_topic(&target, ".changed").unwrap());
+            broker.create_channel(&target, "inspect").await.unwrap();
+            let message = broker
+                .next_message(&target, "inspect", None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&*message.body, topic.as_bytes());
+            assert!(!dead_letter_if_needed(
+                &config,
+                &broker,
+                &Metrics::default(),
+                &target,
+                "inspect",
+                &delivery(2, now_ns())
+            )
+            .await
+            .unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_mode_preserves_dot_join_and_suffix_exemption() {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(rustqueue_queue::BrokerConfig {
+            data_path: root.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut config = Config::default();
+        config.queue.max_delivery_attempts = 1;
+        config.queue.dead_letter_naming = "legacy".into();
+        assert!(fail_once(&broker, &config, "order.eu", "worker")
+            .await
+            .unwrap());
+        assert!(broker
+            .is_dead_letter_topic("order.eu.worker.DLQ", ".DLQ")
+            .unwrap());
+        assert!(!fail_once(&broker, &config, "manual.DLQ", "worker")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn occupied_isolated_name_does_not_consume_the_source_or_mix_payloads() {
+        let root = tempdir().unwrap();
+        let broker = Broker::open(rustqueue_queue::BrokerConfig {
+            data_path: root.path().into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut config = Config::default();
+        config.queue.max_delivery_attempts = 1;
+        let target = isolated_dead_letter_topic("order.eu", "worker", ".DLQ");
+        broker
+            .publish(&target, vec![b"business".to_vec()], Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(matches!(
+            fail_once(&broker, &config, "order.eu", "worker").await,
+            Err(BrokerError::InvalidTopic)
+        ));
+        assert!(!broker.is_dead_letter_topic(&target, ".DLQ").unwrap());
+        let stats = broker.stats().unwrap();
+        assert_eq!(
+            stats
+                .topics
+                .iter()
+                .find(|t| t.name == target)
+                .unwrap()
+                .message_count,
+            1
+        );
+        let source = stats.topics.iter().find(|t| t.name == "order.eu").unwrap();
+        assert_eq!(source.channels[0].in_flight_count, 1);
     }
 
     #[tokio::test]
@@ -159,7 +319,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let mut config = Config::default();
-        config.queue.max_delivery_attempts = 2;
+        config.queue.max_delivery_attempts = 1;
         let metrics = Metrics::default();
         assert!(dead_letter_if_needed(
             &config,
@@ -171,6 +331,7 @@ mod tests {
                 id: second.id,
                 timestamp_ns: second.timestamp_ns,
                 attempts: second.attempts,
+                attempts_exhausted: false,
                 body: bytes::Bytes::from_owner(second.body),
                 ttl_discard: false,
             },

@@ -271,24 +271,45 @@ impl Broker {
         target_topic: &str,
         body: Bytes,
     ) -> Result<bool, BrokerError> {
+        Ok(self
+            .route_dead_letter(
+                source_topic,
+                source_channel,
+                message_id,
+                target_topic,
+                None,
+                body,
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Moves one delivery durably and returns its actual destination. Supplying
+    /// an isolated name enables ownership checks for legacy, potentially shared names.
+    pub async fn route_dead_letter(
+        &self,
+        source_topic: &str,
+        source_channel: &str,
+        message_id: u64,
+        target_topic: &str,
+        isolated: Option<&str>,
+        body: Bytes,
+    ) -> Result<Option<String>, BrokerError> {
         self.ensure_storage_healthy()?;
         let broker = self.clone();
-        let source_topic = source_topic.to_owned();
-        let source_channel = source_channel.to_owned();
-        let target_topic = target_topic.to_owned();
+        let entry = OutboxEntry {
+            source_topic: source_topic.into(),
+            source_channel: source_channel.into(),
+            message_id,
+            target_topic: target_topic.into(),
+            body,
+        };
+        let isolated = isolated.map(str::to_owned);
         let task = tokio::spawn(async move {
-            let move_guard = broker.inner.outbox_moves.lock().await;
-            let result = broker
-                .move_to_dead_letter_transaction(
-                    &source_topic,
-                    &source_channel,
-                    message_id,
-                    &target_topic,
-                    body,
-                )
-                .await;
-            drop(move_guard);
-            result
+            let _guard = broker.inner.outbox_moves.lock().await;
+            broker
+                .move_to_dead_letter_transaction(entry, isolated)
+                .await
         });
         match task.await {
             Ok(result) => result,
@@ -296,28 +317,92 @@ impl Broker {
         }
     }
 
+    /// Pre-upgrade Topics have no persisted role. Keep the old suffix rule for
+    /// them until a transfer records their origin.
+    pub fn is_dead_letter_topic(&self, topic: &str, suffix: &str) -> Result<bool, BrokerError> {
+        use crate::metadata::DeadLetterRole;
+        Ok(match self.topic(topic)?.state.lock().dead_letter_role() {
+            Some(DeadLetterRole::Target { .. }) => true,
+            Some(DeadLetterRole::Regular) => false,
+            None => topic.ends_with(suffix),
+        })
+    }
+
+    fn prefer_legacy_target(&self, entry: &OutboxEntry) -> Result<bool, BrokerError> {
+        use crate::metadata::DeadLetterRole;
+        let simple = [&entry.source_topic, &entry.source_channel]
+            .iter()
+            .all(|name| !name.contains('.') && !name.ends_with("#ephemeral"))
+            && entry
+                .target_topic
+                .starts_with(&format!("{}.{}", entry.source_topic, entry.source_channel));
+        let handle = match self.topic(&entry.target_topic) {
+            Ok(handle) => handle,
+            Err(BrokerError::TopicNotFound) => return Ok(simple),
+            Err(error) => return Err(error),
+        };
+        let state = handle.state.lock();
+        Ok(match state.dead_letter_role() {
+            None => true,
+            Some(DeadLetterRole::Target { topic, channel }) => {
+                topic == &entry.source_topic && channel == &entry.source_channel
+            }
+            Some(DeadLetterRole::Regular) => simple && state.last_position() == 0,
+        })
+    }
+
+    // Claim the selected name before writing the outbox. Recovery can then use
+    // its recorded destination even if the server's naming policy changes.
+    fn claim_dead_letter_target(&self, entry: &OutboxEntry) -> Result<(), BrokerError> {
+        use crate::metadata::DeadLetterRole;
+        let handle = self.get_or_create_topic(&entry.target_topic)?;
+        let _gate = handle.commit_gate.lock();
+        let mut state = handle.state.lock();
+        self.ensure_management_access(&entry.target_topic, None)?;
+        match state.dead_letter_role() {
+            Some(DeadLetterRole::Target { topic, channel })
+                if topic != &entry.source_topic || channel != &entry.source_channel =>
+            {
+                return Err(BrokerError::InvalidTopic)
+            }
+            Some(DeadLetterRole::Regular) if state.last_position() != 0 => {
+                return Err(BrokerError::InvalidTopic)
+            }
+            _ => {}
+        }
+        state.mark_dead_letter(&entry.source_topic, &entry.source_channel)
+    }
+
     async fn move_to_dead_letter_transaction(
         &self,
-        source_topic: &str,
-        source_channel: &str,
-        message_id: u64,
-        target_topic: &str,
-        body: Bytes,
-    ) -> Result<bool, BrokerError> {
+        mut entry: OutboxEntry,
+        isolated: Option<String>,
+    ) -> Result<Option<String>, BrokerError> {
+        let source_topic = &entry.source_topic;
+        let source_channel = &entry.source_channel;
+        let message_id = entry.message_id;
         self.ensure_management_access(source_topic, Some(source_channel))?;
         if self.topic_policy(source_topic)?.delivery_mode == crate::model::DeliveryMode::TtlDiscard
         {
-            return Ok(false);
+            return Ok(None);
         }
         if !self
             .source_message_is_unacknowledged(source_topic, source_channel, message_id)?
             .unwrap_or(false)
         {
-            return Ok(false);
+            return Ok(None);
         }
+        let claim_target = isolated.is_some();
+        if let Some(isolated) = isolated {
+            if !self.prefer_legacy_target(&entry)? {
+                entry.target_topic = isolated;
+            }
+        }
+        let target_topic = &entry.target_topic;
+        let body = &entry.body;
         self.validate_publish_request_with_limit(
             target_topic,
-            std::slice::from_ref(&body),
+            std::slice::from_ref(body),
             self.durable_message_read_limit(),
         )?;
         self.inner
@@ -328,25 +413,23 @@ impl Broker {
             source_topic.to_owned(),
             message_id,
         );
-        let entry = OutboxEntry {
-            source_topic: source_topic.into(),
-            source_channel: source_channel.into(),
-            message_id,
-            target_topic: target_topic.into(),
-            body,
-        };
         let directory = self.inner.config.data_path.join("dlq-outbox");
         let entry_for_write = entry.clone();
+        let broker = self.clone();
         let path = self
-            .storage_task(move || crate::outbox::store(&directory, &entry_for_write))
+            .storage_task(move || {
+                if claim_target {
+                    broker.claim_dead_letter_target(&entry_for_write)?;
+                }
+                crate::outbox::store(&directory, &entry_for_write)
+            })
             .await?;
         let broker = self.clone();
         let target_topic = entry.target_topic.clone();
-        let body = entry.body.clone();
+        let source_topic = source_topic.clone();
+        let source_channel = source_channel.clone();
         let publish_result = self
-            .storage_task(move || {
-                broker.publish_durable_body_sync(&target_topic, &[body], Duration::ZERO)
-            })
+            .storage_task(move || broker.publish_outbox_entry(&entry))
             .await;
         if let Err(error) = publish_result {
             if matches!(
@@ -362,19 +445,27 @@ impl Broker {
             }
             return Err(error);
         }
-        self.finish_outbox_source(&entry.source_topic, &entry.source_channel, entry.message_id)
+        self.finish_outbox_source(&source_topic, &source_channel, message_id)
             .await?;
         self.storage_task(move || crate::outbox::remove(&path))
             .await?;
         drop(_outbox_lease);
-        Ok(true)
+        Ok(Some(target_topic))
+    }
+
+    fn publish_outbox_entry(&self, entry: &OutboxEntry) -> Result<Vec<u64>, BrokerError> {
+        self.publish_durable_body_sync(
+            &entry.target_topic,
+            std::slice::from_ref(&entry.body),
+            Some((&entry.source_topic, &entry.source_channel)),
+        )
     }
 
     fn publish_durable_body_sync(
         &self,
         topic: &str,
         bodies: &[Bytes],
-        delay: Duration,
+        source: Option<(&str, &str)>,
     ) -> Result<Vec<u64>, BrokerError> {
         self.validate_publish_request_with_limit(topic, bodies, self.durable_message_read_limit())?;
         let mut metadata = self.reserve_message_metadata(bodies.len())?;
@@ -383,7 +474,11 @@ impl Broker {
         self.ensure_storage_healthy()?;
         let mut state = handle.state.lock();
         self.ensure_management_access(topic, None)?;
-        let ids = self.append_publish_to_topic(&mut state, bodies, delay, true, &mut metadata)?;
+        if let Some((topic, channel)) = source {
+            state.mark_dead_letter(topic, channel)?;
+        }
+        let ids =
+            self.append_publish_to_topic(&mut state, bodies, Duration::ZERO, true, &mut metadata)?;
         self.refresh_expiration_schedule_locked(topic, &state)?;
         if self.inner.message_index_cache.over_budget() {
             state.spill_message_metadata()?;
@@ -520,9 +615,7 @@ impl Broker {
             self.inner
                 .delivery_budget
                 .check_retained_payload(&entry.target_topic, entry.body.len())?;
-            if let Err(error) =
-                self.publish_durable_body_sync(&entry.target_topic, &[entry.body], Duration::ZERO)
-            {
+            if let Err(error) = self.publish_outbox_entry(&entry) {
                 if matches!(
                     error,
                     BrokerError::ManagementUnavailable
@@ -606,6 +699,56 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    async fn old_v7_dead_letter_name_is_adopted_once_and_keeps_its_owner() {
+        let root = tempdir().unwrap();
+        let config = BrokerConfig {
+            data_path: root.path().into(),
+            ..Default::default()
+        };
+        let candidate = "order.eu.worker.DLQ";
+        let broker = Broker::open(config.clone()).unwrap();
+        broker.create_channel(candidate, "monitor").await.unwrap();
+        drop(broker);
+        // Simulate a pre-upgrade manifest that has no source attribution.
+        let path = crate::metadata::topic_directory(root.path(), candidate).join("manifest");
+        let mut manifest = crate::metadata::load_topic_manifest(&path)
+            .unwrap()
+            .unwrap();
+        manifest.dead_letter_role = None;
+        store_atomic(&path, &manifest).unwrap();
+        for (topic, channel, expected) in [
+            ("order.eu", "worker", candidate),
+            ("order", "eu.worker", "isolated.DLQ"),
+            ("order.eu", "worker", candidate),
+        ] {
+            let broker = Broker::open(config.clone()).unwrap();
+            assert!(broker.is_dead_letter_topic(candidate, ".DLQ").unwrap());
+            broker.create_channel(topic, channel).await.unwrap();
+            broker
+                .publish(topic, vec![b"body".to_vec()], Duration::ZERO)
+                .await
+                .unwrap();
+            let item = broker
+                .next_message(topic, channel, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let actual = broker
+                .route_dead_letter(
+                    topic,
+                    channel,
+                    item.id,
+                    candidate,
+                    Some("isolated.DLQ"),
+                    Bytes::from_owner(item.body),
+                )
+                .await
+                .unwrap();
+            assert_eq!(actual.as_deref(), Some(expected));
+        }
+    }
+
+    #[tokio::test]
     async fn durable_internal_publish_rechecks_fences_after_acquiring_topic() {
         let root = tempdir().unwrap();
         let broker = Broker::open(BrokerConfig {
@@ -634,7 +777,7 @@ mod tests {
                 broker.publish_durable_body_sync(
                     "dead-letter",
                     &[Bytes::from_static(b"poison")],
-                    Duration::ZERO,
+                    None,
                 )
             })
         };
@@ -684,7 +827,7 @@ mod tests {
             .unwrap();
         assert_eq!(broker.stats().unwrap().topics[0].unsynced_messages, 1);
         broker
-            .publish_durable_body_sync("events", &[Bytes::from_static(b"durable")], Duration::ZERO)
+            .publish_durable_body_sync("events", &[Bytes::from_static(b"durable")], None)
             .unwrap();
         let stats = broker.stats().unwrap();
         assert_eq!(stats.topics[0].last_durable_position, 2);

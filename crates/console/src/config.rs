@@ -1,4 +1,5 @@
 use anyhow::{bail, Context};
+use rustqueue_telemetry::broker_response::{BrokerResponseLimit, LIMIT_ENV};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,8 +14,10 @@ pub struct Config {
     pub static_dir: PathBuf,
     pub poll_interval: Duration,
     pub catalog_refresh_interval: Duration,
-    pub history_capacity: usize,
+    pub history_minutes: usize,
     pub broker_http_port: u16,
+    pub discovery_http_port: u16,
+    pub max_broker_response_bytes: BrokerResponseLimit,
     pub management_enabled: bool,
     pub management_unlock: Duration,
     pub tombstone_ttl: Duration,
@@ -67,8 +70,10 @@ impl Config {
                 .into(),
             poll_interval: Duration::from_secs(poll_seconds),
             catalog_refresh_interval: Duration::from_secs(catalog_refresh_seconds),
-            history_capacity: history_minutes * 60 / poll_seconds as usize,
+            history_minutes,
             broker_http_port: parse("RUSTQUEUE_BROKER_HTTP_PORT", 4151u16)?,
+            discovery_http_port: parse("RUSTQUEUE_DISCOVERY_HTTP_PORT", 4161u16)?,
+            max_broker_response_bytes: parse(LIMIT_ENV, BrokerResponseLimit::default())?,
             management_enabled: parse("RUSTQUEUE_CONSOLE_MANAGEMENT_ENABLED", false)?,
             management_unlock: Duration::from_secs(management_unlock_seconds),
             tombstone_ttl: Duration::from_secs(tombstone_seconds),
@@ -85,6 +90,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.broker_http_port == 0 || self.discovery_http_port == 0 {
+            bail!("RUSTQUEUE_BROKER_HTTP_PORT and RUSTQUEUE_DISCOVERY_HTTP_PORT must be nonzero");
+        }
         if self.require_auth_for_reads && self.auth_token_file.is_none() {
             bail!(
                 "RUSTQUEUE_CONSOLE_REQUIRE_AUTH_FOR_READS=true requires RUSTQUEUE_CONSOLE_AUTH_TOKEN_FILE"
@@ -127,8 +135,10 @@ mod tests {
             static_dir: "/usr/share/rustqueue-console".into(),
             poll_interval: Duration::from_secs(2),
             catalog_refresh_interval: Duration::from_secs(30),
-            history_capacity: 450,
+            history_minutes: 15,
             broker_http_port: 4151,
+            discovery_http_port: 4161,
+            max_broker_response_bytes: Default::default(),
             management_enabled: false,
             management_unlock: Duration::from_secs(1800),
             tombstone_ttl: Duration::from_secs(600),

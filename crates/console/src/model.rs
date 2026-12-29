@@ -128,6 +128,9 @@ pub struct RuntimeCounters {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Snapshot {
     pub schema_version: u32,
+    pub poll_interval_seconds: u64,
+    pub history_minutes: usize,
+    pub latency_buckets_us: &'static [u64],
     pub collected_at_ms: u64,
     pub complete: bool,
     pub errors: Vec<String>,

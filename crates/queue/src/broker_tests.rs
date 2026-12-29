@@ -1680,6 +1680,8 @@ async fn concurrent_publishes_share_a_durable_group_commit() {
     let root = tempdir().unwrap();
     let config = BrokerConfig {
         data_path: root.path().into(),
+        publish_group_max_requests: 7,
+        publish_group_delay: Duration::ZERO,
         ..BrokerConfig::default()
     };
     let broker = Broker::open(config.clone()).unwrap();
@@ -1705,7 +1707,7 @@ async fn concurrent_publishes_share_a_durable_group_commit() {
     let commit = broker.stats().unwrap().publish_group_commit;
     assert_eq!(commit.requests, 32);
     assert!(commit.commits < commit.requests);
-    assert!(commit.max_batch_requests > 1);
+    assert!((2..=7).contains(&commit.max_batch_requests));
     drop(broker);
 
     let broker = Broker::open(config).unwrap();
@@ -1717,6 +1719,8 @@ async fn concurrent_fin_and_req_share_a_durable_group_commit() {
     let root = tempdir().unwrap();
     let config = BrokerConfig {
         data_path: root.path().into(),
+        channel_group_max_requests: 5,
+        channel_group_delay: Duration::ZERO,
         ..BrokerConfig::default()
     };
     let broker = Broker::open(config.clone()).unwrap();
@@ -1759,7 +1763,7 @@ async fn concurrent_fin_and_req_share_a_durable_group_commit() {
     let commit = broker.stats().unwrap().channel_group_commit;
     assert_eq!(commit.requests, 16);
     assert!(commit.commits < commit.requests);
-    assert!(commit.max_batch_requests > 1);
+    assert!((2..=5).contains(&commit.max_batch_requests));
     drop(broker);
 
     let broker = Broker::open(config).unwrap();
@@ -1829,6 +1833,63 @@ async fn broker_rejects_unbounded_durable_topic_creation() {
         Err(BrokerError::TopicLimit)
     ));
     assert_eq!(broker.topic_names(), vec!["first"]);
+}
+
+#[tokio::test]
+async fn reducing_channel_capacity_preserves_existing_deliveries_until_a_slot_opens() {
+    let root = tempdir().unwrap();
+    let mut config = BrokerConfig {
+        data_path: root.path().into(),
+        max_channels_per_topic: 2,
+        ..BrokerConfig::default()
+    };
+    let broker = Broker::open(config.clone()).unwrap();
+    broker.create_channel("events", "alpha").await.unwrap();
+    broker.create_channel("events", "beta").await.unwrap();
+    assert!(matches!(
+        broker
+            .create_channel_existing("events", "live#ephemeral")
+            .await,
+        Err(BrokerError::ChannelLimit)
+    ));
+    let id = broker
+        .publish("events", vec![vec![1]], Duration::ZERO)
+        .await
+        .unwrap()[0];
+    drop(broker);
+
+    config.max_channels_per_topic = 1;
+    let broker = Broker::open(config).unwrap();
+    for name in ["alpha", "beta"] {
+        broker
+            .create_channel_existing("events", name)
+            .await
+            .unwrap();
+        assert_eq!(
+            broker
+                .next_message("events", name, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+        broker.finish("events", name, id).await.unwrap();
+    }
+    broker.delete_channel("events", "alpha").await.unwrap();
+    assert!(matches!(
+        broker.create_channel("events", "live#ephemeral").await,
+        Err(BrokerError::ChannelLimit)
+    ));
+    broker.delete_channel("events", "beta").await.unwrap();
+    broker
+        .create_channel("events", "live#ephemeral")
+        .await
+        .unwrap();
+    assert!(matches!(
+        broker.create_channel("events", "new").await,
+        Err(BrokerError::ChannelLimit)
+    ));
 }
 
 #[tokio::test]
@@ -2195,6 +2256,103 @@ async fn fetch_respects_the_byte_limit_across_reservations_and_index_pages() {
 }
 
 #[tokio::test]
+async fn long_poll_wakes_for_delayed_publish_and_requeue_without_other_traffic() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        fetch_wait_limit: Duration::from_secs(10),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    let delay = Duration::from_millis(50);
+    let id = broker
+        .publish("events", vec![vec![1]], delay)
+        .await
+        .unwrap()[0];
+    for attempt in 1..=2 {
+        let batch = tokio::time::timeout(
+            Duration::from_secs(2),
+            broker.fetch_batch(
+                "events",
+                "workers",
+                1,
+                usize::MAX,
+                Duration::from_secs(10),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!((batch[0].id, batch[0].attempts), (id, attempt));
+        if attempt == 1 {
+            broker
+                .requeue("events", "workers", id, delay)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_fetch_uses_the_configured_batch_cap_and_releases_only_unclaimed_items() {
+    let root = tempdir().unwrap();
+    let broker = Broker::open(BrokerConfig {
+        data_path: root.path().into(),
+        max_fetch_messages: 129,
+        fetch_wait_limit: Duration::from_secs(10),
+        ..BrokerConfig::default()
+    })
+    .unwrap();
+    broker.create_channel("events", "workers").await.unwrap();
+    let fetch = broker.fetch_batch_retained(
+        "events",
+        "workers",
+        256,
+        usize::MAX,
+        Duration::from_secs(10),
+        None,
+    );
+    tokio::pin!(fetch);
+    tokio::select! {
+        biased;
+        _ = &mut fetch => panic!("fetch returned before the configured wait limit"),
+        _ = tokio::time::sleep(Duration::from_millis(1_100)) => {}
+    }
+    let ids = broker
+        .publish("events", vec![vec![0]; 130], Duration::ZERO)
+        .await
+        .unwrap();
+    let (deliveries, mut guard) = tokio::time::timeout(Duration::from_secs(2), fetch)
+        .await
+        .unwrap()
+        .unwrap()
+        .into_parts();
+    assert_eq!(deliveries.len(), 129);
+    for (index, delivery) in deliveries.iter().enumerate() {
+        assert_eq!(delivery.id, ids[index]);
+        let token = guard.token(delivery.id).unwrap();
+        if index % 2 == 0 {
+            assert_eq!(guard.accept_with_token(delivery.id), Some(token));
+            assert_eq!(guard.token(delivery.id), None);
+        }
+    }
+    drop(guard);
+    assert_eq!(broker.delivery_budget_stats().in_flight_messages, 65);
+    let next = broker
+        .fetch_batch("events", "workers", 256, usize::MAX, Duration::ZERO, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        next.iter().map(|delivery| delivery.id).collect::<Vec<_>>(),
+        ids.into_iter().skip(1).step_by(2).collect::<Vec<_>>()
+    );
+    assert!(next.iter().all(|delivery| delivery.attempts == 1));
+}
+
+#[tokio::test]
 async fn sealed_reads_make_progress_while_a_publish_reserves_the_index_cache() {
     let root = tempdir().unwrap();
     let broker = Broker::open(BrokerConfig {
@@ -2331,6 +2489,61 @@ async fn maintenance_reclaims_retired_topics_after_readers_drain() {
 
     assert!(!directory.exists());
     assert!(!broker.inner.retired_topics.lock().contains_key("events"));
+}
+
+#[tokio::test]
+async fn tiny_index_budget_keeps_an_active_tail_and_reads_across_smaller_pages() {
+    let root = tempdir().unwrap();
+    let config = BrokerConfig {
+        data_path: root.path().into(),
+        message_index_cache_bytes: 4096,
+        payload_read_workers: 17,
+        publish_group_delay: Duration::ZERO,
+        ..BrokerConfig::default()
+    };
+    let broker = Broker::open(config.clone()).unwrap();
+    assert_eq!(broker.effective_payload_read_workers(), 17);
+    assert_eq!(
+        broker.effective_message_index_cache_bytes(),
+        1024 * std::mem::size_of::<crate::model::MessageMeta>()
+    );
+    broker.create_channel("events", "workers").await.unwrap();
+    for n in 0..8u8 {
+        broker
+            .publish("events", vec![vec![n]], Duration::ZERO)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        broker
+            .topic("events")
+            .unwrap()
+            .state
+            .lock()
+            .index_residency(),
+        (8, 0)
+    );
+    let bodies: Vec<_> = (8..1_032u16).map(|n| vec![n as u8]).collect();
+    broker
+        .publish("events", bodies, Duration::ZERO)
+        .await
+        .unwrap();
+    drop(broker);
+    let broker = Broker::open(config).unwrap();
+    let mut received = Vec::new();
+    while received.len() < 1_032 {
+        let batch = broker
+            .fetch_batch("events", "workers", 64, usize::MAX, Duration::ZERO, None)
+            .await
+            .unwrap();
+        assert!(!batch.is_empty());
+        received.extend(batch.into_iter().map(|message| message.body[0]));
+        assert!(
+            broker.inner.message_index_cache.resident_bytes()
+                <= broker.effective_message_index_cache_bytes()
+        );
+    }
+    assert_eq!(received, (0..1_032u16).map(|n| n as u8).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -3226,7 +3439,7 @@ async fn changed_cleanup_operation_id_adopts_a_pending_delete_after_restart() {
     drop(broker);
 
     let broker = Broker::open(config).unwrap();
-    broker
+    let result = broker
         .manage_channel(ChannelManagementCommand {
             operation_id: "kodo-delete-new-0001",
             topic: "events",
@@ -3240,6 +3453,21 @@ async fn changed_cleanup_operation_id_adopts_a_pending_delete_after_restart() {
         .unwrap();
     assert!(broker.channel_names("events").unwrap().is_empty());
     assert!(!broker.inner.management_ops.lock().blocks_topic("events"));
+    for id in ["kodo-delete-old-0001", "kodo-delete-new-0001"] {
+        let replay = broker
+            .manage_channel(ChannelManagementCommand {
+                operation_id: id,
+                topic: "events",
+                channel: "workers",
+                action: ChannelManagementAction::Delete,
+                expected_revision: 0,
+                tombstone_until_ms: None,
+                require_idle: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(replay, result);
+    }
 }
 
 #[tokio::test]
@@ -3919,6 +4147,61 @@ async fn level_one_oversized_mpub_rejects_without_isolating_storage() {
 }
 
 #[test]
+fn invalid_tuning_fails_before_allocating_a_pool_or_touching_storage() {
+    let root = tempdir().unwrap();
+    let data_path = root.path().join("not-opened");
+    let base = BrokerConfig {
+        data_path: data_path.clone(),
+        ..BrokerConfig::default()
+    };
+    for config in [
+        BrokerConfig {
+            max_channels_per_topic: 0,
+            ..base.clone()
+        },
+        BrokerConfig {
+            publish_group_max_requests: 0,
+            ..base.clone()
+        },
+        BrokerConfig {
+            publish_group_max_bytes: usize::MAX,
+            ..base.clone()
+        },
+        BrokerConfig {
+            channel_group_max_requests: usize::MAX,
+            ..base.clone()
+        },
+        BrokerConfig {
+            publish_group_delay: Duration::MAX,
+            ..base.clone()
+        },
+        BrokerConfig {
+            channel_group_delay: Duration::MAX,
+            ..base.clone()
+        },
+        BrokerConfig {
+            max_fetch_messages: 65_536,
+            ..base.clone()
+        },
+        BrokerConfig {
+            fetch_wait_limit: Duration::ZERO,
+            ..base.clone()
+        },
+        BrokerConfig {
+            payload_read_workers: usize::MAX,
+            ..base.clone()
+        },
+        BrokerConfig {
+            payload_read_queue: usize::MAX,
+            ..base
+        },
+    ] {
+        assert!(Broker::open(config).is_err());
+        assert!(!data_path.exists());
+    }
+}
+
+#[test]
 fn broker_validates_max_message_bytes_and_level_two_delivery_budget() {
     let root = tempdir().unwrap();
     assert!(Broker::open(BrokerConfig {
@@ -4169,6 +4452,68 @@ async fn invalid_dlq_moves_do_not_leave_poison_outbox_or_bypass_source_fences() 
     drop(broker);
     let reopened = Broker::open(config).unwrap();
     assert!(reopened.storage_healthy());
+}
+
+#[tokio::test]
+async fn saturated_delivery_count_survives_guard_cancellation_and_checkpoint() {
+    let root = tempdir().unwrap();
+    let broker = open_broker(root.path());
+    broker.create_channel("events", "workers").await.unwrap();
+    let id = broker
+        .publish("events", vec![vec![1]], Duration::ZERO)
+        .await
+        .unwrap()[0];
+    drop(broker);
+
+    // Seed the final retry through the existing v7 WAL instead of issuing 65k fsyncs.
+    let directory = crate::metadata::topic_directory(root.path(), "events").join("channels");
+    let path = crate::channel_store::checkpoint_paths(&directory)
+        .unwrap()
+        .remove(0);
+    let (_, mut store) = crate::channel_store::ChannelStore::open(&path, 16).unwrap();
+    store
+        .append(&crate::channel::ChannelCommand::Requeue {
+            position: 1,
+            message_id: id,
+            available_at_ms: 0,
+            attempts: u16::MAX - 1,
+            cumulative_count: None,
+        })
+        .unwrap();
+    drop(store);
+
+    let broker = open_broker(root.path());
+    let (deliveries, mut guard) = broker
+        .fetch_batch_retained("events", "workers", 1, usize::MAX, Duration::ZERO, None)
+        .await
+        .unwrap()
+        .into_parts();
+    assert_eq!(deliveries[0].attempts, u16::MAX);
+    assert!(!guard.attempts_exhausted(id));
+    guard.accept(id);
+    drop(guard);
+    broker
+        .requeue("events", "workers", id, Duration::ZERO)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let (_, guard) = broker
+            .fetch_batch_retained("events", "workers", 1, usize::MAX, Duration::ZERO, None)
+            .await
+            .unwrap()
+            .into_parts();
+        assert!(guard.attempts_exhausted(id));
+        broker.flush().await.unwrap();
+        drop(guard);
+    }
+    drop(broker);
+    let broker = open_broker(root.path());
+    let (_, guard) = broker
+        .fetch_batch_retained("events", "workers", 1, usize::MAX, Duration::ZERO, None)
+        .await
+        .unwrap()
+        .into_parts();
+    assert!(guard.attempts_exhausted(id));
 }
 
 #[tokio::test]

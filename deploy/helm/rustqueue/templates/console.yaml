@@ -117,6 +117,18 @@ spec:
               value: {{ .Values.console.catalogRefreshIntervalSeconds | quote }}
             - name: RUSTQUEUE_CONSOLE_HISTORY_MINUTES
               value: {{ .Values.console.historyMinutes | quote }}
+            {{- if hasKey .Values.console "brokerHttpPort" }}
+            - name: RUSTQUEUE_BROKER_HTTP_PORT
+              value: {{ .Values.console.brokerHttpPort | quote }}
+            {{- end }}
+            {{- if hasKey .Values.console "discoveryHttpPort" }}
+            - name: RUSTQUEUE_DISCOVERY_HTTP_PORT
+              value: {{ .Values.console.discoveryHttpPort | quote }}
+            {{- end }}
+            {{- if hasKey .Values.console "maxBrokerResponseBytes" }}
+            - name: RUSTQUEUE_MAX_BROKER_RESPONSE_BYTES
+              value: {{ .Values.console.maxBrokerResponseBytes | int64 | quote }}
+            {{- end }}
             - name: RUSTQUEUE_CONSOLE_MANAGEMENT_ENABLED
               value: {{ .Values.console.management.enabled | quote }}
             - name: RUSTQUEUE_CONSOLE_MANAGEMENT_UNLOCK_SECONDS

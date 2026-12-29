@@ -2,7 +2,7 @@ use anyhow::{bail, Context};
 mod environment;
 mod validation;
 
-use rustqueue_queue::{PublishAckMode, RELAXED_SYNC_MIN_BYTES};
+use rustqueue_queue::{BrokerConfig, PublishAckMode, RELAXED_SYNC_MIN_BYTES};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::SocketAddr;
@@ -109,6 +109,9 @@ config_struct! {
         pub min_free_bytes: u64 = 10 * 1024 * 1024 * 1024,
         pub protective_eviction_enabled: bool = false,
         pub disk_pressure_grace_seconds: u64 = 60,
+        pub disk_poll_interval_ms: u64 = 1000,
+        pub gc_interval_ms: u64 = 5000,
+        pub gc_topics_per_tick: usize = 128,
     }
 }
 
@@ -120,6 +123,16 @@ config_struct! {
         pub max_defer_ms: u64 = 60 * 60_000,
         pub max_ack_gap: usize = 65_536,
         pub max_topics: usize = 10_000,
+        pub max_channels_per_topic: usize = 1_024,
+        pub publish_group_max_requests: usize = 64,
+        pub publish_group_max_bytes: usize = 8 * 1024 * 1024,
+        pub publish_group_delay_micros: u64 = 1_000,
+        pub channel_group_max_requests: usize = 1_024,
+        pub channel_group_delay_micros: u64 = 1_000,
+        pub max_fetch_messages: u16 = 64,
+        pub fetch_wait_ms: u32 = 100,
+        pub ttl_scan_interval_ms: u64 = 250,
+        pub ttl_topics_per_tick: usize = 128,
         pub max_publish_workers: usize = 1_024,
         pub publish_worker_idle_seconds: u64 = 60,
         pub publish_ack_mode: PublishAckMode = PublishAckMode::Durable,
@@ -130,6 +143,7 @@ config_struct! {
         pub message_retention_seconds: u64 = 0,
         pub max_delivery_attempts: u16 = 16,
         pub dead_letter_suffix: String = ".DLQ".into(),
+        pub dead_letter_naming: String = "auto".into(),
     }
 }
 
@@ -213,7 +227,76 @@ impl Config {
         Ok(config)
     }
 
+    pub fn broker_config(&self) -> BrokerConfig {
+        BrokerConfig {
+            data_path: self.storage.data_path.clone(),
+            node_id: self.node.id,
+            max_segment_bytes: self.storage.max_segment_bytes,
+            max_message_bytes: self.queue.max_message_bytes,
+            message_timeout: self.message_timeout(),
+            bootstrap_retention: Duration::from_secs(self.queue.bootstrap_retention_seconds),
+            max_ack_gap: self.queue.max_ack_gap,
+            max_topics: self.queue.max_topics,
+            max_channels_per_topic: self.queue.max_channels_per_topic,
+            max_fetch_messages: usize::from(self.queue.max_fetch_messages),
+            fetch_wait_limit: Duration::from_millis(u64::from(self.queue.fetch_wait_ms))
+                .max(Duration::from_secs(1)),
+            publish_group_max_requests: self.queue.publish_group_max_requests,
+            publish_group_max_bytes: self.queue.publish_group_max_bytes,
+            publish_group_delay: Duration::from_micros(self.queue.publish_group_delay_micros),
+            channel_group_max_requests: self.queue.channel_group_max_requests,
+            channel_group_delay: Duration::from_micros(self.queue.channel_group_delay_micros),
+            max_publish_workers: self.queue.max_publish_workers,
+            publish_worker_idle: Duration::from_secs(self.queue.publish_worker_idle_seconds),
+            publish_ack_mode: self.queue.publish_ack_mode,
+            relaxed_sync_messages: self.queue.relaxed_sync_messages,
+            relaxed_sync_bytes: self.queue.relaxed_sync_bytes,
+            relaxed_sync_interval: Duration::from_millis(self.queue.relaxed_sync_interval_ms),
+            entry_cache_bytes: self.storage.entry_cache_bytes,
+            message_index_cache_bytes: self.storage.message_index_cache_bytes,
+            payload_read_workers: self.storage.payload_read_workers,
+            payload_read_queue: self.storage.payload_read_queue,
+            io_uring_enabled: self.storage.io_uring_enabled,
+            delivery_inflight_bytes: self.limits.node_delivery_inflight_bytes,
+            delivery_inflight_messages: self.limits.node_delivery_inflight_messages,
+            scrub_bytes_per_second: self.storage.scrub_bytes_per_second,
+            storage_feature_level: self.storage.feature_level,
+            require_management_fence_sync: self.security.console_management_enabled,
+        }
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.broker_config().validate_tuning()?;
+        if !matches!(self.queue.dead_letter_naming.as_str(), "auto" | "legacy") {
+            bail!("queue.dead_letter_naming must be auto or legacy");
+        }
+        for (name, value) in [
+            ("queue.fetch_wait_ms", u64::from(self.queue.fetch_wait_ms)),
+            (
+                "queue.ttl_scan_interval_ms",
+                self.queue.ttl_scan_interval_ms,
+            ),
+            (
+                "storage.disk_poll_interval_ms",
+                self.storage.disk_poll_interval_ms,
+            ),
+            ("storage.gc_interval_ms", self.storage.gc_interval_ms),
+        ] {
+            if !(1..=3_600_000).contains(&value) {
+                bail!("{name} must be in 1..=3600000");
+            }
+        }
+        for (name, value) in [
+            ("queue.ttl_topics_per_tick", self.queue.ttl_topics_per_tick),
+            (
+                "storage.gc_topics_per_tick",
+                self.storage.gc_topics_per_tick,
+            ),
+        ] {
+            if !(1..=65_536).contains(&value) {
+                bail!("{name} must be in 1..=65536");
+            }
+        }
         if self.storage.io_uring_enabled && !cfg!(target_os = "linux") {
             bail!("storage.io_uring_enabled requires Linux");
         }

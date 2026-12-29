@@ -5,11 +5,18 @@ use crate::topic::index::{LoadedPage, Lookup, PageRequest};
 use std::time::Instant;
 
 impl Topic {
+    pub(crate) fn next_deferred_at_ms(&self, channel: &str) -> Option<i64> {
+        if self.manifest.paused {
+            return None;
+        }
+        self.channels.get(channel)?.state.next_deferred_at_ms()
+    }
+
     pub fn reserve_batch(
         &mut self,
         channel_name: &str,
         reserved: &mut Vec<ReservedDelivery>,
-        (max_messages, max_bytes): (usize, usize),
+        (max_messages, mut remaining_bytes): (usize, usize),
         timeout: Duration,
         budget: &crate::delivery_budget::DeliveryBudget,
         loaded: Option<&LoadedPage>,
@@ -31,7 +38,6 @@ impl Topic {
             .channels
             .get_mut(channel_name)
             .ok_or(BrokerError::ChannelNotFound)?;
-        let mut bytes: usize = reserved.iter().map(|item| item.payload.len as usize).sum();
         while reserved.len() < max_messages {
             let candidate =
                 channel.state.next_candidate(now_ms(), last, |position| {
@@ -56,7 +62,7 @@ impl Topic {
                 }
             }
             let next_bytes = message.payload.len as usize;
-            if !reserved.is_empty() && bytes.saturating_add(next_bytes) > max_bytes {
+            if !reserved.is_empty() && next_bytes > remaining_bytes {
                 channel.state.defer_candidate(position);
                 break;
             }
@@ -64,19 +70,20 @@ impl Topic {
                 channel.state.defer_candidate(position);
                 break;
             };
-            let (token, attempts) = channel.state.reserve_timestamped(
+            let (token, attempts, attempts_exhausted) = channel.state.reserve_timestamped(
                 position,
                 message.id,
                 message.timestamp_ns,
                 timeout,
                 Some(lease.clone()),
             );
-            bytes = bytes.saturating_add(next_bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(next_bytes);
             reserved.push(ReservedDelivery {
                 position,
                 id: message.id,
                 timestamp_ns: message.timestamp_ns,
                 attempts,
+                attempts_exhausted,
                 token,
                 lease,
                 payload: message.payload,

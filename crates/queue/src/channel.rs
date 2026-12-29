@@ -64,6 +64,8 @@ struct InFlight {
     timestamp_ns: i64,
     deadline: Instant,
     token: u64,
+    // The wire count saturates, so subtracting one cannot undo the reservation.
+    previous_attempts: u16,
     _lease: Option<crate::delivery_budget::DeliveryLease>,
 }
 
@@ -233,11 +235,10 @@ impl ChannelState {
                 .attempts
                 .iter()
                 .filter_map(|(&position, &attempts)| {
-                    let durable_attempts = if self.in_flight.contains_key(&position) {
-                        attempts.saturating_sub(1)
-                    } else {
-                        attempts
-                    };
+                    let durable_attempts = self
+                        .in_flight
+                        .get(&position)
+                        .map_or(attempts, |flight| flight.previous_attempts);
                     (durable_attempts > 0).then_some((position, durable_attempts))
                 })
                 .collect(),
@@ -321,6 +322,21 @@ impl ChannelState {
                 self.timeout_count = self.timeout_count.max(cumulative_count);
             }
         }
+    }
+
+    pub(crate) fn next_deferred_at_ms(&self) -> Option<i64> {
+        if self.paused {
+            return None;
+        }
+        self.deferred_scan
+            .map(|(_, deadline)| deadline)
+            .into_iter()
+            .chain(
+                self.requeue_deadlines
+                    .first()
+                    .map(|&(deadline, _)| deadline),
+            )
+            .min()
     }
 
     pub fn next_candidate<T, M>(
@@ -483,7 +499,8 @@ impl ChannelState {
 
     #[cfg(test)]
     pub fn reserve(&mut self, position: u64, id: u64, timeout: Duration) -> (u64, u16) {
-        self.reserve_timestamped(position, id, 0, timeout, None)
+        let (token, attempts, _) = self.reserve_timestamped(position, id, 0, timeout, None);
+        (token, attempts)
     }
 
     pub fn reserve_timestamped(
@@ -493,9 +510,10 @@ impl ChannelState {
         timestamp_ns: i64,
         timeout: Duration,
         lease: Option<crate::delivery_budget::DeliveryLease>,
-    ) -> (u64, u16) {
+    ) -> (u64, u16, bool) {
         let token = NEXT_DELIVERY_TOKEN.fetch_add(1, Ordering::Relaxed);
         let attempts = self.attempts.entry(position).or_insert(0);
+        let previous_attempts = *attempts;
         *attempts = attempts.saturating_add(1);
         let deadline = saturating_instant_add(Instant::now(), timeout);
         self.in_flight.insert(
@@ -505,27 +523,28 @@ impl ChannelState {
                 timestamp_ns,
                 deadline,
                 token,
+                previous_attempts,
                 _lease: lease,
             },
         );
         self.in_flight_deadlines.insert((deadline, position, token));
         self.in_flight_ids.insert(id, position);
-        (token, *attempts)
+        (token, *attempts, previous_attempts == u16::MAX)
     }
 
     pub fn cancel(&mut self, position: u64, token: u64) {
-        if self
+        if let Some(previous_attempts) = self
             .in_flight
             .get(&position)
-            .is_some_and(|flight| flight.token == token)
+            .filter(|flight| flight.token == token)
+            .map(|flight| flight.previous_attempts)
         {
             self.remove_in_flight(position);
             self.redelivery.insert(position);
-            if let Some(attempts) = self.attempts.get_mut(&position) {
-                *attempts = attempts.saturating_sub(1);
-                if *attempts == 0 {
-                    self.attempts.remove(&position);
-                }
+            if previous_attempts == 0 {
+                self.attempts.remove(&position);
+            } else {
+                self.attempts.insert(position, previous_attempts);
             }
         }
     }

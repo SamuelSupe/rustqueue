@@ -54,6 +54,17 @@ There is no broker-to-broker message path and no cluster consensus path.
 - `FIN` and `REQ` succeed only after the local channel WAL has passed `fsync`.
   Queued operations recheck storage health after acquiring the WAL gate.
 - Local group commit may combine requests, but never weakens the fsync boundary.
+  Each Topic groups up to `queue.publish_group_max_requests` publishes
+  (default 64) within `queue.publish_group_max_bytes` (default 8 MiB of encoded
+  records). An individual request above the group target commits alone if it
+  passes the normal publish limits. Durable mode waits up to
+  `queue.publish_group_delay_micros` for a second request. Relaxed modes only
+  batch requests already queued, keeping their background sync schedule.
+  Durable FIN and REQ operations share a separate window of up to
+  `queue.channel_group_max_requests` requests (default 1,024) and
+  `queue.channel_group_delay_micros` microseconds. Both delays default to
+  1,000 microseconds. Setting a delay to zero still groups queued requests.
+  Setting the corresponding request limit to one disables grouping.
 - Message ID ranges are reserved durably in large blocks. A restart may leave
   an ID gap, but can never reuse an ID; reserving a new ID does not add a
   metadata fsync to every publish.
@@ -66,6 +77,12 @@ There is no broker-to-broker message path and no cluster consensus path.
 
 - A broker is the shard. There is no public or internal global partition.
 - Topics and channels are local broker objects and are created on first use.
+- `queue.max_channels_per_topic` defaults to 1,024 and accepts 1 through
+  65,536. Durable Channels, ephemeral Channels, and each live WebSocket
+  subscription share this capacity. Lowering the limit preserves all stored
+  Channels and their backlog on restart. Consumers can reconnect to any
+  recovered Channel.
+  The Broker rejects a new Channel until the count falls below the limit.
 - A channel created on one broker does not create a channel on another broker.
 - Pause, empty, delete, and create compatibility endpoints operate only on the
   addressed broker.
@@ -358,6 +375,8 @@ discard is a separate, audited administrative action.
   FORMAT
   COMPATIBILITY
   broker.meta
+  management-operations.json
+  management-receipts/
   topics/
     <encoded-topic>/
       manifest
@@ -370,6 +389,15 @@ discard is a separate, audited administrative action.
   dlq-outbox/
   audit/
 ```
+
+The management catalog retains pending operations and the latest 8,192
+completed operation IDs. Before a completed ID leaves the catalog, its
+fingerprint and result are durably archived in `management-receipts/`.
+Replaying the same request returns its original result even when the caller
+refreshes the registry revision. Reusing the ID for another action fails.
+Keep both paths in PVC backups. Archived receipts use one file per ID with
+no automatic expiry. Older binaries ignore the archive, and IDs already
+forgotten before upgrade cannot be reconstructed.
 
 ### 4.1 Message segment
 
@@ -391,6 +419,18 @@ discard is a separate, audited administrative action.
   background scrub validates the full
   sidecar checksum. A missing or bad index safely falls back to a full scan and
   is rebuilt.
+- The effective `storage.message_index_cache_bytes` budget holds at least
+  1,024 in-memory message metadata entries. The Broker reserves one read page
+  of at most 1,024 entries and at most half the budget, leaving space for
+  active writes even with a very small cache. An oversized publish group may
+  temporarily exceed an empty active budget and seals its tail before returning.
+  Read page size can change at restart without rewriting the index.
+- `storage.payload_read_workers` sets the number of threads **per pool** for the
+  separate payload and index readers. Zero selects the available parallelism
+  capped at 16 per pool. Explicit values from 1 through 256 start that many
+  threads in each pool. The Broker fails startup if a worker cannot start.
+  `storage.payload_read_queue` bounds each queue independently, from 1 through
+  1,048,576 requests.
 - There is no backlog message-count limit. Sealed segments retain one summary
   in memory, so cold metadata residency scales with segment count rather than
   message count; disk high-watermark and minimum-free-space policy controls
@@ -421,6 +461,10 @@ discard is a separate, audited administrative action.
 - Each local channel stores barrier/cursor, ACK floor, bounded sparse ACK,
   requeue targets, attempts that reached a durable `REQ`, paused state, and
   retention cursor.
+- The delivery count on disk and on the wire saturates at 65,535. A reservation
+  retains the previous count so the server can distinguish the last allowed
+  delivery from an exhausted retry. Cancellation and a checkpoint taken during
+  handoff both preserve the prior count, including at saturation.
 - Scanning future DPUB messages retains one rewind position and the earliest
   wakeup time per Channel. When that deadline passes, delivery revisits shared
   Topic metadata from the rewind position; no per-message DPUB scan entries
@@ -431,9 +475,9 @@ discard is a separate, audited administrative action.
   no delivery attempt, reading at most one metadata page at a time per Channel.
   Recorded position fences are captured before absent state is discarded.
 - State mutations append to a per-channel WAL.
-- Concurrent FIN/REQ mutations for one topic are combined into groups of at
-  most 64 requests or 1 ms. Each touched durable channel is fsynced once before
-  any request in that group is acknowledged.
+- Concurrent FIN/REQ mutations use the per-Topic group limits in section 2.1.
+  Each touched durable channel is fsynced once before any request in that group
+  is acknowledged.
 - Periodic checkpoints use temporary-file, file fsync, rename, and directory
   fsync before the covered WAL can be removed.
 - In-flight leases are not checkpointed. Recovery makes their messages
@@ -443,6 +487,12 @@ discard is a separate, audited administrative action.
   Cache misses conservatively charge both the read buffer and delivered body.
   A per-connection fetch cap prevents one slow consumer from monopolizing the
   node budget; cancellation returns both the memory permit and queue lease.
+- TCP fetches request up to `queue.max_fetch_messages` messages (default 64,
+  range 1 through 65,535), subject to RDY and the delivery budgets. An empty
+  fetch waits up to `queue.fetch_wait_ms` (default 100 ms) for a Topic signal.
+  The earliest known DPUB or REQ deadline can shorten this wait. Embedded
+  callers can set `BrokerConfig::fetch_wait_limit` independently, with a
+  default of one second and a maximum of one hour.
 
 ### 4.3 GC and disk pressure
 
@@ -456,9 +506,11 @@ A complete segment may be deleted only when it is older than:
 
 `TTL_DISCARD` first persists the Channel eviction WALs and Topic
 `expiredThroughPosition`; ordinary GC later reclaims Segments once active
-readers and other references release them. Scheduler work is deadline-ordered
-and bounded per batch. Delivery reservation and socket handoff recheck the
-absolute deadline, so scheduler delay cannot expose an expired message.
+readers and other references release them. The scheduler scans in deadline
+order every `queue.ttl_scan_interval_ms` (default 250 ms) and visits up to
+`queue.ttl_topics_per_tick` due Topics (default 128) per tick.
+Delivery reservation and socket handoff recheck the absolute deadline, so
+scheduler delay cannot expose an expired message.
 
 High disk watermark first rejects publishes with retryable `429`. Protective
 eviction remains opt-in and local: after the configured grace period it may
@@ -477,16 +529,17 @@ The setting changes neither the disk format nor recovery behavior; see
 [io_uring configuration and validation](io-uring.md).
 
 The normal GC retention plan uses sealed-segment timestamp, message-ID,
-position, and log-index summaries plus the bounded active tail. It does not
-linearly walk a multi-million-message backlog on every five-second pass.
+position, and log-index summaries plus the bounded active tail.
 Physical deletion remains a contiguous immutable-segment prefix, and cached
 metadata pages are invalidated with actual reclamation.
 
-A normal GC tick examines at most 128 Topics using a rotating cursor. It does
-not fsync a manifest or seal a segment until a reclaimable immutable prefix
-exists; an active tail is sealed only when every message in that tail is below
-the retention boundary. Consequently an abandoned channel cannot create a new
-segment and sidecar pair every five seconds.
+The disk guard polls every `storage.disk_poll_interval_ms` (default 1,000 ms).
+GC runs on a separate timer, waiting `storage.gc_interval_ms` (default
+5,000 ms) between passes. Each pass visits up to `storage.gc_topics_per_tick`
+Topics (default 128) using a rotating cursor. GC only seals an active tail
+when every message in that tail is below the retention boundary.
+An abandoned Channel therefore cannot force a new
+segment and sidecar pair every pass.
 
 ### 4.4 DLQ
 
@@ -499,6 +552,28 @@ DLQ termination applies only to `RELIABLE` Topics. `TTL_DISCARD` continues
 normal retries until its absolute deadline, bypasses retention/max-attempt DLQ
 rules, and removes any incomplete source outbox intent when the policy is
 enabled. Expiry itself never publishes a DLQ message.
+
+On a reliable TCP subscription, `queue.max_delivery_attempts = N` permits
+attempts 1 through N. The next reservation moves the message before sending
+it. The previous implementation moved it on attempt N. A nonzero
+`queue.message_retention_seconds` checks age at delivery. It does not expire
+an undelivered backlog in the background. Use an explicit `TTL_DISCARD`
+policy for absolute expiry.
+
+With `queue.dead_letter_naming = "auto"`, simple names keep
+`topic.channel<suffix>`. A dotted or ephemeral component, a truncated name,
+or a conflicting destination uses `rqdlq-<digest><suffix>`. The digest is
+the first 32 lowercase hexadecimal digits of SHA-256 over the original Topic
+name, a zero byte, and the original Channel name. The Broker records the
+source pair in the destination manifest to prevent further DLQ transfers.
+New business Topics ending in the suffix still use the normal retry policy.
+
+Old v7 manifests without a role keep their suffix exemption. An existing
+unmarked legacy destination is adopted by the first source pair that uses
+it on that Broker. This preserves its subscriptions and does not split
+historical messages. If consumers depend on the old dot join for **new**
+ambiguous routes, set `dead_letter_naming = "legacy"` during migration.
+That mode retains the suffix exemption and possible name sharing.
 
 ## 5. Public behavior
 

@@ -58,6 +58,25 @@ spec:
                 messageTimeoutMs: {type: integer, format: int64, minimum: 1, maximum: 900000, default: 60000}
                 maxDeliveryAttempts: {type: integer, format: int32, minimum: 1, maximum: 65535, default: 16}
                 deadLetterSuffix: {type: string, minLength: 1, maxLength: 16, pattern: '^[A-Za-z0-9._-]+$', default: .DLQ}
+                deadLetterNaming: {type: string, enum: [auto, legacy]}
+                brokerTuning:
+                  type: object
+                  properties:
+                    maxChannelsPerTopic: {type: integer, format: int64, minimum: 1, maximum: 65536}
+                    messageRetentionSeconds: {type: integer, format: int64, minimum: 0}
+                    publishGroupMaxRequests: {type: integer, format: int64, minimum: 1, maximum: 65536}
+                    publishGroupMaxBytes: {type: integer, format: int64, minimum: 1, maximum: 134217728}
+                    publishGroupDelayMicros: {type: integer, format: int64, minimum: 0, maximum: 1000000}
+                    channelGroupMaxRequests: {type: integer, format: int64, minimum: 1, maximum: 65536}
+                    channelGroupDelayMicros: {type: integer, format: int64, minimum: 0, maximum: 1000000}
+                    payloadReadWorkers: {type: integer, format: int64, minimum: 0, maximum: 256}
+                    maxFetchMessages: {type: integer, format: int64, minimum: 1, maximum: 65535}
+                    fetchWaitMs: {type: integer, format: int64, minimum: 1, maximum: 3600000}
+                    diskPollIntervalMs: {type: integer, format: int64, minimum: 1, maximum: 3600000}
+                    gcIntervalMs: {type: integer, format: int64, minimum: 1, maximum: 3600000}
+                    gcTopicsPerTick: {type: integer, format: int64, minimum: 1, maximum: 65536}
+                    ttlScanIntervalMs: {type: integer, format: int64, minimum: 1, maximum: 3600000}
+                    ttlTopicsPerTick: {type: integer, format: int64, minimum: 1, maximum: 65536}
                 maxConnections: {type: integer, format: int64, minimum: 1, default: 10000}
                 maxTopics: {type: integer, format: int64, minimum: 1, default: 10000}
                 maxPublishWorkers: {type: integer, format: int64, minimum: 1, default: 1024}
@@ -110,6 +129,15 @@ spec:
                   default: {}
                 proxyTcpMaxConnectionAgeSeconds: {type: integer, format: int64, minimum: 0, default: 300}
                 discoveryReplicas: {type: integer, format: int32, minimum: 2, default: 2}
+                discovery:
+                  type: object
+                  properties:
+                    pollIntervalMs: {type: integer, format: int64, minimum: 1, default: 2000}
+                    staleAfterMs: {type: integer, format: int64, minimum: 1, default: 5000}
+                    endpointSliceTimeoutMs: {type: integer, format: int64, minimum: 1, default: 1500}
+                    registryConnectTimeoutMs: {type: integer, format: int64, minimum: 1, default: 300}
+                    registryTimeoutMs: {type: integer, format: int64, minimum: 1, default: 750}
+                    maxParallelPolls: {type: integer, format: int64, minimum: 1, default: 128}
                 websocket:
                   type: object
                   default:

@@ -5,7 +5,7 @@ operator:
   replicas: 2
   image:
     repository: ghcr.io/samuelsupe/rustqueue-operator
-    tag: "0.12.1"
+    tag: "0.12.2"
     pullPolicy: IfNotPresent
   log: rustqueue_operator=info
   resources:
@@ -20,7 +20,7 @@ operator:
 queue:
   create: true
   name: rustqueue
-  image: ghcr.io/samuelsupe/rustqueue:0.12.1
+  image: ghcr.io/samuelsupe/rustqueue:0.12.2
   imagePullPolicy: IfNotPresent
   minBrokers: 1
   maxBrokers: 500
@@ -53,6 +53,12 @@ queue:
   messageTimeoutMs: 60000
   maxDeliveryAttempts: 16
   deadLetterSuffix: .DLQ
+  # Omit to use the Broker default (auto). Set legacy to retain legacy names
+  # for newly created dead-letter queues as well.
+  deadLetterNaming: ""
+  # Only explicit overrides are passed to Broker Pods. See the Kubernetes
+  # operations guide for the fields and supported ranges.
+  brokerTuning: {}
   maxConnections: 10000
   maxTopics: 10000
   maxPublishWorkers: 1024
@@ -77,6 +83,13 @@ queue:
     allowedNamespaceSelector: {}
     metricsNamespaceSelector: {}
   discoveryReplicas: 2
+  discovery:
+    pollIntervalMs: 2000
+    staleAfterMs: 5000
+    endpointSliceTimeoutMs: 1500
+    registryConnectTimeoutMs: 300
+    registryTimeoutMs: 750
+    maxParallelPolls: 128
   websocket:
     enabled: false
     maxConnections: 1024
@@ -137,6 +150,10 @@ console:
   pollIntervalSeconds: 2
   catalogRefreshIntervalSeconds: 30
   historyMinutes: 15
+  brokerHttpPort: 4151
+  discoveryHttpPort: 4161
+  # Per-broker full observation response limit in bytes (1–256 MiB).
+  maxBrokerResponseBytes: 33554432
   # Enable when serving Console behind an HTTPS Ingress, Gateway, or VPN proxy.
   secureCookie: false
   auth:

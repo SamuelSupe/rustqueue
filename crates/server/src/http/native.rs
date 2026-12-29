@@ -12,39 +12,26 @@ fn enabled_by_default() -> bool {
     true
 }
 
-pub(super) async fn health(State(state): State<AppState>) -> Response {
+pub(super) fn not_ready_reason(state: &AppState) -> Option<&'static str> {
     if !state.accepting.load(Ordering::Acquire) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "not_ready", "reason": "draining", "node_id": state.config.node.id,
-            })),
-        )
-            .into_response();
+        Some("draining")
+    } else if !state.publish_admission.storage_ready() {
+        Some("disk_pressure")
+    } else if !state.broker.storage_healthy() {
+        Some("storage_fault")
+    } else if !state.broker.management_fences_ready() {
+        Some("management_fences_stale")
+    } else {
+        None
     }
-    if !state.publish_admission.storage_ready() {
+}
+
+pub(super) async fn health(State(state): State<AppState>) -> Response {
+    if let Some(reason) = not_ready_reason(&state) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
-                "status": "not_ready", "reason": "disk_pressure", "node_id": state.config.node.id,
-            })),
-        )
-            .into_response();
-    }
-    if !state.broker.storage_healthy() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "not_ready", "reason": "storage_fault", "node_id": state.config.node.id,
-            })),
-        )
-            .into_response();
-    }
-    if !state.broker.management_fences_ready() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "status": "not_ready", "reason": "management_fences_stale", "node_id": state.config.node.id,
+                "status": "not_ready", "reason": reason, "node_id": state.config.node.id,
             })),
         )
             .into_response();
@@ -326,7 +313,26 @@ fn observation_head(state: &AppState) -> Value {
             "relaxed_sync_messages": state.config.queue.relaxed_sync_messages,
             "relaxed_sync_bytes": state.config.queue.relaxed_sync_bytes,
             "relaxed_sync_interval_ms": state.config.queue.relaxed_sync_interval_ms,
-            "message_index_cache_bytes": state.config.storage.message_index_cache_bytes,
+            "message_index_cache_bytes": state.broker.effective_message_index_cache_bytes(),
+            "configured_message_index_cache_bytes": state.config.storage.message_index_cache_bytes,
+            "payload_read_workers_per_pool": state.broker.effective_payload_read_workers(),
+            "max_channels_per_topic": state.config.queue.max_channels_per_topic,
+            "max_fetch_messages": state.config.queue.max_fetch_messages,
+            "fetch_wait_ms": state.config.queue.fetch_wait_ms,
+            "publish_group_max_requests": state.config.queue.publish_group_max_requests,
+            "publish_group_max_bytes": state.config.queue.publish_group_max_bytes,
+            "publish_group_delay_micros": state.config.queue.publish_group_delay_micros,
+            "channel_group_max_requests": state.config.queue.channel_group_max_requests,
+            "channel_group_delay_micros": state.config.queue.channel_group_delay_micros,
+            "disk_poll_interval_ms": state.config.storage.disk_poll_interval_ms,
+            "gc_interval_ms": state.config.storage.gc_interval_ms,
+            "gc_topics_per_tick": state.config.storage.gc_topics_per_tick,
+            "ttl_scan_interval_ms": state.config.queue.ttl_scan_interval_ms,
+            "ttl_topics_per_tick": state.config.queue.ttl_topics_per_tick,
+            "dead_letter_naming": state.config.queue.dead_letter_naming,
+            "dead_letter_suffix": state.config.queue.dead_letter_suffix,
+            "message_retention_seconds": state.config.queue.message_retention_seconds,
+            "max_delivery_attempts": state.config.queue.max_delivery_attempts,
             "max_connections": state.config.limits.max_connections,
         },
     })

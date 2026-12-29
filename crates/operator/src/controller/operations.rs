@@ -54,7 +54,7 @@ pub(super) async fn reconcile(
     cluster: &RustQueue,
     namespace: &str,
     auth: &auth::AuthSecret,
-    eligible: usize,
+    eligible: super::nodes::Capacity,
     desired: i32,
     current: i32,
     revision: &str,
@@ -62,7 +62,7 @@ pub(super) async fn reconcile(
     disruptions_allowed: bool,
     preflight_pending: Option<String>,
 ) -> anyhow::Result<(String, String, Option<PendingOperation>)> {
-    if insufficient_eligible_nodes(eligible, desired, cluster.spec.min_brokers) {
+    if insufficient_eligible_nodes(eligible.domains, desired, cluster.spec.min_brokers) {
         let resumed = drain::resume_all(context, cluster, namespace, auth).await?;
         let resumed = if resumed.is_empty() {
             String::new()
@@ -72,8 +72,8 @@ pub(super) async fn reconcile(
         return Ok((
             "InsufficientNodes".into(),
             format!(
-                "{eligible} eligible nodes; desired is {desired} and minimum is {}{resumed}",
-                cluster.spec.min_brokers
+                "{} eligible nodes in {} distinct {} domains, desired is {desired} and minimum is {}{resumed}",
+                eligible.members, eligible.domains, cluster.spec.broker_scheduling.topology_key, cluster.spec.min_brokers
             ),
             None,
         ));

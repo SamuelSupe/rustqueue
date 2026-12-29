@@ -5,7 +5,7 @@ import { MetricTile } from '../components/MetricTile';
 import { PageHeader } from '../components/PageHeader';
 import { StatusTag } from '../components/StatusTag';
 import { useI18n } from '../i18n';
-import { bytes, micros, percentile } from '../utils/format';
+import { bytes, storageP95 } from '../utils/format';
 
 export function StoragePage({ snapshot }: { snapshot: Snapshot }) {
   const { t } = useI18n();
@@ -68,7 +68,7 @@ export function StoragePage({ snapshot }: { snapshot: Snapshot }) {
             [t('storage.payloadRead'), storage.payload_read],
             [t('storage.scrub'), storage.scrub],
             [t('storage.gc'), storage.gc],
-          ].map(([label, histogram]) => <Column key={label as string} sm={2} md={4} lg={3}><MetricTile label={label as string} value={micros(percentile(histogram as typeof storage.fsync))} meta={`${(histogram as typeof storage.fsync).count} samples`} /></Column>)}
+          ].map(([label, histogram]) => <Column key={label as string} sm={2} md={4} lg={3}><MetricTile label={label as string} value={storageP95(histogram as typeof storage.fsync, snapshot.latency_buckets_us)} meta={`${(histogram as typeof storage.fsync).count} samples`} /></Column>)}
         </Grid>
       </Tile>
     </>

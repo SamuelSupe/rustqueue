@@ -15,7 +15,7 @@ use auth::Authenticator;
 use clap::Parser;
 use config::Config;
 use metrics::Metrics;
-use rustqueue_queue::{Broker, BrokerConfig};
+use rustqueue_queue::Broker;
 use rustqueue_storage::DataDirectoryLock;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,38 +57,7 @@ async fn main() -> anyhow::Result<()> {
 
     let _data_lock = DataDirectoryLock::acquire(&config.storage.data_path)
         .context("lock RustQueue data directory")?;
-    let broker = Arc::new(Broker::open(BrokerConfig {
-        data_path: config.storage.data_path.clone(),
-        node_id: config.node.id,
-        max_segment_bytes: config.storage.max_segment_bytes,
-        max_message_bytes: config.queue.max_message_bytes,
-        message_timeout: config.message_timeout(),
-        bootstrap_retention: std::time::Duration::from_secs(
-            config.queue.bootstrap_retention_seconds,
-        ),
-        max_ack_gap: config.queue.max_ack_gap,
-        max_topics: config.queue.max_topics,
-        max_publish_workers: config.queue.max_publish_workers,
-        publish_worker_idle: std::time::Duration::from_secs(
-            config.queue.publish_worker_idle_seconds,
-        ),
-        publish_ack_mode: config.queue.publish_ack_mode,
-        relaxed_sync_messages: config.queue.relaxed_sync_messages,
-        relaxed_sync_bytes: config.queue.relaxed_sync_bytes,
-        relaxed_sync_interval: std::time::Duration::from_millis(
-            config.queue.relaxed_sync_interval_ms,
-        ),
-        entry_cache_bytes: config.storage.entry_cache_bytes,
-        message_index_cache_bytes: config.storage.message_index_cache_bytes,
-        payload_read_workers: config.storage.payload_read_workers,
-        payload_read_queue: config.storage.payload_read_queue,
-        io_uring_enabled: config.storage.io_uring_enabled,
-        delivery_inflight_bytes: config.limits.node_delivery_inflight_bytes,
-        delivery_inflight_messages: config.limits.node_delivery_inflight_messages,
-        scrub_bytes_per_second: config.storage.scrub_bytes_per_second,
-        storage_feature_level: config.storage.feature_level,
-        require_management_fence_sync: config.security.console_management_enabled,
-    })?);
+    let broker = Arc::new(Broker::open(config.broker_config())?);
     tracing::info!(
         io_uring_enabled = config.storage.io_uring_enabled,
         "storage I/O initialized"
@@ -167,7 +136,11 @@ async fn main() -> anyhow::Result<()> {
         initially_pressured,
     ));
     let mut storage_health_task = tokio::spawn(monitor_storage_health(Arc::clone(&broker)));
-    let mut ttl_expiration_task = tokio::spawn(run_ttl_expiration(Arc::clone(&broker)));
+    let mut ttl_expiration_task = tokio::spawn(run_ttl_expiration(
+        Arc::clone(&broker),
+        std::time::Duration::from_millis(config.queue.ttl_scan_interval_ms),
+        config.queue.ttl_topics_per_tick,
+    ));
 
     let (completed_task, terminal_result) = tokio::select! {
         result = &mut tcp_task => (Some(RuntimeTask::Tcp), unexpected_task_exit("TCP", result)),
@@ -325,13 +298,17 @@ async fn monitor_storage_health(broker: Arc<Broker>) -> anyhow::Result<()> {
     }
 }
 
-async fn run_ttl_expiration(broker: Arc<Broker>) -> anyhow::Result<()> {
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+async fn run_ttl_expiration(
+    broker: Arc<Broker>,
+    interval: std::time::Duration,
+    topics_per_tick: usize,
+) -> anyhow::Result<()> {
+    let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         let reports = broker
-            .expire_due_topics(128)
+            .expire_due_topics(topics_per_tick)
             .await
             .context("expire due Topic messages")?;
         log_ttl_discards(reports);

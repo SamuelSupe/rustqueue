@@ -9,6 +9,55 @@ fn example_configuration_is_valid() {
 }
 
 #[test]
+fn broker_tuning_reaches_the_queue_and_rejects_invalid_limits() {
+    let config: Config = toml::from_str(
+        r#"
+        [queue]
+        max_channels_per_topic = 2048
+        max_fetch_messages = 128
+        fetch_wait_ms = 1750
+        publish_group_max_requests = 23
+        publish_group_max_bytes = 65536
+        publish_group_delay_micros = 0
+        channel_group_max_requests = 77
+        channel_group_delay_micros = 345
+        dead_letter_naming = "legacy"
+        [storage]
+        payload_read_workers = 24
+    "#,
+    )
+    .unwrap();
+    config.validate().unwrap();
+    let broker = config.broker_config();
+    assert_eq!(broker.max_channels_per_topic, 2048);
+    assert_eq!(broker.max_fetch_messages, 128);
+    assert_eq!(broker.fetch_wait_limit, Duration::from_millis(1750));
+    assert_eq!(broker.publish_group_max_requests, 23);
+    assert_eq!(broker.publish_group_max_bytes, 65536);
+    assert_eq!(broker.publish_group_delay, Duration::ZERO);
+    assert_eq!(broker.channel_group_max_requests, 77);
+    assert_eq!(broker.channel_group_delay, Duration::from_micros(345));
+    assert_eq!(broker.payload_read_workers, 24);
+
+    for invalid in [
+        "queue.max_channels_per_topic = 0",
+        "queue.max_fetch_messages = 0",
+        "queue.fetch_wait_ms = 3600001",
+        "queue.channel_group_delay_micros = 1000001",
+        "queue.ttl_scan_interval_ms = 0",
+        "queue.ttl_topics_per_tick = 0",
+        "storage.disk_poll_interval_ms = 0",
+        "storage.gc_interval_ms = 0",
+        "storage.gc_topics_per_tick = 65537",
+        "storage.payload_read_workers = 257",
+        "queue.dead_letter_naming = 'unknown'",
+    ] {
+        let config: Config = toml::from_str(invalid).unwrap();
+        assert!(config.validate().is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
 fn io_uring_configuration_is_opt_in_and_linux_only() {
     let config: Config = toml::from_str("[storage]\nio_uring_enabled = true").unwrap();
     assert!(config.storage.io_uring_enabled);

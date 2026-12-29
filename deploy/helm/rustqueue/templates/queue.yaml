@@ -8,6 +8,22 @@
 {{- if and .Values.queue.kodoCompatibility.enabled (ne .Values.queue.publishAckMode "durable") }}
 {{- fail "queue.kodoCompatibility.enabled requires queue.publishAckMode=durable" }}
 {{- end }}
+{{- if .Values.queue.kodoCompatibility.enabled }}
+{{- if (default dict .Values.queue.clientTls).required }}
+{{- fail "Kodo Gateway cannot negotiate the TLS required by queue.clientTls.required" }}
+{{- end }}
+{{- if .Values.queue.authHttpAddresses }}
+{{- fail "Kodo Gateway cannot send the NSQ AUTH required by queue.authHttpAddresses" }}
+{{- end }}
+{{- end }}
+{{- if and .Values.queue.deadLetterNaming (not (has .Values.queue.deadLetterNaming (list "auto" "legacy"))) }}
+{{- fail "queue.deadLetterNaming must be auto or legacy" }}
+{{- end }}
+{{- range $key, $_ := .Values.queue.brokerTuning }}
+{{- if not (has $key (list "maxChannelsPerTopic" "messageRetentionSeconds" "publishGroupMaxRequests" "publishGroupMaxBytes" "publishGroupDelayMicros" "channelGroupMaxRequests" "channelGroupDelayMicros" "payloadReadWorkers" "maxFetchMessages" "fetchWaitMs" "diskPollIntervalMs" "gcIntervalMs" "gcTopicsPerTick" "ttlScanIntervalMs" "ttlTopicsPerTick")) }}
+{{- fail (printf "unsupported queue.brokerTuning property %s" $key) }}
+{{- end }}
+{{- end }}
 apiVersion: rustqueue.io/v1
 kind: RustQueue
 metadata:
@@ -111,6 +127,17 @@ spec:
   {{- end }}
   {{- if hasKey .Values.queue "deadLetterSuffix" }}
   deadLetterSuffix: {{ .Values.queue.deadLetterSuffix | quote }}
+  {{- end }}
+  {{- with .Values.queue.deadLetterNaming }}
+  deadLetterNaming: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.queue.brokerTuning }}
+  brokerTuning:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with .Values.queue.discovery }}
+  discovery:
+    {{- toYaml . | nindent 4 }}
   {{- end }}
   {{- with pick .Values.queue "clientTls" "authHttpAddresses" "networkPolicy" }}
     {{- toYaml . | nindent 2 }}

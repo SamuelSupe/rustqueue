@@ -8,6 +8,7 @@ use k8s_openapi::api::core::v1::Service;
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use k8s_openapi::api::policy::v1::PodDisruptionBudget;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
+use rustqueue_telemetry::routing::kodo::{METRICS_HTTP_PORT, STATS_HTTP_PORTS, TCP_PORTS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
@@ -54,13 +55,13 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
         "spec": {
             "selector": gateway_labels,
             "ports": [
-                {"name": "tcp-0", "port": 4150, "targetPort": "tcp"},
-                {"name": "tcp-1", "port": 4152, "targetPort": "tcp"},
-                {"name": "tcp-2", "port": 4153, "targetPort": "tcp"},
-                {"name": "http-0", "port": 4151, "targetPort": "http-0"},
-                {"name": "http-1", "port": 4154, "targetPort": "http-1"},
-                {"name": "http-2", "port": 4155, "targetPort": "http-2"},
-                {"name": "metrics", "port": 4160, "targetPort": "metrics"}
+                {"name": "tcp-0", "port": TCP_PORTS[0], "targetPort": "tcp"},
+                {"name": "tcp-1", "port": TCP_PORTS[1], "targetPort": "tcp"},
+                {"name": "tcp-2", "port": TCP_PORTS[2], "targetPort": "tcp"},
+                {"name": "http-0", "port": STATS_HTTP_PORTS[0], "targetPort": "http-0"},
+                {"name": "http-1", "port": STATS_HTTP_PORTS[1], "targetPort": "http-1"},
+                {"name": "http-2", "port": STATS_HTTP_PORTS[2], "targetPort": "http-2"},
+                {"name": "metrics", "port": METRICS_HTTP_PORT, "targetPort": "metrics"}
             ]
         }
     }))?;
@@ -72,8 +73,8 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
             "publishNotReadyAddresses": true,
             "selector": gateway_labels,
             "ports": [
-                {"name": "tcp", "port": 4150, "targetPort": "tcp"},
-                {"name": "http-0", "port": 4151, "targetPort": "http-0"}
+                {"name": "tcp", "port": TCP_PORTS[0], "targetPort": "tcp"},
+                {"name": "http-0", "port": STATS_HTTP_PORTS[0], "targetPort": "http-0"}
             ]
         }
     }))?;
@@ -117,11 +118,11 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                         "imagePullPolicy": input.cluster.spec.image_pull_policy,
                         "command": ["rustqueue-proxy"],
                         "ports": [
-                            {"name": "tcp", "containerPort": 4150},
-                            {"name": "http-0", "containerPort": 4151},
-                            {"name": "http-1", "containerPort": 4154},
-                            {"name": "http-2", "containerPort": 4155},
-                            {"name": "metrics", "containerPort": 4160}
+                            {"name": "tcp", "containerPort": TCP_PORTS[0]},
+                            {"name": "http-0", "containerPort": STATS_HTTP_PORTS[0]},
+                            {"name": "http-1", "containerPort": STATS_HTTP_PORTS[1]},
+                            {"name": "http-2", "containerPort": STATS_HTTP_PORTS[2]},
+                            {"name": "metrics", "containerPort": METRICS_HTTP_PORT}
                         ],
                         "env": env,
                         "volumeMounts": [{"name": "auth", "mountPath": "/run/secrets/rustqueue", "readOnly": true}],
@@ -179,17 +180,17 @@ pub(super) fn build(input: BuildInput<'_>) -> anyhow::Result<KodoResources> {
                 {
                     "from": [allowed_peer],
                     "ports": [
-                        {"protocol": "TCP", "port": 4150},
-                        {"protocol": "TCP", "port": 4152},
-                        {"protocol": "TCP", "port": 4153},
-                        {"protocol": "TCP", "port": 4151},
-                        {"protocol": "TCP", "port": 4154},
-                        {"protocol": "TCP", "port": 4155}
+                        {"protocol": "TCP", "port": TCP_PORTS[0]},
+                        {"protocol": "TCP", "port": TCP_PORTS[1]},
+                        {"protocol": "TCP", "port": TCP_PORTS[2]},
+                        {"protocol": "TCP", "port": STATS_HTTP_PORTS[0]},
+                        {"protocol": "TCP", "port": STATS_HTTP_PORTS[1]},
+                        {"protocol": "TCP", "port": STATS_HTTP_PORTS[2]}
                     ]
                 },
                 {
                     "from": metrics_from,
-                    "ports": [{"protocol": "TCP", "port": 4160}]
+                    "ports": [{"protocol": "TCP", "port": METRICS_HTTP_PORT}]
                 }
             ]
         }

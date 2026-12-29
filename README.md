@@ -14,14 +14,14 @@
 [Kubernetes operations](docs/operations/kubernetes.md) ·
 [Disaster recovery](docs/operations/disaster-recovery.md) ·
 [Console operations](docs/operations/console.md) ·
-[v0.12.1 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.1)
+[v0.12.2 release](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.2)
 
-RustQueue 0.12.1 is a Kubernetes-native, NSQ V2-compatible message queue for
+RustQueue 0.12.2 is a Kubernetes-native, NSQ V2-compatible message queue for
 trusted internal networks. It is written in Rust and uses a deliberately
 simple share-nothing model: each Broker owns one durable RWO PVC, while
 Kubernetes provides scheduling, rollout and discovery.
 
-> Current release: [v0.12.1](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.1).
+> Current release: [v0.12.2](https://github.com/SamuelSupe/rustqueue/releases/tag/v0.12.2).
 > RustQueue is a production candidate for workloads that accept single-PVC
 > durability and at-least-once delivery. It does not replicate messages between
 > Brokers and is not an HA replacement for a replicated log.
@@ -48,53 +48,50 @@ messages stored on that Broker are lost. Configure disk pressure protection,
 monitor the exported metrics, and choose PVC/storage failure policies that fit
 your workload before deploying to production.
 
-## What's new in 0.12.1
+## What's new in 0.12.2
 
-- **Comprehensive security & authentication hardening.** Broker HTTP `:4151`
-  now supports dual-mode plaintext and TLS/mTLS enforcement on client
-  data-plane routes (`/pub`, `/mpub`, `/v1/ws/topics/{topic}`), external AUTH
-  and fail-closed admin/stats authentication, continuous NSQ TCP AUTH TTL
-  revalidation, decompression-bomb protection, strict Discovery/Proxy SSRF and
-  route allowlist hardening, and Console fail-closed management caller
-  authentication (`console.auth.*`) with rate-limited unlocks.
-- **Core storage, queue & control-plane stability.** Hardened format-v7
-  segment recovery and `.rqidx` fallback, fixed deferred-scan rewind and
-  level-1 record-size validation, prevented worker exhaustion and crash-time
-  retry-budget burn, fixed Operator PVC resize classification, NetworkPolicy
-  composition, status patch idempotency, and least-privilege ServiceAccount
-  mounts, and bounded Console/CLI snapshot memory and UI topic pagination.
-- **Dependency & supply-chain hardening.** Resolved RustSec and Console UI
-  advisories across Rust and pnpm lockfiles, removed `serde_yaml`/
-  `unsafe-libyaml`, and pinned multi-architecture OCI base-image digests in
-  `Dockerfile`, `Dockerfile.runtime`, and `Dockerfile.operator`.
+- **Safe management retries.** Brokers keep completed operation IDs on disk
+  beyond the last 8,192 results. Retrying a completed `Empty` after a restart
+  preserves messages published since the original operation.
+- **Predictable retries and dead letters.** A limit of 1 now permits one
+  delivery. The default of 16 permits 16. New routes that would share a
+  dead-letter name get distinct destinations, while existing destinations
+  keep their subscriptions.
+- **Broker and Discovery tuning.** Configure Channel capacity, fetch and
+  commit batches, reader threads, maintenance intervals, and Discovery
+  polling. The managed HTTP Proxy follows the Broker body limit.
+- **Operations and Kodo.** The Operator accounts for distinct scheduling
+  domains. Console shows configured time windows and more accurate latency
+  bounds. Kodo keeps its three-Gateway layout and 100 MiB message ceiling.
 
-See the [v0.12.1 release notes](docs/releases/v0.12.1.md), the
-[v0.12.0 1.0 API graduation notes](docs/releases/v0.12.0.md), and the
-[optional io_uring configuration](docs/architecture/io-uring.md).
+Before upgrading, review the [0.12.2 release notes](docs/releases/v0.12.2.md)
+for CRD installation, DLQ naming and rollback limits. See the
+[Helm settings](docs/operations/kubernetes.md#broker-and-discovery-tuning)
+or the [standalone configuration](rustqueue.example.toml) for defaults.
 
-## Download 0.12.1
+## Download 0.12.2
 
-RustQueue 0.12.1 ships multi-architecture container images (`linux/amd64`,
+RustQueue 0.12.2 ships multi-architecture container images (`linux/amd64`,
 `linux/arm64`) on GHCR, an OCI Helm chart, native Linux binary archives,
 source, and a checksum manifest.
 
 | Asset | Contents |
 | --- | --- |
-| `ghcr.io/samuelsupe/rustqueue:0.12.1` | Multi-arch runtime image (Broker, Discovery, Proxy, Console, CLI) |
-| `ghcr.io/samuelsupe/rustqueue-operator:0.12.1` | Multi-arch Kubernetes Operator image |
-| `oci://ghcr.io/samuelsupe/charts/rustqueue` | OCI Helm Chart (`--version 0.12.1`) |
-| `rustqueue-0.12.1-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI, license and example configuration |
-| `rustqueue-0.12.1-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI, license and example configuration |
-| `rustqueue-0.12.1-source.tar.gz` | Source archive for the tagged commit |
-| `rustqueue-0.12.1.tgz` | Helm Chart archive |
-| `SHA256SUMS-0.12.1` | SHA-256 checksums for every downloadable archive |
+| `ghcr.io/samuelsupe/rustqueue:0.12.2` | Multi-arch runtime image (Broker, Discovery, Proxy, Console, CLI) |
+| `ghcr.io/samuelsupe/rustqueue-operator:0.12.2` | Multi-arch Kubernetes Operator image |
+| `oci://ghcr.io/samuelsupe/charts/rustqueue` | OCI Helm Chart (`--version 0.12.2`) |
+| `rustqueue-0.12.2-linux-x86_64.tar.gz` | Linux x86_64 binaries, Console UI, license and example configuration |
+| `rustqueue-0.12.2-linux-aarch64.tar.gz` | Linux ARM64 binaries, Console UI, license and example configuration |
+| `rustqueue-0.12.2-source.tar.gz` | Source archive for the tagged commit |
+| `rustqueue-0.12.2.tgz` | Helm Chart archive |
+| `SHA256SUMS-0.12.2` | SHA-256 checksums for every downloadable archive |
 
 ```sh
 arch="$(uname -m)"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.1/rustqueue-0.12.1-linux-${arch}.tar.gz"
-curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.1/SHA256SUMS-0.12.1"
-sha256sum --check --ignore-missing SHA256SUMS-0.12.1
-tar -xzf "rustqueue-0.12.1-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.2/rustqueue-0.12.2-linux-${arch}.tar.gz"
+curl -LO "https://github.com/SamuelSupe/rustqueue/releases/download/v0.12.2/SHA256SUMS-0.12.2"
+sha256sum --check --ignore-missing SHA256SUMS-0.12.2
+tar -xzf "rustqueue-0.12.2-linux-${arch}.tar.gz"
 ```
 
 ## Architecture
@@ -117,21 +114,26 @@ operator -> eligible nodes -> StatefulSet ordinal + retained RWO PVC
   passed local segment `fsync`. `write_ack` returns after append but delays
   consumption until background fsync; `nsq_relaxed` returns and exposes the
   append immediately. Both relaxed modes can lose their unsynced tail.
-- Concurrent publishes to one topic use a bounded group commit (up to 64
-  requests or 8 MiB, with at most 1 ms coalescing delay) and all wait for the
-  same durable boundary before receiving `OK`.
+- The default publish group collects up to 64 requests or 8 MiB with up to
+  1 ms coalescing delay. A larger valid request runs alone. In durable mode
+  the group waits for the same sync before receiving `OK`.
 - Per-topic publish and channel-commit workers retire after 60 idle seconds.
   The defaults cap durable topics at 10,000 and each worker class at 1,024;
   exhausted capacity returns retryable HTTP `429` instead of growing tasks and
   memory without bound.
 - IDs are durably reserved in blocks, so restarts may create harmless gaps but
   never reuse a broker-scoped message ID.
-- Concurrent `FIN` and `REQ` for one topic share a bounded group commit (up to
-  1,024 requests with at most 1 ms coalescing delay). The Topic state lock is
+- Concurrent `FIN` and `REQ` for one topic share a bounded group commit (by
+  default 1,024 requests with at most 1 ms coalescing delay). The Topic state lock is
   released during the WAL `fsync`, while an independent gate serializes durable
   Channel mutations. A successful response has passed every affected local
   channel WAL `fsync`.
 - Delivery is at least once. A restart redelivers messages without durable FIN.
+- For reliable TCP delivery, `max_delivery_attempts = 16` allows all 16
+  attempts before the next retry moves to a dead-letter queue. Previous
+  releases allowed 15. The default `auto` naming keeps simple destinations and
+  isolates ambiguous new names. See [DLQ migration and legacy naming](docs/architecture/share-nothing-v7.md#44-dlq)
+  before upgrading consumers that subscribe to dotted DLQ names.
 - The broker PVC is the only copy; permanent PVC loss loses its messages.
 - Topics and channels are broker-local. Lookup consumers union all owners.
 - Normal GC retains every message accepted while no durable Channel exists,
@@ -167,8 +169,8 @@ operator -> eligible nodes -> StatefulSet ordinal + retained RWO PVC
   REQ deadlines remain durable. Each Channel indexes them by deadline so
   consumers can fetch ready messages while earlier messages await retry.
   Publish admission follows the configured PVC watermarks.
-- GC locates retention boundaries by monotonic indexes instead of rescanning a
-  full backlog every five seconds. A normal tick rotates across at most 128
+- GC uses monotonic indexes to locate retention boundaries. By default a
+  pass runs every five seconds and rotates across at most 128
   Topics, and it seals an active segment only when that whole tail is already
   reclaimable. Scrub snapshots immutable files under the Topic lock, then
   verifies them lock-free with a default 64 MiB/s I/O limit.
@@ -398,12 +400,14 @@ Prerequisites:
 kubectl label node worker-1 rustqueue.io/eligible=true
 
 helm install rustqueue oci://ghcr.io/samuelsupe/charts/rustqueue \
-  --version 0.12.1 \
+  --version 0.12.2 \
   --namespace rustqueue --create-namespace \
   --set queue.storageClassName=ssd-rwo
 ```
 
-For existing 0.11.x clusters, [apply the new CRDs before upgrading Helm](docs/operations/disaster-recovery.md#upgrade-to-0120).
+For existing clusters, [apply the 0.12.2 CRDs](docs/releases/v0.12.2.md#upgrading)
+before upgrading Helm. Clusters on 0.11.x also need the
+[0.12.0 API migration steps](docs/operations/disaster-recovery.md#upgrade-to-0120).
 The producer endpoints are exposed by the proxy Service. Consumers should use
 both discovery replicas as lookupd endpoints. The generated runtime Secret is
 internal; set `queue.registrySecretName` to use a pre-created Secret containing
@@ -420,6 +424,10 @@ Kodo compatibility is implemented entirely by RustQueue as a separate,
 default-off deployment profile. Kodo continues to use RustQueue Discovery:
 `/nodes` returns publish Gateways and `/lookup` returns consumer-facing Broker
 owners.
+
+The Gateway publishes over plain NSQ TCP. Helm and the Operator reject
+this profile with required Broker TLS or external NSQ AUTH. Optional TLS
+for other clients remains supported.
 
 ```sh
 helm upgrade --install rustqueue deploy/helm/rustqueue \
@@ -705,7 +713,7 @@ handle is isolated, readiness is withdrawn, and the broker exits so Kubernetes
 can restart it through normal tail recovery. Payload reader leases also prevent
 GC, protective eviction, or topic deletion from racing an active disk read.
 
-The producer proxy defaults to 10,000 simultaneous TCP connections, a 64 MiB
+The standalone producer proxy defaults to 10,000 simultaneous TCP connections, a 64 MiB
 request-body limit, a 512 MiB node-wide in-flight HTTP body budget, and a
 jittered 300-second TCP tunnel lifetime. A zero lifetime disables rotation.
 Override them with `RUSTQUEUE_PROXY_MAX_CONNECTIONS`,
@@ -714,10 +722,11 @@ Override them with `RUSTQUEUE_PROXY_MAX_CONNECTIONS`,
 `RUSTQUEUE_PROXY_TCP_COMMAND_TIMEOUT_MS`, and
 `RUSTQUEUE_PROXY_TCP_MAX_CONNECTION_AGE_SECONDS`.
 
-Discovery gives every Kubernetes EndpointSlice list an explicit 1.5-second
-deadline. Override it with `RUSTQUEUE_ENDPOINT_SLICE_TIMEOUT_MS`; timeouts are
-reported by `rustqueue_discovery_endpoint_slice_timeouts_total` and stale
-Broker observations still expire after five seconds.
+The Operator aligns the HTTP Proxy body limit with the Broker. Discovery
+defaults to a two-second poll, a 1.5-second EndpointSlice deadline and a
+five-second expiry. See [Broker and Discovery tuning](docs/operations/kubernetes.md#broker-and-discovery-tuning)
+for Helm overrides and [rustqueue.example.toml](rustqueue.example.toml)
+for standalone Broker settings.
 
 ## Local HTTP endpoints
 
@@ -726,6 +735,12 @@ Compatible endpoints:
 - `/pub`, `/mpub`, `/stats`, `/ping`, `/info`
 - `/topic/create|delete|empty|pause|unpause`
 - `/channel/create|delete|empty|pause|unpause`
+
+`/ping` remains a liveness probe returning `200 OK` during drain. Its
+`X-RustQueue-Readiness` header and the JSON stats `health` field report
+readiness failures. Use `/v1/health` for a readiness status code. NSQ Topic
+depth stays zero because there is no intermediate Topic queue. Read Channel
+depth for consumer backlog.
 
 In the Kodo compatibility profile, automatic `/channel/delete` cleanup is
 intentionally fail-closed. Use RustQueue's authenticated native management
@@ -748,6 +763,10 @@ Native broker endpoints:
 - `POST /v1/manage/fences/sync` (console token, only when enabled)
 - `POST /v1/storage/scrub`
 - `GET /metrics`
+
+Native management retries use a durable operation ID. Back up the entire
+Broker data directory, including `management-operations.json` and the
+[archived receipts](docs/architecture/share-nothing-v7.md#4-format-v7-storage).
 
 Queue statistics can wait for an in-progress disk sync while the Broker
 continues to answer readiness probes. See
@@ -830,6 +849,8 @@ The on-disk layout is:
 /data/FORMAT
 /data/COMPATIBILITY
 /data/broker.meta
+/data/management-operations.json
+/data/management-receipts/       # completed management operations outside the hot set
 /data/topics/<hex-topic>/manifest
 /data/topics/<hex-topic>/segments/*.rqlog
 /data/topics/<hex-topic>/segments/*.rqidx  # sealed-segment recovery metadata

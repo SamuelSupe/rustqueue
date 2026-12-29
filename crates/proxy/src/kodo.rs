@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const EXPECTED_BROKERS: usize = 3;
+use rustqueue_telemetry::routing::kodo::{stats_shard, SHARDS as EXPECTED_BROKERS};
 const MAX_STATS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STATS_AGGREGATE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STATS_BACKENDS_PER_SHARD: usize = 16;
@@ -144,6 +144,7 @@ pub(crate) async fn stats(
     };
     let path = force_json_stats(path_and_query);
     let mut aggregate_bytes = 0usize;
+    let mut reasons = std::collections::BTreeSet::new();
     for backend in backends {
         let mut request = client.get(format!("{}{path}", backend.http_origin()));
         if let Some(token) = registry_token.as_deref() {
@@ -179,10 +180,16 @@ pub(crate) async fn stats(
                 return unavailable("broker stats aggregate is too large");
             }
         };
+        if !stats.health.is_empty() && stats.health != "OK" {
+            reasons.insert(stats.health);
+        }
         if stats.start_time > 0 {
             aggregate.start_time = aggregate.start_time.min(stats.start_time);
         }
         merge_topics(&mut aggregate.topics, stats.topics);
+    }
+    if !reasons.is_empty() {
+        aggregate.health = reasons.into_iter().collect::<Vec<_>>().join(",");
     }
     if aggregate.start_time == i64::MAX {
         aggregate.start_time = unix_seconds();
@@ -329,9 +336,7 @@ fn sharded_backends(pool: &BackendPool, ordinal: usize, maximum: usize) -> Optio
     if ordinal >= EXPECTED_BROKERS {
         return Some(Vec::new());
     }
-    pool.matching_bounded(maximum, |backend| {
-        backend.node_id.saturating_sub(1) % EXPECTED_BROKERS as u64 == ordinal as u64
-    })
+    pool.matching_bounded(maximum, |backend| stats_shard(backend.node_id) == ordinal)
 }
 
 fn complete_sharded_backend(pool: &BackendPool, ordinal: usize) -> Option<Backend> {
@@ -589,6 +594,55 @@ mod tests {
         );
         assert!(sharded_backends(&pool, 0, 2).is_none());
         assert!(sharded_backend(&pool, 0).is_none());
+    }
+
+    #[tokio::test]
+    async fn stats_preserve_non_ready_reasons_during_shard_transitions() {
+        let config = KodoConfig {
+            ordinal: 0,
+            cleanup_enabled: false,
+            cleanup_token: None,
+            registry_token: None,
+        };
+        let pool = BackendPool::default();
+        let client = reqwest::Client::new();
+        let mut backends = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        for (node_id, health, expected) in [
+            (1, "OK", "OK"),
+            (4, "disk_pressure", "disk_pressure"),
+            (7, "OK", "disk_pressure"),
+            (10, "draining", "disk_pressure,draining"),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let address = listener.local_addr().unwrap();
+            tasks.spawn(async move {
+                let router = Router::new().route(
+                    "/stats",
+                    get(move || async move {
+                        Json(json!({"health": health, "topics": [{"name": "events", "depth": 1}]}))
+                    }),
+                );
+                axum::serve(listener, router).await.unwrap();
+            });
+            backends.push(Backend {
+                broadcast_address: address.ip().to_string(),
+                tcp_port: 4150,
+                http_port: address.port(),
+                node_id,
+            });
+            pool.replace(backends.clone());
+            let response = stats(&config, &pool, &client, "/stats").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), MAX_STATS_BYTES)
+                .await
+                .unwrap();
+            let result: StatsResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(result.health, expected);
+            assert_eq!(result.topics[0].depth, backends.len() as u64);
+        }
     }
 
     #[tokio::test]

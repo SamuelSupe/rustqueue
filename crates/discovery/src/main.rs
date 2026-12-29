@@ -1,8 +1,9 @@
 use clap::Parser;
 use rustqueue_discovery::{
-    is_valid_broadcast_address, run_refresh_loop_with_shutdown, serve_with_shutdown, Directory,
-    RefreshConfig,
+    is_valid_broadcast_address, run_refresh_loop_with_registry_timeouts, serve_named_with_shutdown,
+    Directory, RefreshConfig,
 };
+use rustqueue_telemetry::routing::{discovery, kodo};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,14 +27,26 @@ struct Cli {
         default_value = "0.0.0.0:4161"
     )]
     address: SocketAddr,
+    #[arg(long, env = "RUSTQUEUE_DISCOVERY_BROADCAST_ADDRESS", default_value = rustqueue_discovery::DEFAULT_BROADCAST_ADDRESS)]
+    broadcast_address: String,
     #[arg(long, env = "RUSTQUEUE_BROKER_HTTP_PORT", default_value_t = 4151)]
     broker_http_port: u16,
     #[arg(
         long,
         env = "RUSTQUEUE_ENDPOINT_SLICE_TIMEOUT_MS",
-        default_value_t = 1500
+        default_value_t = discovery::ENDPOINT_SLICE_TIMEOUT_MS
     )]
     endpoint_slice_timeout_ms: u64,
+    #[arg(long, env = "RUSTQUEUE_DISCOVERY_POLL_INTERVAL_MS", default_value_t = discovery::POLL_INTERVAL_MS)]
+    poll_interval_ms: u64,
+    #[arg(long, env = "RUSTQUEUE_DISCOVERY_STALE_AFTER_MS", default_value_t = discovery::STALE_AFTER_MS)]
+    stale_after_ms: u64,
+    #[arg(long, env = "RUSTQUEUE_DISCOVERY_REGISTRY_CONNECT_TIMEOUT_MS", default_value_t = discovery::REGISTRY_CONNECT_TIMEOUT_MS)]
+    registry_connect_timeout_ms: u64,
+    #[arg(long, env = "RUSTQUEUE_DISCOVERY_REGISTRY_TIMEOUT_MS", default_value_t = discovery::REGISTRY_TIMEOUT_MS)]
+    registry_timeout_ms: u64,
+    #[arg(long, env = "RUSTQUEUE_DISCOVERY_MAX_PARALLEL_POLLS", default_value_t = discovery::MAX_PARALLEL_POLLS)]
+    max_parallel_polls: usize,
     #[arg(long, env = "RUSTQUEUE_REGISTRY_TOKEN_FILE")]
     registry_token_file: Option<PathBuf>,
     #[arg(
@@ -63,9 +76,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let cli = Cli::parse();
-    if cli.endpoint_slice_timeout_ms == 0 {
-        anyhow::bail!("EndpointSlice timeout must be greater than zero");
-    }
     if cli.broker_http_port == 0 {
         anyhow::bail!("broker HTTP port must be greater than zero");
     }
@@ -100,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
             cli.kodo_gateway_address
                 .map(|address| {
                     let address = address.trim().to_owned();
-                    (0..3)
+                    (0..kodo::SHARDS)
                         .map(|ordinal| {
                             rustqueue_discovery::Producer::gateway(address.clone(), ordinal)
                         })
@@ -111,23 +121,26 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut refresh = Box::pin(run_refresh_loop_with_shutdown(
+    let mut refresh = Box::pin(run_refresh_loop_with_registry_timeouts(
         directory.clone(),
         RefreshConfig {
             namespace: cli.namespace,
             service_name: cli.broker_service,
             fallback_http_port: cli.broker_http_port,
-            poll_interval: Duration::from_secs(2),
+            poll_interval: Duration::from_millis(cli.poll_interval_ms),
             endpoint_slice_timeout: Duration::from_millis(cli.endpoint_slice_timeout_ms),
-            stale_after: Duration::from_secs(5),
+            stale_after: Duration::from_millis(cli.stale_after_ms),
             registry_token_file: cli.registry_token_file,
-            max_parallel_polls: 128,
+            max_parallel_polls: cli.max_parallel_polls,
         },
         shutdown_rx.clone(),
+        Duration::from_millis(cli.registry_connect_timeout_ms),
+        Duration::from_millis(cli.registry_timeout_ms),
     ));
     let mut http_shutdown = shutdown_rx.clone();
-    let mut api = Box::pin(serve_with_shutdown(
+    let mut api = Box::pin(serve_named_with_shutdown(
         cli.address,
+        cli.broadcast_address,
         directory,
         cli.websocket_allowed_origins,
         async move {

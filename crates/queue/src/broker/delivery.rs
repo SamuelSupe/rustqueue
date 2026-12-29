@@ -35,6 +35,7 @@ impl Broker {
         let handle = self.topic(topic)?;
         let mut wake = handle.wake.subscribe();
         let timeout = timeout.unwrap_or(self.inner.config.message_timeout);
+        let max_messages = max_messages.clamp(1, self.inner.config.max_fetch_messages);
         let max_bytes = max_bytes
             .max(1)
             .min(self.inner.delivery_budget.max_payload_bytes());
@@ -43,19 +44,26 @@ impl Broker {
                 topic,
                 Arc::clone(&handle),
                 channel,
-                max_messages.clamp(1, 64),
+                max_messages,
                 max_bytes,
                 timeout,
             )
             .await?;
         if batch.is_empty() && !wait.is_zero() {
-            let _ = tokio::time::timeout(wait.min(Duration::from_secs(1)), wake.changed()).await;
+            // A DPUB or REQ becoming ready does not itself send a Topic signal.
+            let mut wait = wait.min(self.inner.config.fetch_wait_limit);
+            if let Some(deadline) = batch.next_deferred_at_ms {
+                wait = wait.min(Duration::from_millis(
+                    deadline.saturating_sub(now_ms()).max(0) as u64,
+                ));
+            }
+            let _ = tokio::time::timeout(wait, wake.changed()).await;
             batch = self
                 .reserve_deliveries(
                     topic,
                     Arc::clone(&handle),
                     channel,
-                    max_messages.clamp(1, 64),
+                    max_messages,
                     max_bytes,
                     timeout,
                 )
@@ -64,8 +72,11 @@ impl Broker {
         if batch.is_empty() {
             return Ok(DeliveryBatch::new(Vec::new(), DeliveryGuard::empty()));
         }
-        let bytes = batch.payload_bytes();
-        let hold = self.inner.delivery_budget.acquire(bytes).await?;
+        let hold = self
+            .inner
+            .delivery_budget
+            .acquire(batch.payload_bytes)
+            .await?;
         let lease = self.inner.payload_reader.retain(batch.payloads());
         let (bodies, hold) = match self
             .inner
@@ -130,12 +141,17 @@ impl Broker {
                 let request = topic_state.reserve_batch(
                     channel,
                     &mut batch.items,
-                    (max_messages, max_bytes),
+                    (max_messages, max_bytes.saturating_sub(batch.payload_bytes)),
                     timeout,
                     &self.inner.delivery_budget,
                     loaded.take().as_ref(),
                 )?;
-                let mut paths: Vec<_> = batch.items[start..]
+                let appended = &batch.items[start..];
+                batch.payload_bytes += appended
+                    .iter()
+                    .map(|item| item.payload.len as usize)
+                    .sum::<usize>();
+                let mut paths: Vec<_> = appended
                     .iter()
                     .map(|item| item.payload.path.as_ref().clone())
                     .collect();
@@ -146,7 +162,12 @@ impl Broker {
                         .path_leases
                         .push(self.inner.payload_reader.retain_paths(paths));
                 }
-                let Some(request) = request else { break };
+                let Some(request) = request else {
+                    if batch.is_empty() {
+                        batch.next_deferred_at_ms = topic_state.next_deferred_at_ms(channel);
+                    }
+                    break;
+                };
                 let lease = self
                     .inner
                     .payload_reader
@@ -186,6 +207,8 @@ struct ReservedBatch {
     handle: Arc<TopicHandle>,
     channel: String,
     items: Vec<ReservedDelivery>,
+    payload_bytes: usize,
+    next_deferred_at_ms: Option<i64>,
     path_leases: Vec<PathLease>,
     armed: bool,
 }
@@ -196,6 +219,8 @@ impl ReservedBatch {
             handle,
             channel: channel.to_owned(),
             items: Vec::new(),
+            payload_bytes: 0,
+            next_deferred_at_ms: None,
             path_leases: Vec::new(),
             armed: true,
         }
@@ -203,13 +228,6 @@ impl ReservedBatch {
 
     fn is_empty(&self) -> bool {
         self.items.is_empty()
-    }
-
-    fn payload_bytes(&self) -> usize {
-        self.items
-            .iter()
-            .map(|item| item.payload.len as usize)
-            .sum()
     }
 
     fn payloads(&self) -> Vec<rustqueue_storage::PayloadRef> {

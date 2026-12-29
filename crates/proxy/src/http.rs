@@ -8,6 +8,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get};
 use axum::{Json, Router};
 use rustqueue_proxy::{parse_forward_metadata, ForwardMetadataError};
+use rustqueue_telemetry::routing::kodo::{
+    METRICS_HTTP_PORT as KODO_METRICS_HTTP_PORT, STATS_HTTP_PORTS as KODO_STATS_HTTP_PORTS,
+};
 use serde_json::json;
 use std::collections::HashSet;
 use std::future::Future;
@@ -26,8 +29,6 @@ const MAX_CONCURRENT_BACKEND_RESPONSES: usize = 32;
 const INITIAL_BODY_CHUNK_BYTES: usize = 64 * 1024;
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const KODO_STATS_HTTP_PORTS: [u16; 3] = [4151, 4154, 4155];
-const KODO_METRICS_HTTP_PORT: u16 = 4160;
 const KODO_STATS_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]

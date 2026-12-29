@@ -47,7 +47,8 @@ async fn main() -> anyhow::Result<()> {
         .timeout(Duration::from_millis(1500))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let live = Arc::new(LiveState::new(config.history_capacity));
+    let history_capacity = config.history_minutes * 60 / config.poll_interval.as_secs() as usize;
+    let live = Arc::new(LiveState::new(history_capacity));
     let mutation_lock = Arc::new(Mutex::new(()));
     let state = AppState::new(
         config.clone(),

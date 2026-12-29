@@ -32,11 +32,16 @@ max_segment_bytes = 104857600
 scrub_interval_seconds = 3600
 scrub_bytes_per_second = 67108864
 entry_cache_bytes = 67108864
+# Small values are rounded up to hold 1,024 metadata entries.
 message_index_cache_bytes = 67108864
+# Threads per pool (payload and index). Zero selects up to 16 automatically.
 payload_read_workers = 0
 payload_read_queue = 4096
 # Keep recovery/readiness clear of immediate full-volume maintenance I/O.
 maintenance_startup_delay_seconds = 30
+disk_poll_interval_ms = 1000
+gc_interval_ms = 5000
+gc_topics_per_tick = 128
 disk_high_watermark_percent = 85
 disk_low_watermark_percent = 75
 min_free_bytes = 10737418240
@@ -57,9 +62,19 @@ max_defer_ms = 3600000
 max_ack_gap = 65536
 # Durable topics and each per-topic publish/channel group-commit worker class are bounded.
 max_topics = 10000
-# Each topic accepts at most 1024 channels to bound channel WAL/index growth.
+max_channels_per_topic = 1024
 max_publish_workers = 1024
 publish_worker_idle_seconds = 60
+# Coalescing targets do not change wire limits or durability guarantees.
+publish_group_max_requests = 64
+publish_group_max_bytes = 8388608
+publish_group_delay_micros = 1000
+channel_group_max_requests = 1024
+channel_group_delay_micros = 1000
+max_fetch_messages = 64
+fetch_wait_ms = 100
+ttl_scan_interval_ms = 250
+ttl_topics_per_tick = 128
 # "durable" returns PUB success and exposes messages only after local fsync.
 # "write_ack" returns after append but exposes messages only after background fsync.
 # "nsq_relaxed" returns and exposes messages after append, before background fsync.
@@ -70,9 +85,13 @@ relaxed_sync_bytes = 8388608
 relaxed_sync_interval_ms = 10
 # Lets consumers discover a newly owning broker without losing the first messages.
 bootstrap_retention_seconds = 90
+# RELIABLE only. Age is checked on delivery, zero disables the check.
 message_retention_seconds = 0
+# Number of attempts allowed before the next retry moves to the DLQ.
 max_delivery_attempts = 16
 dead_letter_suffix = ".DLQ"
+# "auto" isolates ambiguous new names. "legacy" keeps the old dot join.
+dead_letter_naming = "auto"
 
 [limits]
 max_body_bytes = 67108864

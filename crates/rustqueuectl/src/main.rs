@@ -6,12 +6,11 @@ use k8s_openapi::api::storage::v1::StorageClass;
 use kube::api::{Api, ListParams, Patch, PatchParams};
 use kube::{Client, ResourceExt};
 use rustqueue_operator::RustQueue;
+use rustqueue_telemetry::broker_response::{BrokerResponseLimit, LIMIT_ENV};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-const MAX_BROKER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(version, about = "Operate a Kubernetes RustQueue cluster")]
@@ -25,6 +24,12 @@ struct Cli {
     namespace: String,
     #[arg(long, env = "RUSTQUEUE_NAME", default_value = "rustqueue")]
     name: String,
+    /// HTTP port of the broker Pods used by stats and scrub.
+    #[arg(long, env = "RUSTQUEUE_BROKER_HTTP_PORT", default_value_t = 4151, value_parser = clap::value_parser!(u16).range(1..))]
+    broker_http_port: u16,
+    /// Maximum JSON response per broker, in bytes (1–256 MiB).
+    #[arg(long, env = LIMIT_ENV, default_value_t = BrokerResponseLimit::default())]
+    max_broker_response_bytes: BrokerResponseLimit,
     #[command(subcommand)]
     command: Command,
 }
@@ -82,8 +87,8 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::Brokers => brokers(&client, &cli.namespace, &cli.name).await?,
         Command::Doctor { json } => doctor(&client, &cli.namespace, &cli.name, json).await?,
-        Command::Stats => fanout(&client, &cli.namespace, &cli.name, Fanout::Stats).await?,
-        Command::Scrub => fanout(&client, &cli.namespace, &cli.name, Fanout::Scrub).await?,
+        Command::Stats => fanout(&client, &cli, Fanout::Stats).await?,
+        Command::Scrub => fanout(&client, &cli, Fanout::Scrub).await?,
         Command::Maintenance { broker, action } => {
             let enabled = matches!(action, MaintenanceAction::Enable);
             patch_spec(
@@ -186,12 +191,10 @@ enum Fanout {
     Scrub,
 }
 
-async fn fanout(
-    client: &Client,
-    namespace: &str,
-    name: &str,
-    operation: Fanout,
-) -> anyhow::Result<()> {
+async fn fanout(client: &Client, cli: &Cli, operation: Fanout) -> anyhow::Result<()> {
+    let namespace = &cli.namespace;
+    let name = &cli.name;
+    let limit = cli.max_broker_response_bytes;
     let cluster = Api::<RustQueue>::namespaced(client.clone(), namespace)
         .get(name)
         .await?;
@@ -214,7 +217,7 @@ async fn fanout(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let is_scrub = matches!(operation, Fanout::Scrub);
-    let results = stream::iter(pods.into_iter().map(|pod| {
+    let mut results = stream::iter(pods.into_iter().map(|pod| {
         let http = http.clone();
         let token = token.clone();
         async move {
@@ -229,7 +232,11 @@ async fn fanout(
             } else {
                 "v1/stats"
             };
-            let url = format!("{}/{}", origin(ip), path);
+            let url = format!(
+                "{}/{}",
+                rustqueue_telemetry::http_origin(ip, cli.broker_http_port),
+                path
+            );
             let request = if is_scrub {
                 http.post(url)
             } else {
@@ -240,15 +247,16 @@ async fn fanout(
                 .send()
                 .await?
                 .error_for_status()?;
-            let response = read_json_bounded(response, MAX_BROKER_RESPONSE_BYTES).await?;
+            let response = limit
+                .read_json::<Value>(response)
+                .await
+                .with_context(|| format!("read {pod_name} {path}"))?;
             Ok::<_, anyhow::Error>((pod_name, response))
         }
     }))
-    .buffer_unordered(16)
-    .collect::<Vec<_>>()
-    .await;
+    .buffer_unordered(limit.concurrency(256 * 1024 * 1024, 16));
     let mut failed = false;
-    for result in results {
+    while let Some(result) = results.next().await {
         match result {
             Ok((pod, response)) => println!("{pod}\t{}", serde_json::to_string(&response)?),
             Err(error) => {
@@ -291,30 +299,6 @@ fn is_ready(pod: &Pod) -> bool {
                 .iter()
                 .any(|condition| condition.type_ == "Ready" && condition.status == "True")
         })
-}
-
-fn origin(ip: &str) -> String {
-    rustqueue_telemetry::http_origin(ip, 4151)
-}
-
-async fn read_json_bounded(
-    mut response: reqwest::Response,
-    max_bytes: usize,
-) -> anyhow::Result<Value> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > max_bytes as u64)
-    {
-        bail!("broker response exceeded {max_bytes} byte limit");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if body.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("broker response exceeded {max_bytes} byte limit");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).context("parse broker JSON response")
 }
 
 fn unix_nanos() -> u128 {
@@ -875,7 +859,7 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut req_buf = [0u8; 512];
             let _ = socket.read(&mut req_buf).await;
-            let payload = format!("{{\"blob\":\"{}\"}}", "a".repeat(2048));
+            let payload = format!("{{\"blob\":\"{}\"}}", "a".repeat(1024 * 1024));
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 payload.len(),
@@ -890,8 +874,22 @@ mod tests {
             .send()
             .await
             .unwrap();
-        let err = read_json_bounded(resp, 512).await.unwrap_err();
-        assert!(err.to_string().contains("byte limit"));
+        let cli = Cli::try_parse_from([
+            "rustqueuectl",
+            "--max-broker-response-bytes",
+            "1048576",
+            "--broker-http-port",
+            "14151",
+            "stats",
+        ])
+        .unwrap();
+        assert_eq!(cli.broker_http_port, 14151);
+        let err = cli
+            .max_broker_response_bytes
+            .read_json::<Value>(resp)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(LIMIT_ENV));
         let _ = server.await;
     }
 }

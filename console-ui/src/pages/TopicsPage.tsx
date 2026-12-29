@@ -2,6 +2,7 @@ import { Add } from '@carbon/icons-react';
 import { Button, Column, Grid, InlineLoading, InlineNotification, Pagination, Search, Table, TableBody, TableCell, TableContainer, TableHead, TableHeader, TableRow, Tag, Tile } from '@carbon/react';
 import { useMemo, useState } from 'react';
 import { useManagement } from '../api/useManagement';
+import { pollIntervalMs } from '../api/useSnapshot';
 import type { ManagementAction, Snapshot, Topic } from '../api/types';
 import { ConfigureTopicDialog } from '../components/ConfigureTopicDialog';
 import { CreateResourceDialog } from '../components/CreateResourceDialog';
@@ -46,7 +47,7 @@ export function TopicsPage({ snapshot, refresh }: { snapshot: Snapshot; refresh:
     void (async () => {
       try {
         await refresh();
-        await new Promise((resolve) => window.setTimeout(resolve, 2200));
+        await new Promise((resolve) => window.setTimeout(resolve, pollIntervalMs(snapshot) + 200));
         await refresh();
       } finally {
         setSettling(false);

@@ -93,14 +93,6 @@ impl PayloadReader {
             order: VecDeque::new(),
             max_files: 256,
         }));
-        let workers = if workers == 0 {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(16)
-        } else {
-            workers.min(16)
-        }
-        .max(1);
         for index in 0..workers {
             let receiver = Arc::clone(&receiver);
             let files = Arc::clone(&files);

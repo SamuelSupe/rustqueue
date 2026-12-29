@@ -1050,8 +1050,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let accepting = Arc::clone(&state.accepting);
         let server = tokio::spawn(async move {
             let app = Router::new()
+                .route("/ping", get(ping))
+                .route("/v1/health", get(health))
                 .route("/stats", get(stats))
                 .route("/v1/stats", get(native_stats))
                 .route("/lookup", get(lookup))
@@ -1105,6 +1108,22 @@ mod tests {
                 send(addr, path, None).await.starts_with("HTTP/1.1 200 "),
                 "{path}"
             );
+        }
+
+        for (ready, expected) in [(true, "OK"), (false, "draining")] {
+            accepting.store(ready, Ordering::Release);
+            let response = send(addr, "/stats?format=json", Some("reg-secret")).await;
+            let (_, body) = response.split_once("\r\n\r\n").unwrap();
+            let snapshot: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(snapshot["health"], expected);
+            let ping = send(addr, "/ping", None).await;
+            assert!(ping.starts_with("HTTP/1.1 200 ") && ping.ends_with("\r\n\r\nOK"));
+            let reason = if ready { "ready" } else { expected };
+            assert!(ping.contains(&format!("x-rustqueue-readiness: {reason}\r\n")));
+            let status = if ready { 200 } else { 503 };
+            assert!(send(addr, "/v1/health", None)
+                .await
+                .starts_with(&format!("HTTP/1.1 {status} ")));
         }
 
         let _ = shutdown_tx.send(());

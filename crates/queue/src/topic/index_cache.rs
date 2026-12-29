@@ -11,7 +11,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-const MIN_CACHE_BYTES: usize = 1024 * std::mem::size_of::<MessageMeta>();
+const MAX_PAGE_MESSAGES: usize = 1024;
+const MIN_CACHE_BYTES: usize = MAX_PAGE_MESSAGES * std::mem::size_of::<MessageMeta>();
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(super) struct PageKey {
@@ -53,10 +54,12 @@ struct CacheState {
     active_bytes: usize,
     reserved_bytes: usize,
     max_bytes: usize,
+    active_limit: usize,
     change_epoch: u64,
 }
 
 pub(crate) struct MessageIndexCache {
+    pub(super) page_messages: u64,
     state: Mutex<CacheState>,
     changed: Condvar,
     sender: SyncSender<ReadJob>,
@@ -73,38 +76,40 @@ impl MessageIndexCache {
         workers: usize,
         queue_depth: usize,
         storage_healthy: Arc<AtomicBool>,
-    ) -> Arc<Self> {
+    ) -> io::Result<Arc<Self>> {
         let (sender, receiver) = sync_channel(queue_depth.max(1));
         let receiver = Arc::new(Mutex::new(receiver));
-        let workers = if workers == 0 {
-            std::thread::available_parallelism()
-                .map_or(1, usize::from)
-                .min(16)
-        } else {
-            workers.min(16)
-        }
-        .max(1);
         for index in 0..workers {
             let receiver = Arc::clone(&receiver);
             let storage_healthy = Arc::clone(&storage_healthy);
             std::thread::Builder::new()
                 .name(format!("rustqueue-index-{index}"))
-                .spawn(move || index_worker(receiver, storage_healthy))
-                .expect("message index reader worker must start");
+                .spawn(move || index_worker(receiver, storage_healthy))?;
         }
-        Arc::new(Self {
+        // Keep one read page free without consuming the entire active-tail budget
+        // on small nodes. Pages index fixed-size records and do not affect disk layout.
+        let max_bytes = cache_bytes.max(MIN_CACHE_BYTES);
+        let page_messages =
+            MAX_PAGE_MESSAGES.min(max_bytes / 2 / std::mem::size_of::<MessageMeta>());
+        Ok(Arc::new(Self {
+            page_messages: page_messages as u64,
             state: Mutex::new(CacheState {
                 pages: HashMap::new(),
                 order: VecDeque::new(),
                 bytes: 0,
                 active_bytes: 0,
                 reserved_bytes: 0,
-                max_bytes: cache_bytes.max(MIN_CACHE_BYTES),
+                max_bytes,
+                active_limit: max_bytes - page_messages * std::mem::size_of::<MessageMeta>(),
                 change_epoch: 0,
             }),
             changed: Condvar::new(),
             sender,
-        })
+        }))
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.state.lock().max_bytes
     }
 
     pub(crate) async fn load(
@@ -198,10 +203,9 @@ impl MessageIndexCache {
             .saturating_add(state.active_bytes)
             .saturating_add(state.reserved_bytes);
         let active = state.active_bytes.saturating_add(state.reserved_bytes);
-        let active_limit = state.max_bytes.saturating_sub(MIN_CACHE_BYTES);
         let oversized_empty = state.active_bytes == 0 && state.reserved_bytes == 0;
         if (used.saturating_add(bytes) > state.max_bytes
-            || active.saturating_add(bytes) > active_limit)
+            || active.saturating_add(bytes) > state.active_limit)
             && !oversized_empty
         {
             return None;
@@ -244,7 +248,7 @@ impl MessageIndexCache {
     pub(crate) fn over_budget(&self) -> bool {
         let state = self.state.lock();
         let active = state.active_bytes.saturating_add(state.reserved_bytes);
-        active > state.max_bytes.saturating_sub(MIN_CACHE_BYTES)
+        active > state.active_limit
             || state
                 .bytes
                 .saturating_add(state.active_bytes)
@@ -410,7 +414,7 @@ mod tests {
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 
         let healthy = Arc::new(AtomicBool::new(true));
-        let cache = MessageIndexCache::new(MIN_CACHE_BYTES * 2, 1, 1, healthy);
+        let cache = MessageIndexCache::new(MIN_CACHE_BYTES * 2, 1, 1, healthy).unwrap();
         let request = PageRequest {
             key: PageKey {
                 segment: sealed,

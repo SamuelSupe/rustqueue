@@ -114,7 +114,7 @@ pub(super) async fn target_image(
                 &capabilities,
                 cluster.spec.storage_feature_level,
                 cluster.spec.max_message_bytes,
-                required_batch_bytes(cluster),
+                cluster.spec.max_body_bytes(),
                 cluster.spec.websocket.enabled,
             )
             .map_or_else(
@@ -190,7 +190,7 @@ pub(super) async fn current_brokers(
         results,
         desired,
         cluster.spec.max_message_bytes,
-        required_batch_bytes(cluster),
+        cluster.spec.max_body_bytes(),
     ))
 }
 
@@ -378,14 +378,6 @@ fn validate_report(
     Ok(())
 }
 
-fn required_batch_bytes(cluster: &RustQueue) -> usize {
-    if cluster.spec.kodo_compatibility.enabled {
-        128 * 1024 * 1024
-    } else {
-        (64 * 1024 * 1024).max(cluster.spec.max_message_bytes)
-    }
-}
-
 fn legacy_maximum_message_bytes() -> usize {
     32 * 1024 * 1024
 }
@@ -404,7 +396,7 @@ fn probe_contract(cluster: &RustQueue, image: &str) -> String {
         cluster.spec.image_pull_policy,
         cluster.spec.storage_feature_level,
         cluster.spec.max_message_bytes,
-        required_batch_bytes(cluster),
+        cluster.spec.max_body_bytes(),
         cluster.spec.websocket.enabled,
         cluster.spec.rollout.retry_nonce,
         tolerations,

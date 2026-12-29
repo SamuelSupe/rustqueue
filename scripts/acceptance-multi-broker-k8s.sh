@@ -173,6 +173,7 @@ metadata:
   name: $node
   labels:
     rustqueue.io/eligible: "true"
+    kubernetes.io/hostname: "$node"
 spec:
   taints:
     - key: rustqueue.io/capacity-only

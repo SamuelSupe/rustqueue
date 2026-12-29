@@ -10,8 +10,6 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const PAGE_MESSAGES: u64 = 1024;
-
 pub(crate) enum Lookup {
     Found(MessageMeta),
     Load(PageRequest),
@@ -185,9 +183,9 @@ impl MessageIndex {
             return Lookup::Absent;
         };
         let ordinal = position - segment.first_position;
-        let page = ordinal / PAGE_MESSAGES;
-        let first_ordinal = page * PAGE_MESSAGES;
-        let count = (segment.count - first_ordinal).min(PAGE_MESSAGES) as usize;
+        let page = ordinal / self.cache.page_messages;
+        let first_ordinal = page * self.cache.page_messages;
+        let count = (segment.count - first_ordinal).min(self.cache.page_messages) as usize;
         let key = PageKey {
             segment: segment.metadata.segment_path().to_path_buf(),
             page,
@@ -268,9 +266,10 @@ impl MessageIndex {
             let count = last - segment.first_position + 1;
             let mut ordinal = 0;
             while ordinal < count {
-                let page_index = ordinal / PAGE_MESSAGES;
-                let first_ordinal = page_index * PAGE_MESSAGES;
-                let page_len = (segment.count - first_ordinal).min(PAGE_MESSAGES) as usize;
+                let page_index = ordinal / self.cache.page_messages;
+                let first_ordinal = page_index * self.cache.page_messages;
+                let page_len =
+                    (segment.count - first_ordinal).min(self.cache.page_messages) as usize;
                 let request = PageRequest {
                     key: PageKey {
                         segment: segment.metadata.segment_path().to_path_buf(),
@@ -636,9 +635,9 @@ impl MessageIndex {
         segment: &SealedMessages,
         ordinal: u64,
     ) -> Result<MessageMeta, BrokerError> {
-        let page = ordinal / PAGE_MESSAGES;
-        let first_ordinal = page * PAGE_MESSAGES;
-        let count = (segment.count - first_ordinal).min(PAGE_MESSAGES) as usize;
+        let page = ordinal / self.cache.page_messages;
+        let first_ordinal = page * self.cache.page_messages;
+        let count = (segment.count - first_ordinal).min(self.cache.page_messages) as usize;
         let request = PageRequest {
             key: PageKey {
                 segment: segment.metadata.segment_path().to_path_buf(),

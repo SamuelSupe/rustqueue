@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 const QUEUE_CAPACITY: usize = 1024;
-const MAX_GROUP_REQUESTS: usize = QUEUE_CAPACITY;
-const COALESCE_DELAY: Duration = Duration::from_millis(1);
 
 pub(super) enum ChannelOperation {
     Finish {
@@ -52,7 +50,7 @@ impl ChannelGroups {
         let sender = self.0.sender(
             broker,
             topic,
-            QUEUE_CAPACITY,
+            QUEUE_CAPACITY.max(broker.inner.config.channel_group_max_requests),
             BrokerError::ChannelWorkerLimit,
             run_worker,
         )?;
@@ -274,10 +272,16 @@ async fn run_worker(
                 continue;
             }
         };
-        let requests = collect_group(first, &mut receiver, COALESCE_DELAY).await;
         let Some(inner) = broker.upgrade() else {
             return;
         };
+        let requests = collect_group(
+            first,
+            &mut receiver,
+            inner.config.channel_group_max_requests,
+            inner.config.channel_group_delay,
+        )
+        .await;
         let worker_broker = Broker { inner };
         let worker_topic = topic.clone();
         if tokio::task::spawn_blocking(move || {
@@ -297,6 +301,7 @@ async fn run_worker(
 async fn collect_group(
     first: ChannelRequest,
     receiver: &mut mpsc::Receiver<ChannelRequest>,
+    max_requests: usize,
     coalesce_delay: Duration,
 ) -> Vec<ChannelRequest> {
     let deadline = tokio::time::Instant::from_std(crate::channel::saturating_instant_add(
@@ -305,12 +310,13 @@ async fn collect_group(
     ));
     let mut requests = vec![first];
     loop {
-        if requests.len() >= MAX_GROUP_REQUESTS {
+        if requests.len() >= max_requests {
             return requests;
         }
         let next = match receiver.try_recv() {
             Ok(request) => Some(request),
             Err(mpsc::error::TryRecvError::Disconnected) => None,
+            Err(mpsc::error::TryRecvError::Empty) if coalesce_delay.is_zero() => None,
             Err(mpsc::error::TryRecvError::Empty) => {
                 tokio::time::timeout_at(deadline, receiver.recv())
                     .await
@@ -357,16 +363,16 @@ mod tests {
 
     #[tokio::test]
     async fn group_size_is_bounded() {
-        let (sender, mut receiver) = mpsc::channel(MAX_GROUP_REQUESTS + 1);
-        for _ in 0..=MAX_GROUP_REQUESTS {
+        let (sender, mut receiver) = mpsc::channel(4);
+        for _ in 0..4 {
             sender.send(request()).await.unwrap();
         }
         let first = receiver.recv().await.unwrap();
         assert_eq!(
-            collect_group(first, &mut receiver, COALESCE_DELAY)
+            collect_group(first, &mut receiver, 3, Duration::ZERO)
                 .await
                 .len(),
-            MAX_GROUP_REQUESTS
+            3
         );
         assert!(receiver.try_recv().is_ok());
     }
@@ -378,7 +384,7 @@ mod tests {
         sender.send(request()).await.unwrap();
         let first = receiver.recv().await.unwrap();
         let collector = tokio::spawn(async move {
-            collect_group(first, &mut receiver, Duration::from_secs(1)).await
+            collect_group(first, &mut receiver, 8, Duration::from_secs(1)).await
         });
         tokio::task::yield_now().await;
         sender.send(request()).await.unwrap();

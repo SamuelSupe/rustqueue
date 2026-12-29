@@ -79,7 +79,8 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
     let service_account_name = format!("{name}-runtime");
     let config_name = format!("{name}-config");
     let config_text = broker_config(cluster, input.secret_name);
-    let revision_contract = serde_json::to_vec(&json!({
+    let broker_overrides = cluster.spec.broker_overrides()?;
+    let mut revision_contract = json!({
         "image": input.image,
         "imagePullPolicy": cluster.spec.image_pull_policy,
         "config": &config_text,
@@ -91,8 +92,12 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
         "brokerScheduling": &cluster.spec.broker_scheduling,
         "brokerSeccompProfilePath": &cluster.spec.broker_seccomp_profile_path,
         "brokerResources": &cluster.spec.broker_resources,
-    }))?;
-    let revision_digest = Sha256::digest(revision_contract);
+    });
+    // Adding an empty key would roll every existing Broker on upgrade.
+    if !broker_overrides.is_empty() {
+        revision_contract["brokerOverrides"] = json!(broker_overrides);
+    }
+    let revision_digest = Sha256::digest(serde_json::to_vec(&revision_contract)?);
     let revision = hex::encode(&revision_digest[..16]);
     let node_selector = pod_node_selector(&cluster.spec.eligible_node_selector)?;
     let broker_resources = workload_resources(&cluster.spec.broker_resources);
@@ -162,6 +167,18 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
         Some(path) => json!({"type": "Localhost", "localhostProfile": path}),
         None => json!({"type": "RuntimeDefault"}),
     };
+    let mut broker_env = vec![
+        json!({"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}),
+        json!({"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}}),
+        json!({"name": "RUSTQUEUE_BROADCAST_ADDRESS", "value": format!("$(POD_NAME).{broker_service_name}.$(POD_NAMESPACE).svc")}),
+        json!({"name": "RUSTQUEUE_DATA_PATH", "value": "/data"}),
+        json!({"name": "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES", "value": cluster.spec.message_index_cache_bytes.to_string()}),
+    ];
+    broker_env.extend(
+        broker_overrides
+            .into_iter()
+            .map(|(name, value)| json!({ "name": name, "value": value })),
+    );
     let brokers = typed(json!({
         "apiVersion": "apps/v1", "kind": "StatefulSet",
         "metadata": metadata(&name, "broker"),
@@ -182,10 +199,18 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                     "terminationGracePeriodSeconds": 45,
                     "securityContext": hardened_pod_security_context(broker_seccomp, Some(65532)),
                     "nodeSelector": node_selector,
-                    "affinity": {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
-                        "labelSelector": {"matchLabels": labels_for(&labels, "broker")},
-                        "topologyKey": cluster.spec.broker_scheduling.topology_key
-                    }]}},
+                    "affinity": {
+                        "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
+                            "nodeSelectorTerms": [{"matchExpressions": [
+                                {"key": cluster.spec.broker_scheduling.topology_key, "operator": "Exists"},
+                                {"key": cluster.spec.broker_scheduling.topology_key, "operator": "NotIn", "values": [""]}
+                            ]}]
+                        }},
+                        "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [{
+                            "labelSelector": {"matchLabels": labels_for(&labels, "broker")},
+                            "topologyKey": cluster.spec.broker_scheduling.topology_key
+                        }]}
+                    },
                     "priorityClassName": cluster.spec.broker_scheduling.priority_class_name,
                     "tolerations": tolerations,
                     "containers": [{
@@ -196,13 +221,7 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                             {"name": "tcp", "containerPort": 4150},
                             {"name": "http", "containerPort": 4151}
                         ],
-                        "env": [
-                            {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
-                            {"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}},
-                            {"name": "RUSTQUEUE_BROADCAST_ADDRESS", "value": format!("$(POD_NAME).{broker_service_name}.$(POD_NAMESPACE).svc")},
-                            {"name": "RUSTQUEUE_DATA_PATH", "value": "/data"},
-                            {"name": "RUSTQUEUE_MESSAGE_INDEX_CACHE_BYTES", "value": cluster.spec.message_index_cache_bytes.to_string()}
-                        ],
+                        "env": broker_env,
                         "volumeMounts": broker_mounts,
                         "lifecycle": routing_grace,
                         "securityContext": hardened_container_security_context(),
@@ -250,9 +269,17 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
         discovery_service_selector,
         vec![json!({"name": "http", "port": 4161, "targetPort": "http"})],
     ))?;
+    let discovery_settings = &cluster.spec.discovery;
     let mut discovery_env = vec![
         json!({"name": "POD_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}}),
         json!({"name": "RUSTQUEUE_BROKER_SERVICE", "value": broker_service_name}),
+        json!({"name": "RUSTQUEUE_DISCOVERY_BROADCAST_ADDRESS", "value": discovery_name}),
+        json!({"name": "RUSTQUEUE_DISCOVERY_POLL_INTERVAL_MS", "value": discovery_settings.poll_interval_ms.to_string()}),
+        json!({"name": "RUSTQUEUE_DISCOVERY_STALE_AFTER_MS", "value": discovery_settings.stale_after_ms.to_string()}),
+        json!({"name": "RUSTQUEUE_ENDPOINT_SLICE_TIMEOUT_MS", "value": discovery_settings.endpoint_slice_timeout_ms.to_string()}),
+        json!({"name": "RUSTQUEUE_DISCOVERY_REGISTRY_CONNECT_TIMEOUT_MS", "value": discovery_settings.registry_connect_timeout_ms.to_string()}),
+        json!({"name": "RUSTQUEUE_DISCOVERY_REGISTRY_TIMEOUT_MS", "value": discovery_settings.registry_timeout_ms.to_string()}),
+        json!({"name": "RUSTQUEUE_DISCOVERY_MAX_PARALLEL_POLLS", "value": discovery_settings.max_parallel_polls.to_string()}),
         json!({"name": "RUSTQUEUE_REGISTRY_TOKEN_FILE", "value": "/run/secrets/rustqueue/registry-token"}),
     ];
     if !cluster.spec.websocket.allowed_origins.is_empty() {
@@ -366,6 +393,8 @@ pub fn build(input: BuildInput<'_>) -> anyhow::Result<ResourceSet> {
                         "ports": [{"name": "tcp", "containerPort": 4150}, {"name": "http", "containerPort": 4151}],
                         "env": [
                             {"name": "RUSTQUEUE_DISCOVERY_URLS", "value": format!("http://{discovery_name}:4161")},
+                            {"name": "RUSTQUEUE_PROXY_MAX_BODY_BYTES", "value": cluster.spec.max_body_bytes().to_string()},
+                            {"name": "RUSTQUEUE_PROXY_MAX_MESSAGE_BYTES", "value": cluster.spec.max_message_bytes.to_string()},
                             {"name": "RUSTQUEUE_PROXY_TCP_MAX_CONNECTION_AGE_SECONDS", "value": cluster.spec.proxy_tcp_max_connection_age_seconds.to_string()},
                             {"name": "RUSTQUEUE_PROXY_SHUTDOWN_GRACE_SECONDS", "value": "30"}
                         ],
@@ -571,11 +600,7 @@ fn broker_config(cluster: &RustQueue, secret_name: &str) -> String {
     } else {
         100 * 1024 * 1024
     };
-    let max_body_bytes = if kodo {
-        128 * 1024 * 1024
-    } else {
-        (64 * 1024 * 1024).max(cluster.spec.max_message_bytes)
-    };
+    let max_body_bytes = cluster.spec.max_body_bytes();
     let connection_publish_inflight_bytes = if kodo || large_messages {
         160 * 1024 * 1024
     } else {
@@ -806,6 +831,16 @@ mod tests {
             .unwrap(),
             status: None,
         }
+    }
+
+    fn pod_env(pod: &k8s_openapi::api::core::v1::PodSpec) -> BTreeMap<&str, &str> {
+        pod.containers[0]
+            .env
+            .as_ref()
+            .unwrap()
+            .iter()
+            .filter_map(|variable| Some((variable.name.as_str(), variable.value.as_deref()?)))
+            .collect()
     }
 
     fn enable_kodo(cluster: &mut RustQueue, cleanup_enabled: bool) {
@@ -1607,7 +1642,27 @@ mod tests {
         .unwrap();
         let mut data = resources.config.data.unwrap();
         let config = data.remove("rustqueue.toml").unwrap();
-        assert!(config.contains("max_body_bytes = 104857600"));
+        let parsed: toml::Value = toml::from_str(&config).unwrap();
+        let proxy = resources
+            .proxy
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap();
+        let env = pod_env(proxy);
+        let body_limit = parsed["limits"]["max_body_bytes"].as_integer().unwrap();
+        assert_eq!(body_limit, 100 * 1024 * 1024);
+        assert_eq!(
+            env["RUSTQUEUE_PROXY_MAX_BODY_BYTES"],
+            body_limit.to_string()
+        );
+        assert_eq!(
+            env["RUSTQUEUE_PROXY_MAX_MESSAGE_BYTES"],
+            cluster.spec.max_message_bytes.to_string()
+        );
         assert!(config.contains("connection_publish_inflight_bytes = 167772160"));
         assert!(config.contains("max_segment_bytes = 268435456"));
         assert!(resources.kodo_gateway.is_none());
@@ -1617,7 +1672,7 @@ mod tests {
 
     #[test]
     fn broker_pod_template_changes_advance_the_rollout_revision() {
-        let render = |cluster: &RustQueue, secret_name: &str| {
+        let build_resources = |cluster: &RustQueue, secret_name: &str| {
             build(BuildInput {
                 cluster,
                 replicas: 3,
@@ -1632,10 +1687,81 @@ mod tests {
                 mounted_secret_revision: "same-resource-version",
             })
             .unwrap()
-            .revision
         };
+        let render =
+            |cluster: &RustQueue, secret_name: &str| build_resources(cluster, secret_name).revision;
         let mut cluster = cluster();
         let original = render(&cluster, "queue-auth");
+        cluster.spec.discovery = serde_json::from_value(json!({
+            "pollIntervalMs": 1250,
+            "maxParallelPolls": 17,
+        }))
+        .unwrap();
+        let changed = build_resources(&cluster, "queue-auth");
+        assert_eq!(changed.revision, original);
+        let discovery = pod_env(
+            changed
+                .discovery
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .spec
+                .as_ref()
+                .unwrap(),
+        );
+        assert_eq!(
+            discovery["RUSTQUEUE_DISCOVERY_BROADCAST_ADDRESS"],
+            "queue-discovery"
+        );
+        assert_eq!(discovery["RUSTQUEUE_DISCOVERY_POLL_INTERVAL_MS"], "1250");
+        assert_eq!(discovery["RUSTQUEUE_DISCOVERY_MAX_PARALLEL_POLLS"], "17");
+        assert_eq!(discovery["RUSTQUEUE_DISCOVERY_STALE_AFTER_MS"], "5000");
+        let defaults = pod_env(
+            changed
+                .brokers
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .spec
+                .as_ref()
+                .unwrap(),
+        );
+        assert!(!defaults.contains_key("RUSTQUEUE_DEAD_LETTER_NAMING"));
+        assert!(!defaults.contains_key("RUSTQUEUE_MESSAGE_RETENTION_SECONDS"));
+        assert!(!defaults.contains_key("RUSTQUEUE_PUBLISH_GROUP_DELAY_MICROS"));
+        cluster.spec.broker_tuning = serde_json::from_value(json!({
+            "publishGroupDelayMicros": 0,
+            "gcTopicsPerTick": 17,
+            "messageRetentionSeconds": 3600,
+            "ttlScanIntervalMs": 1200,
+        }))
+        .unwrap();
+        let tuned = render(&cluster, "queue-auth");
+        assert_ne!(tuned, original);
+        cluster.spec.dead_letter_naming = Some("legacy".into());
+        let named = build_resources(&cluster, "queue-auth");
+        assert_ne!(tuned, named.revision);
+        let broker = pod_env(
+            named
+                .brokers
+                .spec
+                .as_ref()
+                .unwrap()
+                .template
+                .spec
+                .as_ref()
+                .unwrap(),
+        );
+        assert_eq!(broker["RUSTQUEUE_DEAD_LETTER_NAMING"], "legacy");
+        assert_eq!(broker["RUSTQUEUE_PUBLISH_GROUP_DELAY_MICROS"], "0");
+        assert_eq!(broker["RUSTQUEUE_GC_TOPICS_PER_TICK"], "17");
+        assert_eq!(broker["RUSTQUEUE_MESSAGE_RETENTION_SECONDS"], "3600");
+        assert_eq!(broker["RUSTQUEUE_TTL_SCAN_INTERVAL_MS"], "1200");
+        cluster.spec.broker_tuning = Default::default();
+        cluster.spec.dead_letter_naming = None;
+        assert_eq!(render(&cluster, "queue-auth"), original);
         cluster.spec.broker_resources.cpu_request = "2".into();
         let resources_changed = render(&cluster, "queue-auth");
         assert_ne!(original, resources_changed);

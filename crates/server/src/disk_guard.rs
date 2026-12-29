@@ -9,10 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
-const GC_INTERVAL: Duration = Duration::from_secs(5);
-const GC_TOPICS_PER_TICK: usize = 128;
-
 pub fn initialize(
     config: &Config,
     admission: &PublishAdmission,
@@ -36,25 +32,33 @@ pub async fn run(
     initially_pressured: bool,
 ) -> anyhow::Result<()> {
     let mut pressure_since = initially_pressured.then(Instant::now);
-    let started = Instant::now();
-    let gc_not_before = if initially_pressured {
-        started
+    let gc_interval = Duration::from_millis(config.storage.gc_interval_ms);
+    let startup_delay = if initially_pressured {
+        Duration::ZERO
     } else {
-        started + Duration::from_secs(config.storage.maintenance_startup_delay_seconds)
+        Duration::from_secs(config.storage.maintenance_startup_delay_seconds)
     };
-    let mut last_gc = started;
-    let mut tick = tokio::time::interval(POLL_INTERVAL);
+    let mut next_gc = tokio::time::Instant::now() + startup_delay.max(gc_interval);
+    let mut tick =
+        tokio::time::interval(Duration::from_millis(config.storage.disk_poll_interval_ms));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
-        if Instant::now() >= gc_not_before && last_gc.elapsed() >= GC_INTERVAL {
-            let removed = broker
-                .compact_some(GC_TOPICS_PER_TICK)
-                .await
-                .context("compact local queue segments")?;
-            if removed > 0 {
-                info!(segments = removed, "garbage-collected queue segments");
+        tokio::select! {
+            // Reclaim eligible segments before considering protective eviction
+            // if the GC and disk pressure timers are both due.
+            biased;
+            _ = tokio::time::sleep_until(next_gc) => {
+                let removed = broker
+                    .compact_some(config.storage.gc_topics_per_tick)
+                    .await
+                    .context("compact local queue segments")?;
+                if removed > 0 {
+                    info!(segments = removed, "garbage-collected queue segments");
+                }
+                next_gc = tokio::time::Instant::now() + gc_interval;
+                continue;
             }
-            last_gc = Instant::now();
+            _ = tick.tick() => {}
         }
         let space = match disk_space(&config.storage.data_path) {
             Ok(space) => space,
