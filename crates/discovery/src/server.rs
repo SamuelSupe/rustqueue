@@ -21,6 +21,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::timeout::RequestBodyTimeoutLayer;
 
+pub const DEFAULT_BROADCAST_ADDRESS: &str = "rustqueue-discovery";
 const MAX_HTTP_CONNECTIONS: usize = 1024;
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,6 +43,20 @@ pub fn router(directory: Directory) -> Router {
 }
 
 pub fn router_with_origins(directory: Directory, allowed_origins: &[String]) -> Router {
+    router_with_endpoint(
+        directory,
+        allowed_origins,
+        DEFAULT_BROADCAST_ADDRESS.to_owned(),
+        4161,
+    )
+}
+
+fn router_with_endpoint(
+    directory: Directory,
+    allowed_origins: &[String],
+    broadcast_address: String,
+    http_port: u16,
+) -> Router {
     let lookup_route = if allowed_origins.is_empty() {
         get(lookup)
     } else {
@@ -59,7 +74,10 @@ pub fn router_with_origins(directory: Directory, allowed_origins: &[String]) -> 
     };
     Router::new()
         .route("/ping", get(|| async { "OK" }))
-        .route("/info", get(info))
+        .route(
+            "/info",
+            get(move |State(directory)| info(directory, broadcast_address, http_port)),
+        )
         .route("/lookup", lookup_route)
         .route("/topics", get(topics))
         .route("/channels", get(channels))
@@ -141,7 +159,34 @@ pub async fn serve_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_named_with_shutdown(
+        address,
+        DEFAULT_BROADCAST_ADDRESS.to_owned(),
+        directory,
+        allowed_origins,
+        shutdown,
+    )
+    .await
+}
+
+/// Advertise the configured Discovery service name and the bound HTTP port
+/// independently of Broker addresses returned by lookup.
+pub async fn serve_named_with_shutdown<F>(
+    address: SocketAddr,
+    broadcast_address: String,
+    directory: Directory,
+    allowed_origins: Vec<String>,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    anyhow::ensure!(
+        crate::is_valid_broadcast_address(&broadcast_address),
+        "Discovery broadcast address must be a valid hostname or IP literal"
+    );
     let listener = TcpListener::bind(address).await?;
+    let address = listener.local_addr()?;
     tracing::info!(%address, "RustQueue discovery API listening");
     let bounded = BoundedHttpListener::new(
         listener,
@@ -149,9 +194,17 @@ where
         HTTP_HEADER_TIMEOUT,
         HTTP_IDLE_TIMEOUT,
     );
-    axum::serve(bounded, router_with_origins(directory, &allowed_origins))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        bounded,
+        router_with_endpoint(
+            directory,
+            &allowed_origins,
+            broadcast_address,
+            address.port(),
+        ),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }
 
@@ -390,13 +443,13 @@ impl AsyncWrite for BoundedHttpStream {
     }
 }
 
-async fn info(State(directory): State<Directory>) -> Json<Value> {
+async fn info(directory: Directory, broadcast_address: String, http_port: u16) -> Json<Value> {
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "broadcast_address": "rustqueue-discovery",
-        "hostname": "rustqueue-discovery",
+        "broadcast_address": broadcast_address,
+        "hostname": broadcast_address,
         "tcp_port": 0,
-        "http_port": 4161,
+        "http_port": http_port,
         "broker_count": directory.broker_count(),
     }))
 }
@@ -498,7 +551,7 @@ async fn delete_channel(
         )
             .into_response();
     }
-    if directory.broker_count() != 3 {
+    if directory.broker_count() != rustqueue_telemetry::routing::kodo::SHARDS {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "E_UNAVAILABLE Kodo cleanup requires all three Brokers",
@@ -532,6 +585,32 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn info_advertises_the_discovery_endpoint_and_preserves_the_default() {
+        for (app, host, port) in [
+            (router(Directory::default()), "rustqueue-discovery", 4161),
+            (
+                router_with_endpoint(Directory::default(), &[], "orders-discovery".into(), 14161),
+                "orders-discovery",
+                14161,
+            ),
+        ] {
+            let response = app
+                .oneshot(Request::builder().uri("/info").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["hostname"], host);
+            assert_eq!(value["broadcast_address"], host);
+            assert_eq!(value["http_port"], port);
+            assert_eq!(value["tcp_port"], 0);
+        }
+    }
 
     #[tokio::test]
     async fn lookup_shape_matches_nsqlookupd() {

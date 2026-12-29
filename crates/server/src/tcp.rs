@@ -96,9 +96,6 @@ struct Subscription {
     lease: SubscriptionLease,
 }
 
-const MAX_FETCH_MESSAGES: u16 = 64;
-const DEFAULT_FETCH_WAIT_MS: u32 = 100;
-
 #[derive(Clone, Debug)]
 struct FetchRequest {
     topic: Arc<str>,
@@ -119,6 +116,7 @@ struct RemoteDelivery {
     id: u64,
     timestamp_ns: i64,
     attempts: u16,
+    attempts_exhausted: bool,
     body: Bytes,
     ttl_discard: bool,
 }

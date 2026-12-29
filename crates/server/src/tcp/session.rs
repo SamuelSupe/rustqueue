@@ -198,12 +198,12 @@ pub(super) async fn run_session(
                         topic: subscription.topic.clone(),
                         channel: subscription.channel.clone(),
                         timeout_ms: state.message_timeout.as_millis().min(u64::MAX as u128) as u64,
-                        max_messages: available.min(MAX_FETCH_MESSAGES as u64) as u16,
+                        max_messages: available.min(u64::from(config.queue.max_fetch_messages)) as u16,
                         max_bytes: config
                             .limits
                             .connection_delivery_inflight_bytes
                             .min(u32::MAX as usize) as u32,
-                        wait_ms: DEFAULT_FETCH_WAIT_MS,
+                        wait_ms: config.queue.fetch_wait_ms,
                     };
                     metrics.fetch_requests.fetch_add(1, Ordering::Relaxed);
                     let future = Box::pin(fetch_deliveries(broker, request.clone()));
@@ -815,6 +815,8 @@ async fn fetch_deliveries(
             id: delivery.id,
             timestamp_ns: delivery.timestamp_ns,
             attempts: delivery.attempts,
+            attempts_exhausted: delivery.attempts == u16::MAX
+                && delivery_guard.attempts_exhausted(delivery.id),
             body: bytes::Bytes::from_owner(delivery.body),
             ttl_discard,
         })

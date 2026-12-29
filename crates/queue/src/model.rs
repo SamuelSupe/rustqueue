@@ -247,6 +247,7 @@ pub(crate) struct ReservedDelivery {
     pub id: u64,
     pub timestamp_ns: i64,
     pub attempts: u16,
+    pub attempts_exhausted: bool,
     pub token: u64,
     pub lease: crate::delivery_budget::DeliveryLease,
     pub payload: PayloadRef,

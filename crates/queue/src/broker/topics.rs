@@ -38,8 +38,7 @@ impl Broker {
         let topic = TopicHandle::create(
             &directory,
             name,
-            self.inner.config.max_segment_bytes,
-            self.inner.config.max_ack_gap,
+            &self.inner.config,
             self.inner.compatibility.active_writer_feature_level,
             Arc::clone(&self.inner.message_index_cache),
         )?;

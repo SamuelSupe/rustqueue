@@ -1,12 +1,14 @@
 use crate::delivery_budget::{DeliveryHold, DeliveryLease};
 use crate::model::ReservedDelivery;
 use crate::topic::TopicHandle;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct DeliveryGuard {
     handle: Option<Arc<TopicHandle>>,
     channel: String,
     reservations: Vec<ReservedDelivery>,
+    positions: Option<HashMap<u64, usize>>,
     _hold: Option<DeliveryHold>,
 }
 
@@ -17,10 +19,20 @@ impl DeliveryGuard {
         reservations: Vec<ReservedDelivery>,
         hold: DeliveryHold,
     ) -> Self {
+        // Avoid building an index on the common small-batch path, but keep
+        // per-message token lookups and handoffs linear overall on large fetches.
+        let positions = (reservations.len() > crate::broker::DEFAULT_FETCH_MESSAGES).then(|| {
+            reservations
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.id, index))
+                .collect()
+        });
         Self {
             handle: Some(handle),
             channel,
             reservations,
+            positions,
             _hold: Some(hold),
         }
     }
@@ -30,6 +42,7 @@ impl DeliveryGuard {
             handle: None,
             channel: String::new(),
             reservations: Vec::new(),
+            positions: None,
             _hold: None,
         }
     }
@@ -45,26 +58,42 @@ impl DeliveryGuard {
     /// Transfers the consumer's metadata hold together with the delivery token.
     /// Keep the lease until FIN/REQ completion, timeout, or disconnect cleanup.
     pub fn accept_with_lease(&mut self, id: u64) -> Option<(u64, DeliveryLease)> {
-        if let Some(index) = self
-            .reservations
-            .iter()
-            .position(|reservation| reservation.id == id)
-        {
-            let reservation = self.reservations.swap_remove(index);
-            return Some((reservation.token, reservation.lease));
+        let index = self.position(id)?;
+        let reservation = self.reservations.swap_remove(index);
+        if let Some(positions) = &mut self.positions {
+            positions.remove(&id);
+            if let Some(moved) = self.reservations.get(index) {
+                positions.insert(moved.id, index);
+            }
         }
-        None
+        Some((reservation.token, reservation.lease))
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        match &self.positions {
+            Some(positions) => positions.get(&id).copied(),
+            None => self
+                .reservations
+                .iter()
+                .position(|reservation| reservation.id == id),
+        }
     }
 
     pub fn token(&self, id: u64) -> Option<u64> {
-        self.reservations
-            .iter()
-            .find(|reservation| reservation.id == id)
-            .map(|reservation| reservation.token)
+        self.position(id)
+            .map(|index| self.reservations[index].token)
+    }
+
+    /// True for a pending reservation after all 65,535 representable attempts
+    /// have already been made. The final allowed attempt itself returns false.
+    pub fn attempts_exhausted(&self, id: u64) -> bool {
+        self.position(id)
+            .is_some_and(|index| self.reservations[index].attempts_exhausted)
     }
 
     pub fn accept_all(&mut self) {
         self.reservations.clear();
+        self.positions = None;
     }
 }
 

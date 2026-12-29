@@ -38,8 +38,10 @@ struct Cli {
         default_value = "0.0.0.0:4151"
     )]
     http_address: SocketAddr,
+    /// Request body ceiling for HTTP forwarding and Gateway MPUB.
     #[arg(long, env = "RUSTQUEUE_PROXY_MAX_BODY_BYTES", default_value_t = 64 * 1024 * 1024)]
     max_body_bytes: usize,
+    /// Kodo Gateway only. The Broker enforces individual message limits for ordinary tunnels and HTTP.
     #[arg(long, env = "RUSTQUEUE_PROXY_MAX_MESSAGE_BYTES", default_value_t = 20 * 1024 * 1024)]
     max_message_bytes: usize,
     #[arg(
@@ -66,6 +68,7 @@ struct Cli {
         default_value_t = 300
     )]
     tcp_max_connection_age_seconds: u64,
+    /// Kodo Gateway command read timeout. Ordinary TCP connections relay opaque bytes.
     #[arg(
         long,
         env = "RUSTQUEUE_PROXY_TCP_COMMAND_TIMEOUT_MS",
@@ -313,7 +316,7 @@ fn build_kodo_config(cli: &Cli) -> anyhow::Result<Option<kodo::KodoConfig>> {
                 .and_then(|name| name.rsplit_once('-')?.1.parse().ok())
         })
         .ok_or_else(|| anyhow::anyhow!("Kodo gateway ordinal is required"))?;
-    if ordinal >= 3 {
+    if ordinal >= rustqueue_telemetry::routing::kodo::SHARDS {
         anyhow::bail!("Kodo gateway ordinal must be in 0..3");
     }
     validate_token_file(cli.kodo_cleanup_token_file.as_deref())?;

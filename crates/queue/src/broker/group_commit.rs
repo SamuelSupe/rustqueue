@@ -10,9 +10,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
 const QUEUE_CAPACITY: usize = 1_024;
-const MAX_GROUP_REQUESTS: usize = 64;
-const MAX_GROUP_BYTES: usize = 8 * 1024 * 1024;
-const COALESCE_DELAY: Duration = Duration::from_millis(1);
 
 type PublishResult = Result<Vec<u64>, BrokerError>;
 type PublishGuard = Box<dyn Send + 'static>;
@@ -185,7 +182,7 @@ impl PublishGroups {
         self.0.sender(
             broker,
             topic,
-            QUEUE_CAPACITY,
+            QUEUE_CAPACITY.max(broker.inner.config.publish_group_max_requests),
             BrokerError::PublishWorkerLimit,
             run_worker,
         )
@@ -581,6 +578,13 @@ async fn run_worker(
             return;
         };
         let relaxed_ack_mode = inner.config.publish_ack_mode.is_relaxed();
+        let max_requests = inner.config.publish_group_max_requests;
+        let max_bytes = inner.config.publish_group_max_bytes;
+        let group_delay = if relaxed_ack_mode {
+            Duration::ZERO
+        } else {
+            inner.config.publish_group_delay
+        };
         let sync_interval = inner.config.relaxed_sync_interval;
         let sync_messages = inner.config.relaxed_sync_messages as u64;
         let sync_bytes = inner.config.relaxed_sync_bytes as u64;
@@ -636,7 +640,8 @@ async fn run_worker(
                 },
             },
         };
-        let (requests, next) = collect_group(first, &mut receiver, !relaxed_ack_mode).await;
+        let (requests, next) =
+            collect_group(first, &mut receiver, max_requests, max_bytes, group_delay).await;
         carry = next;
         let Some(inner) = broker.upgrade() else {
             return;
@@ -705,19 +710,23 @@ fn sync_is_due(
 async fn collect_group(
     first: PublishRequest,
     receiver: &mut mpsc::Receiver<PublishRequest>,
-    coalesce: bool,
+    max_requests: usize,
+    max_bytes: usize,
+    group_delay: Duration,
 ) -> (Vec<PublishRequest>, Option<PublishRequest>) {
     let mut bytes = first.encoded_bytes;
     let mut requests = vec![first];
     loop {
-        if requests.len() >= MAX_GROUP_REQUESTS {
+        if requests.len() >= max_requests || bytes >= max_bytes {
             return (requests, None);
         }
         let next = match receiver.try_recv() {
             Ok(request) => Some(request),
             Err(mpsc::error::TryRecvError::Disconnected) => None,
-            Err(mpsc::error::TryRecvError::Empty) if coalesce && requests.len() == 1 => {
-                tokio::time::timeout(COALESCE_DELAY, receiver.recv())
+            Err(mpsc::error::TryRecvError::Empty)
+                if !group_delay.is_zero() && requests.len() == 1 =>
+            {
+                tokio::time::timeout(group_delay, receiver.recv())
                     .await
                     .ok()
                     .flatten()
@@ -727,7 +736,7 @@ async fn collect_group(
         let Some(next) = next else {
             return (requests, None);
         };
-        if bytes.saturating_add(next.encoded_bytes) > MAX_GROUP_BYTES {
+        if bytes.saturating_add(next.encoded_bytes) > max_bytes {
             return (requests, Some(next));
         }
         bytes = bytes.saturating_add(next.encoded_bytes);
@@ -819,13 +828,13 @@ mod tests {
 
     #[tokio::test]
     async fn group_size_limit_leaves_the_next_request_queued() {
-        let (sender, mut receiver) = mpsc::channel(128);
-        for _ in 0..=MAX_GROUP_REQUESTS {
+        let (sender, mut receiver) = mpsc::channel(4);
+        for _ in 0..4 {
             sender.send(request(1)).await.unwrap();
         }
         let first = receiver.recv().await.unwrap();
-        let (group, carry) = collect_group(first, &mut receiver, true).await;
-        assert_eq!(group.len(), MAX_GROUP_REQUESTS);
+        let (group, carry) = collect_group(first, &mut receiver, 3, 32, Duration::ZERO).await;
+        assert_eq!(group.len(), 3);
         assert!(carry.is_none());
         assert!(receiver.try_recv().is_ok());
     }
@@ -833,10 +842,14 @@ mod tests {
     #[tokio::test]
     async fn group_byte_limit_carries_the_request_without_dropping_it() {
         let (sender, mut receiver) = mpsc::channel(2);
-        sender.send(request(3 * 1024 * 1024)).await.unwrap();
-        let (group, carry) = collect_group(request(6 * 1024 * 1024), &mut receiver, true).await;
+        sender.send(request(7)).await.unwrap();
+        let (group, carry) = collect_group(request(3), &mut receiver, 8, 6, Duration::ZERO).await;
         assert_eq!(group.len(), 1);
-        assert_eq!(carry.unwrap().encoded_bytes, 3 * 1024 * 1024);
+        let (next, carry) =
+            collect_group(carry.unwrap(), &mut receiver, 8, 6, Duration::ZERO).await;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].encoded_bytes, 7);
+        assert!(carry.is_none());
     }
 
     #[test]

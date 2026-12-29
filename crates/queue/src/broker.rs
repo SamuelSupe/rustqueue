@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const FEATURE_LEVEL_2_MAX_MESSAGE_BYTES: usize = 100 * 1024 * 1024;
+pub(crate) const DEFAULT_FETCH_MESSAGES: usize = 64;
 pub const RELAXED_SYNC_MIN_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -103,14 +104,26 @@ pub struct BrokerConfig {
     pub bootstrap_retention: Duration,
     pub max_ack_gap: usize,
     pub max_topics: usize,
+    /// Total Channel limit checked only when admitting a new Channel.
+    pub max_channels_per_topic: usize,
     pub max_publish_workers: usize,
     pub publish_worker_idle: Duration,
+    pub publish_group_max_requests: usize,
+    /// A larger individual publish may still be committed on its own.
+    pub publish_group_max_bytes: usize,
+    pub publish_group_delay: Duration,
+    pub channel_group_max_requests: usize,
+    pub channel_group_delay: Duration,
+    pub max_fetch_messages: usize,
+    /// Upper bound on waiting for a Topic signal when a fetch is empty.
+    pub fetch_wait_limit: Duration,
     pub publish_ack_mode: PublishAckMode,
     pub relaxed_sync_messages: usize,
     pub relaxed_sync_bytes: usize,
     pub relaxed_sync_interval: Duration,
     pub entry_cache_bytes: usize,
     pub message_index_cache_bytes: usize,
+    /// Thread count per pool (payload and index). Zero selects automatic sizing.
     pub payload_read_workers: usize,
     pub payload_read_queue: usize,
     /// Opt into Linux io_uring reads and group syncs. Opening fails if requested
@@ -134,8 +147,16 @@ impl Default for BrokerConfig {
             bootstrap_retention: Duration::from_secs(90),
             max_ack_gap: 65_536,
             max_topics: 10_000,
+            max_channels_per_topic: 1_024,
             max_publish_workers: 1_024,
             publish_worker_idle: Duration::from_secs(60),
+            publish_group_max_requests: 64,
+            publish_group_max_bytes: 8 * 1024 * 1024,
+            publish_group_delay: Duration::from_millis(1),
+            channel_group_max_requests: 1_024,
+            channel_group_delay: Duration::from_millis(1),
+            max_fetch_messages: DEFAULT_FETCH_MESSAGES,
+            fetch_wait_limit: Duration::from_secs(1),
             publish_ack_mode: PublishAckMode::Durable,
             relaxed_sync_messages: 2_500,
             relaxed_sync_bytes: 8 * 1024 * 1024,
@@ -151,6 +172,60 @@ impl Default for BrokerConfig {
             storage_feature_level: BASE_STORAGE_FEATURE_LEVEL,
             require_management_fence_sync: false,
         }
+    }
+}
+
+impl BrokerConfig {
+    /// Validate resource and coalescing limits before opening any files or spawning workers.
+    pub fn validate_tuning(&self) -> Result<(), BrokerError> {
+        for (name, value, range) in [
+            (
+                "max_channels_per_topic",
+                self.max_channels_per_topic,
+                1..=65_536,
+            ),
+            (
+                "publish_group_max_requests",
+                self.publish_group_max_requests,
+                1..=65_536,
+            ),
+            (
+                "publish_group_max_bytes",
+                self.publish_group_max_bytes,
+                1..=128 * 1024 * 1024,
+            ),
+            (
+                "channel_group_max_requests",
+                self.channel_group_max_requests,
+                1..=65_536,
+            ),
+            ("payload_read_workers", self.payload_read_workers, 0..=256),
+            ("payload_read_queue", self.payload_read_queue, 1..=1_048_576),
+            (
+                "max_fetch_messages",
+                self.max_fetch_messages,
+                1..=u16::MAX as usize,
+            ),
+        ] {
+            if !range.contains(&value) {
+                return Err(BrokerError::InvalidRecord(format!(
+                    "{name} must be in {range:?}"
+                )));
+            }
+        }
+        if self.publish_group_delay > Duration::from_secs(1)
+            || self.channel_group_delay > Duration::from_secs(1)
+        {
+            return Err(BrokerError::InvalidRecord(
+                "publish and channel group delays must not exceed one second".into(),
+            ));
+        }
+        if self.fetch_wait_limit.is_zero() || self.fetch_wait_limit > Duration::from_secs(3_600) {
+            return Err(BrokerError::InvalidRecord(
+                "fetch_wait_limit must be positive and no more than one hour".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -264,7 +339,13 @@ struct ExpirationSchedule {
 }
 
 impl Broker {
-    pub fn open(config: BrokerConfig) -> Result<Self, BrokerError> {
+    pub fn open(mut config: BrokerConfig) -> Result<Self, BrokerError> {
+        config.validate_tuning()?;
+        if config.payload_read_workers == 0 {
+            config.payload_read_workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(16);
+        }
         if config.node_id == 0 || config.node_id > u16::MAX as u64 {
             return Err(BrokerError::InvalidRecord(
                 "node ID must fit 16 bits".into(),
@@ -377,7 +458,7 @@ impl Broker {
             config.payload_read_workers,
             config.payload_read_queue,
             Arc::clone(&storage_healthy),
-        );
+        )?;
         let delivery_budget = DeliveryBudget::new(
             config.delivery_inflight_bytes,
             config.delivery_inflight_messages,
@@ -396,8 +477,7 @@ impl Broker {
             }
             let handle = TopicHandle::open(
                 &entry.path(),
-                config.max_segment_bytes,
-                config.max_ack_gap,
+                &config,
                 compatibility.active_writer_feature_level,
                 Arc::clone(&message_index_cache),
                 &delivery_budget,
@@ -482,6 +562,16 @@ impl Broker {
         broker.recover_outbox()?;
         broker.rebuild_expiration_schedule()?;
         Ok(broker)
+    }
+
+    /// Number of workers started for each of the two independent read pools.
+    pub fn effective_payload_read_workers(&self) -> usize {
+        self.inner.config.payload_read_workers
+    }
+
+    /// Effective node-wide metadata budget, including any minimum page allowance.
+    pub fn effective_message_index_cache_bytes(&self) -> usize {
+        self.inner.message_index_cache.capacity()
     }
 
     pub fn capabilities(&self) -> (BinaryCapabilities, CompatibilityState) {

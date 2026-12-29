@@ -26,6 +26,7 @@ impl Config {
             self.node.id = ordinal.saturating_add(1);
         }
         string_envs! {
+            "RUSTQUEUE_DEAD_LETTER_NAMING" => self.queue.dead_letter_naming,
             "RUSTQUEUE_BROADCAST_ADDRESS" => self.node.broadcast_address,
             "RUSTQUEUE_DEAD_LETTER_SUFFIX" => self.queue.dead_letter_suffix,
             "RUSTQUEUE_LOG_FORMAT" => self.log_format,
@@ -49,6 +50,20 @@ impl Config {
             self.storage.data_path = value.into();
         }
         parse_envs! {
+            "RUSTQUEUE_DISK_POLL_INTERVAL_MS" => self.storage.disk_poll_interval_ms,
+            "RUSTQUEUE_GC_INTERVAL_MS" => self.storage.gc_interval_ms,
+            "RUSTQUEUE_GC_TOPICS_PER_TICK" => self.storage.gc_topics_per_tick,
+            "RUSTQUEUE_PAYLOAD_READ_WORKERS" => self.storage.payload_read_workers,
+            "RUSTQUEUE_MAX_CHANNELS_PER_TOPIC" => self.queue.max_channels_per_topic,
+            "RUSTQUEUE_PUBLISH_GROUP_MAX_REQUESTS" => self.queue.publish_group_max_requests,
+            "RUSTQUEUE_PUBLISH_GROUP_MAX_BYTES" => self.queue.publish_group_max_bytes,
+            "RUSTQUEUE_PUBLISH_GROUP_DELAY_MICROS" => self.queue.publish_group_delay_micros,
+            "RUSTQUEUE_CHANNEL_GROUP_MAX_REQUESTS" => self.queue.channel_group_max_requests,
+            "RUSTQUEUE_CHANNEL_GROUP_DELAY_MICROS" => self.queue.channel_group_delay_micros,
+            "RUSTQUEUE_MAX_FETCH_MESSAGES" => self.queue.max_fetch_messages,
+            "RUSTQUEUE_FETCH_WAIT_MS" => self.queue.fetch_wait_ms,
+            "RUSTQUEUE_TTL_SCAN_INTERVAL_MS" => self.queue.ttl_scan_interval_ms,
+            "RUSTQUEUE_TTL_TOPICS_PER_TICK" => self.queue.ttl_topics_per_tick,
             "RUSTQUEUE_DETAILED_QUEUE_METRICS" => self.metrics.detailed_queue_metrics,
             "RUSTQUEUE_MAX_DETAILED_METRIC_SERIES" => self.metrics.max_detailed_series,
             "RUSTQUEUE_TCP_ADDRESS" => self.network.tcp_address,

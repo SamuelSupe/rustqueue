@@ -16,7 +16,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.12.1"
+version = "0.12.2"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.89"
@@ -52,11 +52,11 @@ tower = "0.5.2"
 tower-http = { version = "0.6.2", features = ["cors", "fs", "timeout", "trace"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "json"] }
-rustqueue-telemetry = { version = "=0.12.1", path = "crates/telemetry" }
-rustqueue-protocol = { version = "=0.12.1", path = "crates/protocol" }
-rustqueue-storage = { version = "=0.12.1", path = "crates/storage" }
-rustqueue-queue = { version = "=0.12.1", path = "crates/queue" }
-rustqueue-operator = { version = "=0.12.1", path = "crates/operator" }
+rustqueue-telemetry = { version = "=0.12.2", path = "crates/telemetry" }
+rustqueue-protocol = { version = "=0.12.2", path = "crates/protocol" }
+rustqueue-storage = { version = "=0.12.2", path = "crates/storage" }
+rustqueue-queue = { version = "=0.12.2", path = "crates/queue" }
+rustqueue-operator = { version = "=0.12.2", path = "crates/operator" }
 x509-parser = "0.17.0"
 k8s-openapi = { version = "0.28.0", features = ["v1_33", "schemars"] }
 kube = { version = "4.2.1", features = ["derive", "runtime"] }

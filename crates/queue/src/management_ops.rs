@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const FORMAT: u8 = 1;
-const MAX_COMPLETED: usize = 8_192;
+// Only the hot set is bounded. Reconciliation can replay any completed ID after
+// refreshing its expected revision, even long after the original owner replied.
+const HOT_COMPLETED: usize = 8_192;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -31,6 +33,8 @@ pub(crate) struct OperationCatalog {
     #[serde(default)]
     completed_order: VecDeque<String>,
     #[serde(skip)]
+    receipts: PathBuf,
+    #[serde(skip)]
     pending_topics: HashMap<String, usize>,
     #[serde(skip)]
     pending_total: usize,
@@ -48,6 +52,7 @@ impl Default for OperationCatalog {
             format: FORMAT,
             records: BTreeMap::new(),
             completed_order: VecDeque::new(),
+            receipts: PathBuf::new(),
             pending_topics: HashMap::new(),
             pending_total: 0,
         }
@@ -80,14 +85,28 @@ impl OperationCatalog {
                 "invalid management operation catalog",
             ));
         }
+        catalog.receipts = data_path.join("management-receipts");
         catalog.rebuild_pending_index();
         Ok((path, catalog))
     }
 
     pub(crate) fn lookup(&self, id: &str, fingerprint: &str) -> io::Result<OperationLookup> {
         validate_id(id)?;
-        let Some(record) = self.records.get(id) else {
-            return Ok(OperationLookup::New);
+        let archived;
+        let record = if let Some(record) = self.records.get(id) {
+            record
+        } else {
+            archived = load_optional::<OperationRecord>(&self.receipt_path(id))?;
+            match archived.as_ref() {
+                None => return Ok(OperationLookup::New),
+                Some(record) if record.state == OperationState::Completed => record,
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid management receipt",
+                    ))
+                }
+            }
         };
         if record.fingerprint != fingerprint {
             return Err(io::Error::new(
@@ -105,6 +124,11 @@ impl OperationCatalog {
                 ))
             }
         })
+    }
+
+    fn receipt_path(&self, id: &str) -> PathBuf {
+        // IDs are already validated as bounded, path-safe ASCII.
+        self.receipts.join(format!("{id}.json"))
     }
 
     pub(crate) fn prepare(
@@ -189,14 +213,18 @@ impl OperationCatalog {
             record.result = Some(result.clone());
             next.completed_order.push_back(id);
         }
-        while next.completed_order.len() > MAX_COMPLETED {
-            if let Some(expired) = next.completed_order.pop_front() {
-                if next
-                    .records
-                    .get(&expired)
-                    .is_some_and(|record| record.state == OperationState::Completed)
-                {
-                    next.records.remove(&expired);
+        if next.completed_order.len() > HOT_COMPLETED {
+            std::fs::create_dir_all(&self.receipts)?;
+            // Persist the directory entry before replacing the only catalog
+            // that still has the result. A crash may leave both copies.
+            std::fs::File::open(path.parent().expect("catalog parent"))?.sync_all()?;
+        }
+        while next.completed_order.len() > HOT_COMPLETED {
+            let oldest = next.completed_order.pop_front().expect("nonempty hot set");
+            if let Some(record) = next.records.get(&oldest) {
+                if record.state == OperationState::Completed {
+                    store_atomic(&self.receipt_path(&oldest), record)?;
+                    next.records.remove(&oldest);
                 }
             }
         }
@@ -236,7 +264,99 @@ fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Broker, BrokerConfig, BrokerError, TopicManagementAction};
+    use std::time::Duration;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn archived_empty_receipt_protects_new_messages_across_restart() {
+        let root = tempdir().unwrap();
+        let config = BrokerConfig {
+            data_path: root.path().into(),
+            ..Default::default()
+        };
+        let id = "empty-orders-0001";
+        let broker = Broker::open(config.clone()).unwrap();
+        broker.create_channel("orders", "workers").await.unwrap();
+        let result = broker
+            .manage_topic(
+                id,
+                "orders",
+                TopicManagementAction::Empty,
+                broker.registry_revision(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(broker);
+
+        // Populate the existing v7 hot set without thousands of fsyncs.
+        let (path, mut catalog) = OperationCatalog::load(root.path()).unwrap();
+        for n in 1..HOT_COMPLETED {
+            let key = format!("other-operation-{n:08}");
+            catalog.records.insert(
+                key.clone(),
+                OperationRecord {
+                    fingerprint: format!("other-{n}"),
+                    topic: "other".into(),
+                    state: OperationState::Completed,
+                    result: Some(result.clone()),
+                },
+            );
+            catalog.completed_order.push_back(key);
+        }
+        store_atomic(&path, &catalog).unwrap();
+        let broker = Broker::open(config.clone()).unwrap();
+        broker
+            .manage_topic(
+                "create-other-0001",
+                "other",
+                TopicManagementAction::Create,
+                broker.registry_revision(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        drop(broker);
+        let broker = Broker::open(config).unwrap();
+        broker
+            .publish("orders", vec![b"new".to_vec()], Duration::ZERO)
+            .await
+            .unwrap();
+        let replay = broker
+            .manage_topic(
+                id,
+                "orders",
+                TopicManagementAction::Empty,
+                broker.registry_revision(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay, result);
+        assert!(matches!(
+            broker
+                .manage_topic(
+                    id,
+                    "orders",
+                    TopicManagementAction::Pause,
+                    broker.registry_revision(),
+                    None,
+                    None
+                )
+                .await,
+            Err(BrokerError::OperationConflict)
+        ));
+        let delivery = broker
+            .next_message("orders", "workers", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&*delivery.body, b"new");
+    }
 
     #[test]
     fn pending_operations_survive_restart_and_completed_entries_do_not_block() {

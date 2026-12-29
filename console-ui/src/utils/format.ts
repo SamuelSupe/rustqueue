@@ -31,17 +31,26 @@ export function parsePositiveSafeInteger(raw: string): number | undefined {
   return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-const buckets = [100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000];
+// Older Console snapshots omitted the finite bucket boundaries.
+const legacyBuckets = [100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000];
 
-export function percentile(histogram: Histogram | undefined, quantile = 0.95) {
+export function percentile(histogram: Histogram | undefined, quantile = 0.95, bounds = legacyBuckets) {
   if (!histogram?.count) return 0;
   const target = histogram.count * quantile;
   let cumulative = 0;
   for (let index = 0; index < histogram.buckets.length; index += 1) {
     cumulative += histogram.buckets[index] || 0;
-    if (cumulative >= target) return buckets[index] || buckets[buckets.length - 1];
+    if (cumulative >= target) return bounds[index] ?? Number.POSITIVE_INFINITY;
   }
-  return buckets[buckets.length - 1];
+  return 0;
+}
+
+export function storageP95(histogram: Histogram, bounds = legacyBuckets) {
+  const value = percentile(histogram, 0.95, bounds);
+  if (value === Number.POSITIVE_INFINITY) {
+    return bounds.length ? `> ${micros(bounds[bounds.length - 1])}` : 'N/A';
+  }
+  return micros(value);
 }
 
 export function micros(value: number) {

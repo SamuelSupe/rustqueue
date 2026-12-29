@@ -1,10 +1,9 @@
 use super::*;
 use futures::{stream, StreamExt};
+use rustqueue_telemetry::broker_response::BrokerResponseLimit;
 use std::time::Instant;
 
 const MAX_HEAD_BYTES: usize = 256 * 1024;
-const MAX_OBSERVATION_BYTES: usize = 16 * 1024 * 1024;
-const OBSERVATION_CONCURRENCY: usize = 8;
 
 pub(super) type ObservationCache = BTreeMap<String, CachedObservation>;
 
@@ -31,6 +30,7 @@ impl Collector {
         let token = self.console_token().await?;
         let cached = self.observation_cache.lock().await.clone();
         let port = self.config.broker_http_port;
+        let limit = self.config.max_broker_response_bytes;
         let http = self.http.clone();
         let management_enabled = self.config.management_enabled;
         let refresh_interval = self.config.catalog_refresh_interval;
@@ -50,6 +50,7 @@ impl Collector {
                         &http,
                         &token,
                         port,
+                        limit,
                         management_enabled,
                         refresh_interval,
                         fences,
@@ -58,7 +59,7 @@ impl Collector {
                     .await
                 }
             })
-            .buffer_unordered(OBSERVATION_CONCURRENCY)
+            .buffer_unordered(limit.concurrency(128 * 1024 * 1024, 8))
             .collect::<Vec<_>>()
             .await;
         observed.sort_by(|left, right| left.broker.name.cmp(&right.broker.name));
@@ -101,6 +102,7 @@ async fn observe_one(
     http: &reqwest::Client,
     token: &str,
     port: u16,
+    limit: BrokerResponseLimit,
     management_enabled: bool,
     refresh_interval: std::time::Duration,
     fences: rustqueue_queue::ManagementFenceSnapshot,
@@ -119,6 +121,7 @@ async fn observe_one(
         http,
         token,
         port,
+        limit,
         management_enabled,
         refresh_interval,
         &fences,
@@ -150,6 +153,7 @@ async fn fetch_observation(
     http: &reqwest::Client,
     token: &str,
     port: u16,
+    limit: BrokerResponseLimit,
     management_enabled: bool,
     refresh_interval: std::time::Duration,
     fences: &rustqueue_queue::ManagementFenceSnapshot,
@@ -190,7 +194,7 @@ async fn fetch_observation(
         .send()
         .await?
         .error_for_status()?;
-    let observation = read_json_bounded(observation_response, MAX_OBSERVATION_BYTES).await?;
+    let observation = limit.read_json(observation_response).await?;
     Ok(CachedObservation {
         pod_uid: broker.uid.clone(),
         pod_ip: broker.pod_ip.clone(),
@@ -397,6 +401,7 @@ mod tests {
             &http,
             "console-token",
             port,
+            BrokerResponseLimit::default(),
             true,
             std::time::Duration::from_secs(30),
             &fences,
@@ -412,6 +417,7 @@ mod tests {
             &http,
             "console-token",
             port,
+            BrokerResponseLimit::default(),
             true,
             std::time::Duration::from_secs(30),
             &fences,

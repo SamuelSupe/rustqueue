@@ -1,7 +1,9 @@
 use super::*;
 
-pub(super) async fn ping() -> &'static str {
-    "OK"
+pub(super) async fn ping(State(state): State<AppState>) -> Response {
+    // The Operator uses this for liveness, including while draining.
+    let readiness = not_ready_reason(&state).unwrap_or("ready");
+    ([("x-rustqueue-readiness", readiness)], "OK").into_response()
 }
 
 pub(super) async fn info_handler(State(state): State<AppState>) -> Json<Value> {

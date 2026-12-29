@@ -13,7 +13,7 @@ k8s-openapi.workspace = true
 kube.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
-rustqueue-telemetry.workspace = true
+rustqueue-telemetry = { workspace = true, features = ["http"] }
 rustqueue-operator.workspace = true
 serde.workspace = true
 serde_json.workspace = true

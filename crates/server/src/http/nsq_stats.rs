@@ -64,7 +64,7 @@ pub(super) async fn stats(
             .collect();
         return Json(NsqStatsResponse {
             version: env!("CARGO_PKG_VERSION"),
-            health: "OK",
+            health: not_ready_reason(&state).unwrap_or("OK"),
             start_time: state.started_at,
             topics,
         })

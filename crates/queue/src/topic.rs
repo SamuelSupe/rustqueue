@@ -12,7 +12,7 @@ mod recovery;
 use crate::batch::{self, EncodedBatch};
 use crate::channel::{ChannelCommand, ChannelRuntime, ChannelState};
 use crate::channel_store::{checkpoint_paths, ChannelStore};
-use crate::metadata::{load_topic_manifest, store_atomic, TopicManifest};
+use crate::metadata::{load_topic_manifest, store_atomic, DeadLetterRole, TopicManifest};
 use crate::model::{DeliveryMode, TopicPolicy};
 use crate::BrokerError;
 use index::{MessageIndex, MessageIndexCache, MetadataReservation};
@@ -25,8 +25,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-pub(crate) const MAX_CHANNELS_PER_TOPIC: usize = 1_024;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PendingSync {
@@ -61,6 +59,7 @@ pub(crate) struct Topic {
     unsynced_since: Option<Instant>,
     channels: HashMap<String, ChannelRuntime>,
     max_ack_gap: usize,
+    max_channels: usize,
     durable_channel_counters: bool,
     published_count: u64,
 }
@@ -68,28 +67,15 @@ pub(crate) struct Topic {
 impl TopicHandle {
     pub fn open(
         directory: &Path,
-        max_segment_bytes: u64,
-        max_ack_gap: usize,
+        config: &crate::BrokerConfig,
         storage_feature_level: u32,
         index_cache: Arc<MessageIndexCache>,
         delivery_budget: &crate::delivery_budget::DeliveryBudget,
     ) -> Result<Arc<Self>, BrokerError> {
-        let (mut topic, max_retained_body) = Topic::open(
-            directory,
-            max_segment_bytes,
-            max_ack_gap,
-            storage_feature_level,
-            index_cache,
-        )?;
+        let (mut topic, max_retained_body) =
+            Topic::open(directory, config, storage_feature_level, index_cache)?;
         delivery_budget.check_retained_payload(&topic.name, max_retained_body as usize)?;
         topic.recover_channels()?;
-        if topic.channels.len() > MAX_CHANNELS_PER_TOPIC {
-            return Err(BrokerError::InvalidRecord(format!(
-                "topic channel count {} exceeds configured maximum {}",
-                topic.channels.len(),
-                MAX_CHANNELS_PER_TOPIC
-            )));
-        }
         topic.reconcile_expired_boundary()?;
         topic.reconcile_unrouted_boundary()?;
         let policy = topic.policy();
@@ -108,8 +94,7 @@ impl TopicHandle {
     pub fn create(
         directory: &Path,
         name: &str,
-        max_segment_bytes: u64,
-        max_ack_gap: usize,
+        config: &crate::BrokerConfig,
         storage_feature_level: u32,
         index_cache: Arc<MessageIndexCache>,
     ) -> Result<Arc<Self>, BrokerError> {
@@ -121,6 +106,7 @@ impl TopicHandle {
             paused: false,
             deleted: false,
             next_position: 1,
+            dead_letter_role: Some(DeadLetterRole::Regular),
             unrouted_from_position: Some(1),
             delivery_mode: DeliveryMode::Reliable,
             message_ttl_seconds: None,
@@ -130,7 +116,7 @@ impl TopicHandle {
         store_atomic(&directory.join("manifest"), &manifest)?;
         let log = SegmentLog::open_with_feature_level(
             directory.join("segments"),
-            max_segment_bytes,
+            config.max_segment_bytes,
             1,
             storage_feature_level,
         )?;
@@ -153,7 +139,8 @@ impl TopicHandle {
                 unsynced_bytes: 0,
                 unsynced_since: None,
                 channels: HashMap::new(),
-                max_ack_gap,
+                max_ack_gap: config.max_ack_gap,
+                max_channels: config.max_channels_per_topic,
                 durable_channel_counters: storage_feature_level >= 2,
                 published_count: 0,
             }),
@@ -192,8 +179,7 @@ impl TopicHandle {
 impl Topic {
     fn open(
         directory: &Path,
-        max_segment_bytes: u64,
-        max_ack_gap: usize,
+        config: &crate::BrokerConfig,
         storage_feature_level: u32,
         index_cache: Arc<MessageIndexCache>,
     ) -> Result<(Self, u32), BrokerError> {
@@ -235,7 +221,7 @@ impl Topic {
         }
         let mut log = SegmentLog::open_with_feature_level(
             directory.join("segments"),
-            max_segment_bytes,
+            config.max_segment_bytes,
             1,
             storage_feature_level,
         )?;
@@ -306,7 +292,8 @@ impl Topic {
             unsynced_bytes: 0,
             unsynced_since: None,
             channels: HashMap::new(),
-            max_ack_gap,
+            max_ack_gap: config.max_ack_gap,
+            max_channels: config.max_channels_per_topic,
             durable_channel_counters: storage_feature_level >= 2,
             published_count,
         };
@@ -626,6 +613,23 @@ impl Topic {
         self.manifest.ttl_discarded_messages
     }
 
+    pub fn dead_letter_role(&self) -> Option<&DeadLetterRole> {
+        self.manifest.dead_letter_role.as_ref()
+    }
+
+    pub fn mark_dead_letter(&mut self, topic: &str, channel: &str) -> Result<(), BrokerError> {
+        if !matches!(self.dead_letter_role(), Some(DeadLetterRole::Target { .. })) {
+            let mut manifest = self.manifest.clone();
+            manifest.dead_letter_role = Some(DeadLetterRole::Target {
+                topic: topic.to_owned(),
+                channel: channel.to_owned(),
+            });
+            store_atomic(&self.manifest_path, &manifest)?;
+            self.manifest = manifest;
+        }
+        Ok(())
+    }
+
     pub fn policy(&self) -> TopicPolicy {
         TopicPolicy {
             delivery_mode: self.manifest.delivery_mode,
@@ -703,7 +707,7 @@ impl Topic {
         if self.channels.contains_key(name) {
             return Ok(false);
         }
-        if self.channels.len() >= MAX_CHANNELS_PER_TOPIC {
+        if self.channels.len() >= self.max_channels {
             return Err(BrokerError::ChannelLimit);
         }
         let ephemeral = name.ends_with("#ephemeral");

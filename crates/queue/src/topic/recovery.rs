@@ -235,11 +235,11 @@ mod checkpoint_tests {
             1,
             16,
             Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .unwrap();
         let (mut topic, _) = Topic::open(
             &directory,
-            config.max_segment_bytes,
-            config.max_ack_gap,
+            &config,
             config.storage_feature_level,
             Arc::clone(&cache),
         )
@@ -261,14 +261,8 @@ mod checkpoint_tests {
         topic.spill_message_metadata().unwrap();
         topic.checkpoint_channels().unwrap();
         drop(topic);
-        let (mut topic, _) = Topic::open(
-            &directory,
-            config.max_segment_bytes,
-            config.max_ack_gap,
-            config.storage_feature_level,
-            cache,
-        )
-        .unwrap();
+        let (mut topic, _) =
+            Topic::open(&directory, &config, config.storage_feature_level, cache).unwrap();
         topic.recover_channels().unwrap();
         let checkpoint = topic.channels["workers"].state.checkpoint();
         assert_eq!(checkpoint.requeued_until.len(), 1);
@@ -304,11 +298,11 @@ mod checkpoint_tests {
             1,
             16,
             Arc::new(AtomicBool::new(true)),
-        );
+        )
+        .unwrap();
         let (mut topic, _) = Topic::open(
             &directory,
-            config.max_segment_bytes,
-            config.max_ack_gap,
+            &config,
             config.storage_feature_level,
             Arc::clone(&cache),
         )
@@ -323,14 +317,8 @@ mod checkpoint_tests {
             .insert(4, 100);
         topic.checkpoint_channels().unwrap();
         drop(topic);
-        let (mut topic, _) = Topic::open(
-            &directory,
-            config.max_segment_bytes,
-            config.max_ack_gap,
-            config.storage_feature_level,
-            cache,
-        )
-        .unwrap();
+        let (mut topic, _) =
+            Topic::open(&directory, &config, config.storage_feature_level, cache).unwrap();
         topic.recover_channels().unwrap();
         assert_eq!(topic.next_position(), 5);
         drop(topic);

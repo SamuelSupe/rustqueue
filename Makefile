@@ -105,7 +105,9 @@ helm-template:
 		--set queue.clientTls=null,queue.networkPolicy=null,queue.authHttpAddresses=null \
 		--set queue.entryCacheBytes=null,queue.scrubBytesPerSecond=null,queue.nodeDeliveryInflightMessages=null \
 		--set queue.messageTimeoutMs=null,queue.maxDeliveryAttempts=null,queue.deadLetterSuffix=null,queue.maxConnections=null \
-		--set console.enabled=true,console.secureCookie=null
+		--set console.enabled=true,console.secureCookie=null \
+		--set console.brokerHttpPort=null,console.discoveryHttpPort=null,console.maxBrokerResponseBytes=null \
+		--set queue.brokerTuning=null,queue.discovery=null,queue.deadLetterNaming=null
 	helm template rustqueue deploy/helm/rustqueue --namespace rustqueue \
 		--set monitoring.serviceMonitor.enabled=true \
 		--set monitoring.prometheusRule.enabled=true

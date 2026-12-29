@@ -15,6 +15,13 @@ pub(crate) struct BrokerMeta {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DeadLetterRole {
+    Regular,
+    Target { topic: String, channel: String },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct TopicManifest {
     pub format: u8,
     pub name: String,
@@ -22,6 +29,9 @@ pub(crate) struct TopicManifest {
     #[serde(default)]
     pub deleted: bool,
     pub next_position: u64,
+    // Older v7 manifests have no role, so their suffix-based behavior is retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_role: Option<DeadLetterRole>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unrouted_from_position: Option<u64>,
     #[serde(default)]

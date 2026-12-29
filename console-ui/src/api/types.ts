@@ -196,6 +196,9 @@ export interface TrendSample {
 }
 
 export interface Snapshot {
+  poll_interval_seconds?: number;
+  history_minutes?: number;
+  latency_buckets_us?: number[];
   schema_version: number;
   collected_at_ms: number;
   complete: boolean;
@@ -255,6 +258,7 @@ export interface Snapshot {
 }
 
 export interface ManagementStatus {
+  unlock_seconds?: number;
   enabled: boolean;
   unlocked: boolean;
   auth_required?: boolean;

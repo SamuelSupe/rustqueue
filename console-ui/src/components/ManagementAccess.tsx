@@ -13,10 +13,15 @@ interface Props {
 }
 
 export function ManagementAccess({ status, busy, error, onUnlock, onLock }: Props) {
-  const { t } = useI18n();
+  const { t, language } = useI18n();
   const [open, setOpen] = useState(false);
   const [confirmation, setConfirmation] = useState('');
   const [authToken, setAuthToken] = useState('');
+  const seconds = status?.unlock_seconds ?? 1800;
+  const wholeMinutes = seconds % 60 === 0;
+  const unlockDuration = new Intl.NumberFormat(language, {
+    style: 'unit', unit: wholeMinutes ? 'minute' : 'second', unitDisplay: 'long',
+  }).format(wholeMinutes ? seconds / 60 : seconds);
   const expected = status?.confirmation || '';
   const authRequired = Boolean(status?.auth_required);
   const close = () => {
@@ -44,7 +49,7 @@ export function ManagementAccess({ status, busy, error, onUnlock, onLock }: Prop
           {status.unlocked ? <Unlocked size={20} /> : <Locked size={20} />}
           <div>
             <strong>{t(status.unlocked ? 'management.unlocked' : 'management.locked')}</strong>
-            <span>{status.unlocked && status.expires_at_ms ? `${t('management.expires')} ${new Date(status.expires_at_ms).toLocaleTimeString()}` : t('management.lockedHint')}</span>
+            <span>{status.unlocked && status.expires_at_ms ? `${t('management.expires')} ${new Date(status.expires_at_ms).toLocaleTimeString()}` : t('management.lockedHint').replace('{duration}', unlockDuration)}</span>
           </div>
         </div>
         {status.unlocked ? (

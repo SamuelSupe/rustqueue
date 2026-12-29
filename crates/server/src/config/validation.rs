@@ -112,7 +112,7 @@ impl Config {
             ));
         let maximum_handoff = Duration::from_millis(self.limits.max_heartbeat_interval_ms)
             .saturating_mul(2)
-            .saturating_mul(64)
+            .saturating_mul(u32::from(self.queue.max_fetch_messages))
             .max(maximum_visibility);
         let timers = [
             (

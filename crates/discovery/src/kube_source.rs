@@ -4,6 +4,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::{Api, ListParams};
 use kube::Client;
+use rustqueue_telemetry::routing::discovery;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -35,16 +36,44 @@ pub async fn run_refresh_loop(directory: Directory, config: RefreshConfig) -> an
 pub async fn run_refresh_loop_with_shutdown(
     directory: Directory,
     config: RefreshConfig,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
+    run_refresh_loop_with_registry_timeouts(
+        directory,
+        config,
+        shutdown,
+        Duration::from_millis(discovery::REGISTRY_CONNECT_TIMEOUT_MS),
+        Duration::from_millis(discovery::REGISTRY_TIMEOUT_MS),
+    )
+    .await
+}
+
+/// The registry deadlines apply to each HTTP request. EndpointSlice listing
+/// uses its own deadline in `RefreshConfig`.
+pub async fn run_refresh_loop_with_registry_timeouts(
+    directory: Directory,
+    config: RefreshConfig,
+    mut shutdown: watch::Receiver<bool>,
+    registry_connect_timeout: Duration,
+    registry_timeout: Duration,
+) -> anyhow::Result<()> {
+    discovery::validate(
+        config.poll_interval,
+        config.stale_after,
+        config.endpoint_slice_timeout,
+        registry_connect_timeout,
+        registry_timeout,
+        config.max_parallel_polls,
+    )
+    .map_err(anyhow::Error::msg)?;
     directory.configure_source_health(config.stale_after);
     let client = Client::try_default()
         .await
         .context("create Kubernetes client")?;
     let api: Api<EndpointSlice> = Api::namespaced(client, &config.namespace);
     let http = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(300))
-        .timeout(Duration::from_millis(750))
+        .connect_timeout(registry_connect_timeout)
+        .timeout(registry_timeout)
         .pool_idle_timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -157,7 +186,9 @@ async fn poll_registries(
     config: &RefreshConfig,
     token: Option<&str>,
 ) -> usize {
-    let permits = Arc::new(Semaphore::new(config.max_parallel_polls.max(1)));
+    let permits = Arc::new(Semaphore::new(
+        config.max_parallel_polls.min(Semaphore::MAX_PERMITS),
+    ));
     let mut polls = FuturesUnordered::new();
     for endpoint in directory.endpoints() {
         let http = http.clone();

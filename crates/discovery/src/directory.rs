@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const KODO_BROKER_COUNT: usize = 3;
+use rustqueue_telemetry::routing::kodo::{stats_shard, SHARDS as KODO_BROKER_COUNT};
 
 #[derive(Clone, Default)]
 pub struct Directory {
@@ -397,7 +397,7 @@ fn kodo_broker_inventory_ready(state: &State) -> bool {
     }
     node_ids
         .iter()
-        .map(|node_id| (node_id - 1) % KODO_BROKER_COUNT as u64)
+        .map(|node_id| stats_shard(*node_id))
         .collect::<BTreeSet<_>>()
         .len()
         == KODO_BROKER_COUNT

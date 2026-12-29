@@ -5,6 +5,32 @@ notes live under [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-29
+
+### Fixed
+
+- Archive completed Broker management operations before they leave the
+  in-memory catalog. Retrying either ID of an adopted operation returns the
+  same result, including after restart.
+- Allow the configured number of reliable delivery attempts before moving
+  a message to a DLQ. Isolate ambiguous new destinations and record their
+  source so ordinary Topics ending in `.DLQ` keep their retry policy.
+- Wake long polls when deferred messages become due. Respect explicit reader
+  counts and keep small metadata caches from sealing a segment on every write.
+- Match the managed HTTP Proxy body limit to the Broker and count distinct
+  scheduling domains during scale-up. Preserve Broker readiness reasons in
+  NSQ and Kodo stats while keeping `/ping` available during drain.
+- Read all Kubernetes event pages and match resources by identity. Display
+  configured Console intervals, unlock durations and histogram overflow.
+
+### Configuration and upgrades
+
+- Add optional Broker and Discovery tuning, a legacy DLQ naming mode and
+  configurable Console and CLI response limits. Reject Kodo deployments
+  that require unsupported Broker TLS negotiation or external NSQ AUTH.
+- See the [0.12.2 release notes](docs/releases/v0.12.2.md) for CRD updates,
+  archive storage and rollback limits.
+
 ## [0.12.1] - 2026-12-26
 
 ### Security

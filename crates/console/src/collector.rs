@@ -61,27 +61,35 @@ impl Collector {
             .get(&self.config.queue_name)
             .await
             .with_context(|| format!("read RustQueue {}", self.config.queue_name))?;
-        let selector = format!(
-            "app.kubernetes.io/instance={},app.kubernetes.io/component=broker",
-            self.config.queue_name
-        );
+        let selector = format!("app.kubernetes.io/instance={}", self.config.queue_name);
         let pods = Api::<Pod>::namespaced(self.client.clone(), &self.config.namespace)
             .list(&ListParams::default().labels(&selector))
             .await?
             .items;
         let pvcs =
             Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &self.config.namespace)
-                .list(&ListParams::default().labels(&selector))
+                .list(
+                    &ListParams::default()
+                        .labels(&format!("{selector},app.kubernetes.io/component=broker")),
+                )
                 .await?
                 .items;
-        let events = Api::<Event>::namespaced(self.client.clone(), &self.config.namespace)
-            .list(&ListParams::default().limit(500))
-            .await?
-            .items;
+        let events = event_views(
+            Api::<Event>::namespaced(self.client.clone(), &self.config.namespace),
+            &cluster,
+            &pods,
+            &pvcs,
+        )
+        .await?;
 
         let pvc_map = pvc_map(pvcs);
         let brokers = pods
             .into_iter()
+            .filter(|pod| {
+                pod.labels()
+                    .get("app.kubernetes.io/component")
+                    .is_some_and(|component| component == "broker")
+            })
             .map(|pod| broker_from_pod(pod, &pvc_map))
             .collect::<Vec<_>>();
         let managed = if self.config.management_enabled {
@@ -95,7 +103,13 @@ impl Collector {
             ManagedResources::default()
         };
         let brokers = self.observe_brokers(brokers, &managed).await?;
-        let (mut snapshot, counters) = build_snapshot(&cluster, brokers, events);
+        let (mut snapshot, counters) = build_snapshot(
+            &cluster,
+            brokers,
+            events,
+            self.config.poll_interval.as_secs(),
+            self.config.history_minutes,
+        );
         if self.config.management_enabled {
             let _catalog_guard = self.mutation_lock.lock().await;
             let managed = if snapshot.complete {
@@ -119,8 +133,8 @@ impl Collector {
     async fn registry_available(&self) -> bool {
         self.http
             .get(format!(
-                "http://{}-discovery:4161/v1/health",
-                self.config.queue_name
+                "http://{}-discovery:{}/v1/health",
+                self.config.queue_name, self.config.discovery_http_port
             ))
             .send()
             .await
@@ -131,7 +145,9 @@ impl Collector {
 fn build_snapshot(
     cluster: &RustQueue,
     mut brokers: Vec<BrokerView>,
-    events: Vec<Event>,
+    events: Vec<EventView>,
+    poll_interval_seconds: u64,
+    history_minutes: usize,
 ) -> (Snapshot, RawCounters) {
     let status = cluster.status.clone().unwrap_or_default();
     let mut summary = SummaryView::default();
@@ -196,6 +212,9 @@ fn build_snapshot(
     let anomalies = anomalies(cluster, &brokers, &errors);
     let snapshot = Snapshot {
         schema_version: 1,
+        poll_interval_seconds,
+        history_minutes,
+        latency_buckets_us: &rustqueue_telemetry::LATENCY_BUCKETS_US,
         collected_at_ms: counters.at_ms,
         complete,
         errors,
@@ -218,7 +237,7 @@ fn build_snapshot(
         conditions: status.conditions,
         current_operation: status.current_operation,
         operation_history: status.operation_history,
-        events: event_views(cluster, events),
+        events,
         anomalies,
         history: Vec::new(),
         management: ManagementView::default(),
@@ -496,8 +515,14 @@ mod tests {
             observation: Some(observation),
             ..Default::default()
         };
-        let (snapshot, _) = build_snapshot(&cluster, vec![broker], Vec::new());
+        let (snapshot, _) = build_snapshot(&cluster, vec![broker], Vec::new(), 5, 30);
         let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["poll_interval_seconds"], 5);
+        assert_eq!(json["history_minutes"], 30);
+        assert_eq!(
+            json["latency_buckets_us"],
+            serde_json::json!(rustqueue_telemetry::LATENCY_BUCKETS_US)
+        );
         assert_eq!(json["brokers"][0]["stored_messages"], 42);
         assert!(
             json["brokers"][0]["observation"]["queue"]

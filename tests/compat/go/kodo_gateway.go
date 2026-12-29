@@ -60,7 +60,7 @@ func runKodoGatewayAcceptance(lookupHTTP, gatewayMetricsHTTP string) error {
 	}
 
 	body := bytes.Repeat([]byte{0x5a}, kodoMessageBytes)
-	budgetHold, err := holdGatewayIngressBudget(nodes[0], 40*1024*1024)
+	budgetHold, err := holdGatewayIngressBudget(nodes[0], body[:40*1024*1024])
 	if err != nil {
 		return err
 	}
@@ -151,7 +151,7 @@ func runKodoGatewayAcceptance(lookupHTTP, gatewayMetricsHTTP string) error {
 	return nil
 }
 
-func holdGatewayIngressBudget(node kodoNode, bodyBytes uint32) (net.Conn, error) {
+func holdGatewayIngressBudget(node kodoNode, body []byte) (net.Conn, error) {
 	conn, err := net.DialTimeout("tcp", node.tcpAddress(), 3*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("connect Gateway budget hold: %w", err)
@@ -164,15 +164,16 @@ func holdGatewayIngressBudget(node kodoNode, bodyBytes uint32) (net.Conn, error)
 		return closeOnError(err)
 	}
 	request := append([]byte("  V2PUB ingress_budget_hold\n"), make([]byte, 4)...)
-	binary.BigEndian.PutUint32(request[len(request)-4:], bodyBytes)
-	request = append(request, 0x5a)
-	if _, err := io.Copy(conn, bytes.NewReader(request)); err != nil {
+	binary.BigEndian.PutUint32(request[len(request)-4:], uint32(len(body)))
+	// The Gateway reserves bytes as it reads. Reuse the publish payload and
+	// withhold the final byte so the reservation stays live without committing.
+	partial := io.LimitReader(bytes.NewReader(body), int64(len(body)-1))
+	if _, err := io.Copy(conn, io.MultiReader(bytes.NewReader(request), partial)); err != nil {
 		return closeOnError(fmt.Errorf("reserve Gateway ingress budget: %w", err))
 	}
 	if err := conn.SetWriteDeadline(time.Time{}); err != nil {
 		return closeOnError(err)
 	}
-	// The Gateway reserves the declared body before waiting for the remainder.
 	time.Sleep(250 * time.Millisecond)
 	return conn, nil
 }

@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Snapshot } from './types';
 
+export function pollIntervalMs(snapshot?: Snapshot) {
+  return (snapshot?.poll_interval_seconds || 2) * 1000;
+}
+
 export function useSnapshot() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [error, setError] = useState<string>();
@@ -36,12 +40,14 @@ export function useSnapshot() {
 
   useEffect(() => {
     void refresh();
-    const interval = window.setInterval(() => void refresh(), 2000);
-    return () => {
-      window.clearInterval(interval);
-      request.current?.abort();
-    };
+    return () => request.current?.abort();
   }, [refresh]);
+
+  const intervalMs = pollIntervalMs(snapshot);
+  useEffect(() => {
+    const interval = window.setInterval(() => void refresh(), intervalMs);
+    return () => window.clearInterval(interval);
+  }, [refresh, intervalMs]);
 
   return { snapshot, error, loading, refresh };
 }

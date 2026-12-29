@@ -543,7 +543,7 @@ proptest! {
             1,
             16,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        );
+        ).unwrap();
         let seg = Arc::new(PathBuf::from("00000000000000000001.seg"));
         let make_meta = |i: u64, pos: u64| MessageMeta {
             position: pos,
@@ -607,7 +607,7 @@ proptest! {
             1,
             16,
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        );
+        ).unwrap();
         let mut index = MessageIndex::new(cache);
 
         let mut seg_paths = Vec::new();

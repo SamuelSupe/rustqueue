@@ -1,3 +1,4 @@
+use rustqueue_telemetry::routing::kodo::{STATS_HTTP_PORTS, TCP_PORTS};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -189,8 +190,11 @@ impl Producer {
     }
 
     pub fn gateway(address: String, ordinal: usize) -> Self {
-        let tcp_port = [4150, 4152, 4153].get(ordinal).copied().unwrap_or(4150);
-        let http_port = [4151, 4154, 4155].get(ordinal).copied().unwrap_or(4151);
+        let tcp_port = TCP_PORTS.get(ordinal).copied().unwrap_or(TCP_PORTS[0]);
+        let http_port = STATS_HTTP_PORTS
+            .get(ordinal)
+            .copied()
+            .unwrap_or(STATS_HTTP_PORTS[0]);
         Self {
             remote_address: rustqueue_telemetry::format_host_port(&address, tcp_port),
             hostname: address.clone(),

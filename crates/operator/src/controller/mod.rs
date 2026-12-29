@@ -28,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
+const KODO_REPLICAS: i32 = rustqueue_telemetry::routing::kodo::SHARDS as i32;
 const KODO_BOOTSTRAP_RETENTION_SECONDS: u64 = 180;
 const MAX_BROKER_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -169,13 +170,21 @@ async fn reconcile_inner(
         current_gateways_active,
     );
     let auth = auth::ensure(&context.client, &cluster, &namespace).await?;
-    let eligible = nodes::eligible(&context.client, &cluster.spec.eligible_node_selector).await?;
-    let ordinary_desired =
-        ordinary_desired_brokers(eligible, cluster.spec.min_brokers, cluster.spec.max_brokers);
+    let eligible = nodes::eligible(
+        &context.client,
+        &cluster.spec.eligible_node_selector,
+        &cluster.spec.broker_scheduling.topology_key,
+    )
+    .await?;
+    let ordinary_desired = ordinary_desired_brokers(
+        eligible.scale_capacity(current),
+        cluster.spec.min_brokers,
+        cluster.spec.max_brokers,
+    );
     let desired = if cluster.spec.kodo_compatibility.enabled {
-        3
+        KODO_REPLICAS
     } else if current_gateways_active && !cluster.spec.kodo_compatibility.decommission_confirmed {
-        ordinary_desired.max(3)
+        ordinary_desired.max(KODO_REPLICAS)
     } else {
         ordinary_desired
     };
@@ -476,7 +485,7 @@ async fn reconcile_inner(
     let current_discovery_kodo = deployment_requests_kodo_mode(current_discovery.as_ref());
     let current_discovery_route = discovery_service_kodo_route(current_discovery_service.as_ref());
     let direct_inventory_safe =
-        cluster.spec.kodo_compatibility.decommission_confirmed || ordinary_desired >= 3;
+        cluster.spec.kodo_compatibility.decommission_confirmed || ordinary_desired >= KODO_REPLICAS;
     let hold_kodo_for_disable = should_hold_kodo_for_disable(
         cluster.spec.kodo_compatibility.enabled,
         current_gateways_active,
@@ -555,7 +564,7 @@ async fn reconcile_inner(
         cluster: &cluster,
         replicas: applied_replicas,
         kodo_gateway_replicas: if kodo_gateways_active || retain_existing_kodo_resources {
-            3
+            KODO_REPLICAS
         } else {
             0
         },
@@ -610,10 +619,11 @@ async fn reconcile_inner(
         0
     };
     let kodo_gateways_ready = !cluster.spec.kodo_compatibility.enabled
-        || (kodo_gateways_active && ready_kodo_gateways == 3);
+        || (kodo_gateways_active && ready_kodo_gateways == KODO_REPLICAS);
     if phase == "Ready" && !kodo_gateways_ready {
         phase = "WaitingForKodoGateways".into();
-        message = format!("{ready_kodo_gateways} of 3 Kodo publish gateways are Ready");
+        message =
+            format!("{ready_kodo_gateways} of {KODO_REPLICAS} Kodo publish gateways are Ready");
     }
     let kodo_advertisement_ready =
         !cluster.spec.kodo_compatibility.enabled || kodo_gateways_advertised;
@@ -707,11 +717,11 @@ async fn reconcile_inner(
         (false, _) => ("Disabled", "Kodo compatibility is disabled".into()),
         (true, true) => (
             "AllReady",
-            format!("{ready_kodo_gateways} of 3 Kodo publish gateways are Ready"),
+            format!("{ready_kodo_gateways} of {KODO_REPLICAS} Kodo publish gateways are Ready"),
         ),
         (true, false) => (
             "PodsUnavailable",
-            format!("{ready_kodo_gateways} of 3 Kodo publish gateways are Ready"),
+            format!("{ready_kodo_gateways} of {KODO_REPLICAS} Kodo publish gateways are Ready"),
         ),
     };
     let (gw_adv_r, gw_adv_m) = match (kodo, kodo_gateways_advertised) {
@@ -883,7 +893,7 @@ fn kodo_runtime_recovery(
     let gateway_replicas = if gateway_was_active
         || (enabled && kodo_gateway_activation_ready(current_brokers, ready_brokers))
     {
-        3
+        KODO_REPLICAS
     } else {
         0
     };
@@ -1081,7 +1091,7 @@ fn kodo_gateway_activation_ready(current_brokers: i32, ready_brokers: i32) -> bo
 }
 
 fn complete_kodo_gateway_set(updated: i32, configured: i32) -> bool {
-    updated == 3 && configured == 3
+    updated == KODO_REPLICAS && configured == KODO_REPLICAS
 }
 
 fn condition_true(cluster: &RustQueue, type_: &str) -> bool {

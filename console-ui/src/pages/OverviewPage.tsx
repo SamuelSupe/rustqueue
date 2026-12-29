@@ -12,6 +12,7 @@ import { bytes, duration, number } from '../utils/format';
 export function OverviewPage({ snapshot, dark }: { snapshot: Snapshot; dark: boolean }) {
   const { t } = useI18n();
   const { summary, cluster, storage } = snapshot;
+  const historyMinutes = snapshot.history_minutes ?? 15;
   return (
     <>
       <PageHeader
@@ -46,8 +47,8 @@ export function OverviewPage({ snapshot, dark }: { snapshot: Snapshot; dark: boo
       <Grid fullWidth narrow className="content-grid">
         <Column sm={4} md={8} lg={10}>
           <Tile className="panel chart-panel">
-            <div className="panel__header"><div><h2>{t('overview.throughput')}</h2><p>{t('overview.throughputHint')}</p></div></div>
-            {snapshot.history.length > 1 ? <TrendChart samples={snapshot.history} dark={dark} /> : <EmptyState title={t('common.loading')} detail={t('overview.throughputHint')} />}
+            <div className="panel__header"><div><h2>{t('overview.throughput').replace('{minutes}', String(historyMinutes))}</h2><p>{t('overview.throughputHint')}</p></div></div>
+            {snapshot.history.length > 1 ? <TrendChart samples={snapshot.history} dark={dark} minutes={historyMinutes} /> : <EmptyState title={t('common.loading')} detail={t('overview.throughputHint')} />}
           </Tile>
         </Column>
         <Column sm={4} md={8} lg={6}>

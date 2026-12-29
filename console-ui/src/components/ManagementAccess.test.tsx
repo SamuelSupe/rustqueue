@@ -53,7 +53,7 @@ describe('ManagementAccess', () => {
     render(
       <I18nProvider>
         <ManagementAccess
-          status={{ enabled: true, unlocked: false, auth_required: true, confirmation: 'ns/queue' }}
+          status={{ enabled: true, unlocked: false, auth_required: true, confirmation: 'ns/queue', unlock_seconds: 90 }}
           busy={false}
           onUnlock={onUnlock}
           onLock={vi.fn().mockResolvedValue(undefined)}
@@ -61,6 +61,7 @@ describe('ManagementAccess', () => {
       </I18nProvider>,
     );
 
+    expect(screen.getByText(/90 seconds/)).toBeTruthy();
     const [openButton, submitButton] = screen.getAllByRole('button', { name: /Unlock management/i }) as HTMLButtonElement[];
     fireEvent.click(openButton);
     fireEvent.change(screen.getByLabelText(/Type namespace\/queue/i), { target: { value: 'ns/queue' } });

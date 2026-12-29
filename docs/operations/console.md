@@ -37,6 +37,12 @@ cluster network.
 - Operations: Conditions, current operation, history and Kubernetes Events.
 - Configuration: the effective RustQueue CR spec, excluding all Secrets.
 
+Operations reads all pages of namespace Events and keeps the 100 most recent
+matches for the selected RustQueue, its current Pods, their direct owners and
+the broker PVCs. It matches kind and name, checking the UID when available.
+Events for a replaced Pod with a different UID are excluded. A repeated Event
+uses the series' last observation time and count when supplied.
+
 The interface follows the browser language and operating-system theme on first
 use. Both can be overridden from the header and are stored locally in the
 browser. Chinese and English are supported.
@@ -47,8 +53,8 @@ inside navigation closes it so the page can use the full viewport width.
 
 ## Live trends
 
-The backend polls a lightweight runtime/revision head every two seconds and
-retains 15 minutes of samples in a bounded in-memory buffer. The full
+By default the backend polls a lightweight runtime/revision head every two
+seconds and retains 15 minutes of samples in a bounded in-memory buffer. The full
 Topic/Channel catalog is cached and refreshed on revision, Pod or management
 fence changes, plus a 30-second fallback. There is no Prometheus dependency.
 The buffer resets on Console Pod restart and rate calculation resets whenever
@@ -64,6 +70,33 @@ console:
 
 The poll interval must be 1 to 5 seconds. Catalog refresh must be between the
 poll interval and 300 seconds. The history window must be 1 to 60 minutes.
+The browser uses the poll interval and history window reported by the backend.
+Storage P95 uses the broker histogram's finite bucket bounds. An overflow bucket
+is shown as greater than the last bound (for example, `> 10.00 s`).
+
+## Broker connections and large catalogs
+
+Console and `rustqueuectl stats` read the full topic and channel catalog from
+each broker. The per-broker JSON limit defaults to 32 MiB (33,554,432 bytes)
+and accepts 1–256 MiB in bytes. It also applies to `rustqueuectl scrub`
+responses. Set the client values to match your deployment.
+
+| Helm Console value | Environment variable | CLI option | Default |
+| --- | --- | --- | --- |
+| `console.maxBrokerResponseBytes` | `RUSTQUEUE_MAX_BROKER_RESPONSE_BYTES` | `--max-broker-response-bytes` | `33554432` |
+| `console.brokerHttpPort` | `RUSTQUEUE_BROKER_HTTP_PORT` | `--broker-http-port` | `4151` |
+| `console.discoveryHttpPort` | `RUSTQUEUE_DISCOVERY_HTTP_PORT` | Console only | `4161` |
+
+Changing the client ports does not change the ports on the broker or Discovery
+Service. CLI flags precede the command, for example
+`rustqueuectl --namespace rustqueue --max-broker-response-bytes 67108864 stats`.
+
+An oversized response fails the affected broker request. Console marks the
+snapshot incomplete and defers management operations until all brokers are
+observable. The CLI prints successful responses and exits with an error if
+any broker failed. Larger limits reduce the number of simultaneous catalog
+reads to bound response buffering. Size the Console memory limit for the
+response bodies, decoded catalogs, cached observations and snapshot together.
 
 ## Topic and Channel management
 
@@ -84,8 +117,9 @@ safely, so enable management on its initial install or add a second broker first
 
 The ClusterIP network boundary is the user authentication boundary. Management
 starts locked in the browser. An operator must type the exact
-`namespace/queue` value to unlock it for 30 minutes; refreshes do not extend the
-session. Every mutation also requires same-origin JSON, an HttpOnly session
+`namespace/queue` value to unlock it. The duration defaults to 30 minutes and
+can be set to 60–1800 seconds with `console.management.unlockSeconds`.
+Refreshes do not extend the session. Every mutation also requires same-origin JSON, an HttpOnly session
 cookie, a CSRF token and a one-time 60-second action token bound to the resource
 UID, resource version, action and current owners. When Console is served behind
 an HTTPS Ingress, Gateway, or VPN proxy, enable `--set console.secureCookie=true`

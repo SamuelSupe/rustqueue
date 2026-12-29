@@ -4,7 +4,7 @@ import { useEffect, useRef } from 'react';
 import type { TrendSample } from '../api/types';
 import { useI18n } from '../i18n';
 
-export function TrendChart({ samples, dark }: { samples: TrendSample[]; dark: boolean }) {
+export function TrendChart({ samples, dark, minutes }: { samples: TrendSample[]; dark: boolean; minutes: number }) {
   const { language, t } = useI18n();
   const chart = useRef<HTMLDivElement>(null);
   const data = samples.flatMap((sample) => [
@@ -12,7 +12,7 @@ export function TrendChart({ samples, dark }: { samples: TrendSample[]; dark: bo
     { group: t('overview.deliverRate'), date: new Date(sample.at_ms), value: sample.deliver_per_second },
   ]);
   const windowEnd = Math.max(...samples.map((sample) => sample.at_ms));
-  const windowStart = windowEnd - 15 * 60 * 1000;
+  const windowStart = windowEnd - minutes * 60 * 1000;
   const options: LineChartOptions = {
     theme: dark ? ChartTheme.G100 : ChartTheme.WHITE,
     locale: {

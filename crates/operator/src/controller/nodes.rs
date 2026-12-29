@@ -1,20 +1,51 @@
 use k8s_openapi::api::apps::v1::StatefulSet;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::api::{Api, ListParams};
+use std::collections::BTreeSet;
 
 pub(super) struct BrokerHealth {
     pub ready: i32,
     pub unavailable: Vec<String>,
 }
 
-pub(super) async fn eligible(client: &kube::Client, selector: &str) -> anyhow::Result<usize> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Capacity {
+    pub members: usize,
+    pub domains: usize,
+}
+
+impl Capacity {
+    fn from_members(nodes: &[Node], topology_key: &str) -> Self {
+        // Label membership expresses intent even when a Node is cordoned or
+        // NotReady. Hard anti-affinity allows one Broker per distinct domain.
+        let domains = nodes
+            .iter()
+            .filter_map(|node| node.metadata.labels.as_ref()?.get(topology_key))
+            .filter(|domain| !domain.is_empty())
+            .collect::<BTreeSet<_>>();
+        Self {
+            members: nodes.len(),
+            domains: domains.len(),
+        }
+    }
+
+    pub(super) fn scale_capacity(self, current: i32) -> usize {
+        // Missing or coalesced topology labels alone must never drain an
+        // existing ordinal. Removing eligibility or lowering maxBrokers can.
+        let retained = usize::try_from(current).unwrap_or(0).min(self.members);
+        self.domains.max(retained)
+    }
+}
+
+pub(super) async fn eligible(
+    client: &kube::Client,
+    selector: &str,
+    topology_key: &str,
+) -> anyhow::Result<Capacity> {
     let nodes = Api::<Node>::all(client.clone())
         .list(&ListParams::default().labels(selector))
         .await?;
-    // Label membership is the scaling intent. Node readiness and cordons are
-    // transient health signals and must not silently trigger a second Broker
-    // disruption while the cluster is already degraded.
-    Ok(nodes.items.len())
+    Ok(Capacity::from_members(&nodes.items, topology_key))
 }
 
 pub(super) async fn ready_brokers(
@@ -194,6 +225,28 @@ fn pod_unavailable_reason(pod: &Pod) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn topology_limits_growth_but_only_membership_removal_reduces_existing_capacity() {
+        let nodes = ["a", "a", "b", "b", "c", "c"].map(|zone| {
+            serde_json::from_value::<Node>(serde_json::json!({
+                "metadata": {"labels": {"zone": zone}},
+                "spec": {"unschedulable": true},
+                "status": {"conditions": [{"type": "Ready", "status": "False"}]}
+            }))
+            .unwrap()
+        });
+        let capacity = Capacity::from_members(&nodes, "zone");
+        assert_eq!(capacity.scale_capacity(0), 3);
+        assert_eq!(capacity.scale_capacity(6), 6);
+        let missing = Capacity::from_members(&nodes, "rack");
+        assert_eq!(missing.domains, 0);
+        assert_eq!(missing.scale_capacity(3), 3);
+        assert_eq!(
+            Capacity::from_members(&nodes[..2], "zone").scale_capacity(3),
+            2
+        );
+    }
 
     fn pod(revision: &str, ready: bool) -> Pod {
         serde_json::from_value(serde_json::json!({

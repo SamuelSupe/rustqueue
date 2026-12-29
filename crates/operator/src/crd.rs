@@ -1,3 +1,4 @@
+use crate::{BrokerTuning, DiscoverySpec};
 use kube::CustomResource;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,10 @@ pub struct RustQueueSpec {
     pub max_delivery_attempts: u16,
     #[serde(default = "default_dead_letter_suffix")]
     pub dead_letter_suffix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_naming: Option<String>,
+    #[serde(default, skip_serializing_if = "BrokerTuning::is_empty")]
+    pub broker_tuning: BrokerTuning,
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
     #[serde(default = "default_max_topics")]
@@ -106,6 +111,8 @@ pub struct RustQueueSpec {
     pub proxy_tcp_max_connection_age_seconds: u64,
     #[serde(default = "default_discovery_replicas")]
     pub discovery_replicas: i32,
+    #[serde(default)]
+    pub discovery: DiscoverySpec,
     #[serde(default)]
     pub websocket: WebSocketSpec,
     #[serde(default)]

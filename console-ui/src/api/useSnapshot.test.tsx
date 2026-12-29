@@ -56,6 +56,20 @@ describe('useSnapshot polling', () => {
     vi.unstubAllGlobals();
   });
 
+  it('uses the advertised interval without an extra fetch when the interval changes', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(response({ ...snapshot(1), poll_interval_seconds: 5 }))
+      .mockResolvedValue(response({ ...snapshot(2), poll_interval_seconds: 1 }));
+    vi.stubGlobal('fetch', fetchMock);
+    await act(async () => { render(<Probe />); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4999); });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
   it('keeps a slow request alive and refreshes after it completes', async () => {
     const requests: Array<{
       signal: AbortSignal;

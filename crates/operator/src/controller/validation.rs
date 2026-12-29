@@ -1,4 +1,4 @@
-use super::{storage, KODO_BOOTSTRAP_RETENTION_SECONDS};
+use super::{storage, KODO_BOOTSTRAP_RETENTION_SECONDS, KODO_REPLICAS};
 use crate::RustQueue;
 use anyhow::{bail, Context as _};
 use std::sync::Arc;
@@ -114,6 +114,16 @@ pub(super) fn validate(cluster: &RustQueue, active_feature_floor: u32) -> anyhow
     {
         bail!("queue limits are outside the stable v7 contract");
     }
+    cluster.spec.broker_overrides()?;
+    cluster.spec.discovery.validate()?;
+    if cluster.spec.kodo_compatibility.enabled {
+        if cluster.spec.client_tls.required {
+            bail!("Kodo Gateway cannot negotiate the TLS required by clientTls.required");
+        }
+        if !cluster.spec.auth_http_addresses.is_empty() {
+            bail!("Kodo Gateway cannot send the NSQ AUTH required by authHttpAddresses");
+        }
+    }
     if (cluster.spec.client_tls.required || cluster.spec.client_tls.require_client_certificate)
         && cluster
             .spec
@@ -165,11 +175,12 @@ pub(super) fn validate(cluster: &RustQueue, active_feature_floor: u32) -> anyhow
     }
     validate_message_storage_contract(
         cluster.spec.max_message_bytes,
+        cluster.spec.max_body_bytes(),
         effective_storage_feature_level(cluster.spec.storage_feature_level, active_feature_floor),
     )?;
     if cluster.spec.kodo_compatibility.enabled
-        && (cluster.spec.min_brokers != 3
-            || cluster.spec.max_brokers != 3
+        && (cluster.spec.min_brokers != KODO_REPLICAS
+            || cluster.spec.max_brokers != KODO_REPLICAS
             || cluster.spec.storage_feature_level != 2
             || cluster.spec.bootstrap_retention_seconds < KODO_BOOTSTRAP_RETENTION_SECONDS
             || cluster.spec.max_message_bytes != 100 * 1024 * 1024
@@ -303,13 +314,13 @@ fn parse_cpu_millis(value: &str) -> anyhow::Result<f64> {
 
 fn validate_message_storage_contract(
     max_message_bytes: usize,
+    max_body_bytes: usize,
     storage_feature_level: u32,
 ) -> anyhow::Result<()> {
     const LEGACY_MAX_RECORD_BYTES: usize = 72 * 1024 * 1024;
     const SINGLE_MESSAGE_ENVELOPE_BYTES: usize = 24;
     const MPUB_ENTRY_BYTES: usize = 16;
     const MAX_MPUB_MESSAGES: usize = 65_536;
-    let max_body_bytes = (64 * 1024 * 1024).max(max_message_bytes);
     let maximum_record = max_message_bytes
         .saturating_add(SINGLE_MESSAGE_ENVELOPE_BYTES)
         .max(max_body_bytes.saturating_add(MPUB_ENTRY_BYTES.saturating_mul(MAX_MPUB_MESSAGES)));
@@ -384,9 +395,9 @@ mod tests {
     #[test]
     fn legacy_feature_rejects_messages_that_cross_the_record_bound() {
         let maximum = 71 * 1024 * 1024;
-        assert!(validate_message_storage_contract(maximum, 1).is_ok());
-        assert!(validate_message_storage_contract(maximum + 1, 1).is_err());
-        assert!(validate_message_storage_contract(100 * 1024 * 1024, 2).is_ok());
+        assert!(validate_message_storage_contract(maximum, maximum, 1).is_ok());
+        assert!(validate_message_storage_contract(maximum + 1, maximum + 1, 1).is_err());
+        assert!(validate_message_storage_contract(100 * 1024 * 1024, 128 * 1024 * 1024, 2).is_ok());
     }
 
     #[test]
@@ -426,6 +437,20 @@ mod tests {
         .unwrap();
 
         assert!(validate(&cluster, 2).is_ok());
+        cluster.spec.client_tls_secret_name = Some("broker-tls".into());
+        assert!(validate(&cluster, 2).is_ok());
+        cluster.spec.client_tls.required = true;
+        assert!(validate(&cluster, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("clientTls.required"));
+        cluster.spec.client_tls.required = false;
+        cluster.spec.auth_http_addresses = vec!["https://auth.internal:4181".into()];
+        assert!(validate(&cluster, 2)
+            .unwrap_err()
+            .to_string()
+            .contains("authHttpAddresses"));
+        cluster.spec.auth_http_addresses.clear();
         for path in [
             "/absolute.json",
             "../outside.json",
@@ -454,6 +479,36 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("publishAckMode durable"));
+    }
+
+    #[test]
+    fn rejects_incompatible_discovery_deadlines_and_broker_overrides() {
+        let mut cluster: RustQueue = serde_json::from_value(serde_json::json!({
+            "apiVersion": "rustqueue.io/v1",
+            "kind": "RustQueue",
+            "metadata": {"name": "queue", "namespace": "test"},
+            "spec": {
+                "image": "rustqueue:test",
+                "discovery": {"pollIntervalMs": 5000},
+                "brokerTuning": {"maxFetchMessages": 65535, "payloadReadWorkers": 0}
+            }
+        }))
+        .unwrap();
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.discovery.stale_after_ms = 15000;
+        assert!(validate(&cluster, 1).is_ok());
+        cluster.spec.discovery.registry_timeout_ms = 200;
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.discovery.registry_connect_timeout_ms = 100;
+        cluster.spec.discovery.max_parallel_polls = 0;
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.discovery.max_parallel_polls = 24;
+        assert!(validate(&cluster, 1).is_ok());
+        cluster.spec.broker_tuning.max_fetch_messages = Some(65536);
+        assert!(validate(&cluster, 1).is_err());
+        cluster.spec.broker_tuning.max_fetch_messages = None;
+        cluster.spec.dead_letter_naming = Some("typo".into());
+        assert!(validate(&cluster, 1).is_err());
     }
 
     #[test]

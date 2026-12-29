@@ -461,7 +461,25 @@ impl Broker {
         expected_revision: u64,
     ) -> Result<PreparedOperation, BrokerError> {
         match pending {
-            Some(id) => Ok(PreparedOperation::Pending(id)),
+            Some(id) => {
+                if id != operation_id {
+                    // A recovering caller may adopt the same pending action with
+                    // a new ID. Record both before execution so either can retry.
+                    let mut operations = self.inner.management_ops.lock();
+                    operations
+                        .prepare(
+                            &self.inner.management_ops_path,
+                            operation_id,
+                            fingerprint.to_owned(),
+                            topic.to_owned(),
+                        )
+                        .map_err(operation_catalog_error)?;
+                    self.inner
+                        .pending_management_ops
+                        .store(operations.pending_count(), Ordering::Release);
+                }
+                Ok(PreparedOperation::Pending(id))
+            }
             None => self.prepare_management_operation(
                 operation_id,
                 fingerprint,

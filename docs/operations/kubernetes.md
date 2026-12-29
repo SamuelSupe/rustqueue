@@ -9,14 +9,26 @@ predictable; they do not turn a Broker into a replicated shard.
 - Use Kubernetes 1.28 or newer.
 - Label only SSD-capable nodes with `rustqueue.io/eligible=true`.
 - Treat that label as persistent membership intent. Cordon and Node NotReady
-  do not reduce the Broker target; remove the label only for an intentional,
+  leave the Broker target unchanged. Remove the label only for an intentional,
   drain-aware scale-down.
+- Set `queue.brokerScheduling.topologyKey` to a nonempty label present on
+  every eligible node. The default is `kubernetes.io/hostname`. Required
+  anti-affinity allows one Broker per distinct value. For six eligible nodes
+  spread across three zones, a zone key gives three placement domains.
+  Growth follows this count, subject to `minBrokers` and `maxBrokers`. A
+  transient loss of domain labels alone preserves existing ordinals. If
+  domains fall below the target the Operator reports `InsufficientNodes`.
+  Restore labels or intentionally reduce the target via `maxBrokers`.
+  Kodo keeps its three-Broker requirement.
 - Use an RWO StorageClass with `allowVolumeExpansion: true` and working
   `fsGroup` ownership.
 - Keep at least two eligible nodes if image rolling is required. A one-Broker
   deployment intentionally refuses replacement.
-- Supply client certificates through `queue.clientTlsSecretName`; the Operator
-  does not issue certificates.
+- Supply client certificates through `queue.clientTlsSecretName`. The Operator
+  does not issue certificates. The Kodo Gateway cannot negotiate TLS or send
+  NSQ AUTH to the Broker. Helm and the Operator reject Kodo with
+  `queue.clientTls.required=true` or nonempty `queue.authHttpAddresses`.
+  Optional Broker TLS remains available to ordinary clients.
 
 The chart starts two Operator replicas. They coordinate through the
 `rustqueue-operator-leader` Lease. Both remain ready, but only the Lease holder
@@ -35,6 +47,78 @@ can still serve traffic, and a Broker drained by the Operator can respond
 to stale HTTP publishes with `503 E_DRAINING`. Custom runtime images should
 include `/bin/sleep`. The hook takes effect on newly created Pods. Forced
 termination and slow route propagation can still interrupt connections.
+
+## Broker and Discovery tuning
+
+Apply the updated CRDs before setting new fields on an existing installation.
+Helm leaves installed CRDs in place. Use `kubectl apply -f deploy/helm/rustqueue/crds`
+and wait for `rustqueues.rustqueue.io` to become Established. Upgrade the
+runtime images before relying on new environment settings. Older images can
+ignore variables they do not recognize.
+
+The Operator sets the ordinary HTTP Proxy body limit to the larger of 64 MiB
+and `queue.maxMessageBytes`. The Kodo profile uses a 128 MiB batch limit.
+The ordinary TCP Proxy passes the connection through to the Broker, which
+enforces individual message sizes for both ordinary TCP and HTTP publishes.
+For a standalone Proxy, `RUSTQUEUE_PROXY_MAX_BODY_BYTES` controls the HTTP
+request limit. `RUSTQUEUE_PROXY_MAX_MESSAGE_BYTES` and
+`RUSTQUEUE_PROXY_TCP_COMMAND_TIMEOUT_MS` apply to the Kodo TCP Gateway.
+
+Helm forwards only explicit `queue.brokerTuning` overrides and
+`queue.deadLetterNaming` to Broker Pods. A change enters the normal
+drain-aware Broker rollout. Omitted fields retain the image defaults.
+`deadLetterNaming` accepts `auto` (the current default) or `legacy`.
+Automatic naming preserves existing dead-letter queues and disambiguates
+new names when necessary.
+
+| `queue.brokerTuning` keys | Inclusive range |
+| --- | --- |
+| `maxChannelsPerTopic`, `publishGroupMaxRequests`, `channelGroupMaxRequests`, `gcTopicsPerTick`, `ttlTopicsPerTick` | 1–65,536 |
+| `publishGroupMaxBytes` | 1–134,217,728 bytes |
+| `publishGroupDelayMicros`, `channelGroupDelayMicros` | 0–1,000,000 μs |
+| `payloadReadWorkers` | 0–256 (0 selects automatically) |
+| `maxFetchMessages` | 1–65,535 |
+| `messageRetentionSeconds` | Nonnegative whole seconds, 0 disables the delivery age check |
+| `fetchWaitMs`, `diskPollIntervalMs`, `gcIntervalMs`, `ttlScanIntervalMs` | 1–3,600,000 ms |
+
+The age check moves old reliable messages to a DLQ when a consumer fetches
+them. It does not trim a backlog without consumers. For expiration independent
+of consumption, use the per-Topic `TTL_DISCARD` policy. Before raising
+`maxChannelsPerTopic` above 1,024, finish the Broker upgrade. Older versions
+cannot reopen a Topic with more than 1,024 persisted Channels.
+
+For example, this values file changes the publish batching delay and allows
+a slower registry refresh cycle.
+
+```yaml
+queue:
+  brokerTuning:
+    publishGroupDelayMicros: 500
+  discovery:
+    pollIntervalMs: 3000
+    staleAfterMs: 9000
+    registryTimeoutMs: 1000
+```
+
+Discovery advertises the generated `<queue.name>-discovery` Service and
+the listening HTTP port in `/info`. Standalone deployments can configure
+`RUSTQUEUE_DISCOVERY_BROADCAST_ADDRESS` or `--broadcast-address`. The
+default name is `rustqueue-discovery`.
+
+Discovery tuning updates the Discovery Deployment independently of the
+Broker revision. All values must be positive. Allow enough freshness time
+to complete a normal cycle, including registry requests in multiple waves.
+The stale window must exceed the poll interval, and the registry connection
+timeout must be no longer than the total timeout of each registry request.
+
+| `queue.discovery` key | Default | Discovery process environment variable |
+| --- | ---: | --- |
+| `pollIntervalMs` | 2000 | `RUSTQUEUE_DISCOVERY_POLL_INTERVAL_MS` |
+| `staleAfterMs` | 5000 | `RUSTQUEUE_DISCOVERY_STALE_AFTER_MS` |
+| `endpointSliceTimeoutMs` | 1500 | `RUSTQUEUE_ENDPOINT_SLICE_TIMEOUT_MS` |
+| `registryConnectTimeoutMs` | 300 | `RUSTQUEUE_DISCOVERY_REGISTRY_CONNECT_TIMEOUT_MS` |
+| `registryTimeoutMs` | 750 | `RUSTQUEUE_DISCOVERY_REGISTRY_TIMEOUT_MS` |
+| `maxParallelPolls` | 128 | `RUSTQUEUE_DISCOVERY_MAX_PARALLEL_POLLS` |
 
 ## Reading cluster state
 
@@ -76,7 +160,11 @@ affected Broker.
 ### When queue statistics are slow
 
 The Operator probes `GET /ping` for Broker liveness and `GET /v1/health` for
-readiness. A Broker can still answer both while a publish waits for disk
+readiness. The Broker keeps the `OK` liveness body and reports readiness in
+`x-rustqueue-readiness`. Kodo Gateway JSON Stats preserve a reachable
+Broker's non-ready `health` reason. If several Brokers share a Stats shard
+during a transition, distinct reasons appear in sorted order separated by
+commas. Healthy shards report `OK`. A Broker can still answer both while a publish waits for disk
 sync. The NSQ `/stats` endpoint and native `/v1/stats` settle expired
 deliveries and read queue state. A snapshot can wait for a Topic commit.
 
@@ -238,7 +326,7 @@ Canary approval is optional:
 ```sh
 helm upgrade rustqueue deploy/helm/rustqueue \
   --namespace rustqueue --reset-then-reuse-values \
-  --set queue.image=ghcr.io/samuelsupe/rustqueue:0.12.0 \
+  --set queue.image=ghcr.io/samuelsupe/rustqueue:0.12.2 \
   --set queue.rollout.requireCanaryApproval=true
 
 rustqueuectl -n rustqueue rollout approve
